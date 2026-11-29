@@ -6,7 +6,7 @@
 
 <p>
   <strong>Windows 本地多 Agent Token 用量、API 费用估算、官方配额与系统负载仪表盘</strong><br />
-  直接读取 Antigravity、Claude Code、OpenAI Codex CLI 与 Gemini CLI 的纯文本日志，悬浮球常驻仅 <strong>4.6 MB</strong>。
+  直接读取 Antigravity、Claude Code、OpenAI Codex CLI 与 Grok Build 的纯文本日志，悬浮球常驻仅 <strong>4.6 MB</strong>。
 </p>
 
 <p>
@@ -43,12 +43,12 @@ Gauge 由三个共享同一套只读解析规则的本地程序组成，全部�
 
 | 组件 | 体积 / 运行环境 | 实测开销 | 用途 |
 |---|---|---|---|
-| `gauge.exe` | `2.36 MiB` 单文件（Rust） | 悬浮球常驻 `4.6 MB` · 展开 `26.9 MB` | 右下角抗锯齿胶囊、系统托盘、六视图详情面板与系统负载监控 |
-| `agy-statusline.exe` | `518 KiB` 单文件（Rust） | 冷启动中位数 `27 ms` · 峰值 RSS `5.3 MB` | 对接 Antigravity CLI 官方 `/statusline` 协议，同步剩余配额与重置倒计时 |
+| `gauge.exe` | `2.43 MiB` 单文件（Rust） | 悬浮球常驻 `4.6 MB` · 展开 `26.9 MB` | 右下角抗锯齿胶囊、系统托盘、六视图详情面板与系统负载监控 |
+| `agy-statusline.exe` | `519 KiB` 单文件（Rust） | 冷启动中位数 `27 ms` · 峰值 RSS `5.3 MB` | 对接 Antigravity CLI 官方 `/statusline` 协议，同步剩余配额与重置倒计时 |
 | `gauge_stats.py` | Python 标准库（无第三方依赖） | `--compact` `374 ms` · 全量 `1.70 s` | 终端表格、单行摘要、JSON / CSV 导出与脚本化预算退出码检查 |
 
 <p align="center">
-  <img src="docs/assets/multi-agent-hub.png" alt="自动聚合 Antigravity、Claude Code、Codex CLI 与 Gemini CLI 四端日志" width="100%" />
+  <img src="docs/assets/multi-agent-hub.png" alt="自动聚合 Antigravity、Claude Code、Codex CLI 与 Grok Build 四端日志" width="100%" />
 </p>
 
 ## 界面预览
@@ -80,7 +80,7 @@ Gauge 由三个共享同一套只读解析规则的本地程序组成，全部�
 
 ### 跨端实时检索、一键续聊与一键脱敏（快捷键 `/` · `P`）
 
-会话页自动归组同 Agent 家族的子代理会话，支持按标题、项目、模型、工具名与来源别名（如 `claude`、`codex`、`gemini-cli`、`agy`）实时检索，选中即可一键在终端恢复会话。截图或导出前按 `P` 进入脱敏模式，标题、项目名、会话 ID 与含本机用户名的路径会替换为稳定代号，且搜索框不会通过匹配原敏感词泄露信息。
+会话页自动归组同 Agent 家族的子代理会话，支持按标题、项目、模型、工具名与来源别名（如 `claude`、`codex`、`grok`、`agy`）实时检索，选中即可一键在终端恢复会话。截图或导出前按 `P` 进入脱敏模式，标题、项目名、会话 ID 与含本机用户名的路径会替换为稳定代号，且搜索框不会通过匹配原敏感词泄露信息。
 
 <table>
   <tr>
@@ -111,7 +111,7 @@ Gauge 由三个共享同一套只读解析规则的本地程序组成，全部�
 | 冷扫描 190 MiB 日志 (`cold_scan_ms`) | 259.0 ms | **117.1 ms** | **2.21× 更快** |
 | 增量扫描 (`cached_ms`) | 22.82 ms | **9.51 ms** | **2.40× 更快** |
 | `agy-statusline.exe` 端到端耗时 | 49.71 ms | **26.98 ms**（p95 `37.58 ms`） | **1.84× 更快** |
-| 可执行文件体积 (`gauge` / `statusline`) | 2.09 MiB / 489.5 KiB | **2.36 MiB / 518.0 KiB** | 全局 `opt-level = "s"` + 3 热点库 `= 3` |
+| 可执行文件体积 (`gauge` / `statusline`) | 2.09 MiB / 489.5 KiB | **2.43 MiB / 519.0 KiB** | 全局 `opt-level = "s"` + 3 热点库 `= 3` |
 
 ### Python 命令行版（`gauge_stats.py`，Python 3.14）
 
@@ -123,13 +123,13 @@ Gauge 由三个共享同一套只读解析规则的本地程序组成，全部�
 | `--view all --human` | 2735.9 ms | **1701.8 ms** | 40.0 MB | **1.61×** |
 | `--format json` | 2658.6 ms | **1672.8 ms** | 39.9 MB | **1.59×** |
 
-所有 6 组输出模式均通过与基线严格 0-diff 校验；Rust 单元测试 `138/138`（0 警告）与 Python 单元测试 `28/28`（含 AST 只读审计）全部通过。
+所有 6 组输出模式均通过与基线严格 0-diff 校验；Rust 单元测试 `140/140`（0 警告）与 Python 单元测试 `29/29`（含 AST 只读审计）全部通过。
 
 ## 架构设计
 
 ```mermaid
 flowchart LR
-  Logs["只读日志源 · Antigravity / Claude / Codex / Gemini"] --> Pill["常驻悬浮球进程 · gauge.exe (4.6 MB · CPU-SDF + GDI · 4 线程)"]
+  Logs["只读日志源 · Antigravity / Claude / Codex / Grok"] --> Pill["常驻悬浮球进程 · gauge.exe (4.6 MB · CPU-SDF + GDI · 4 线程)"]
   Logs --> Dash["按需详情面板 · --dashboard-only (26.9 MB · HwndRenderTarget)"]
   Logs --> SL["状态栏桥接 · agy-statusline.exe (27 ms)"]
   Logs --> CLI["零依赖 CLI · gauge_stats.py (AST 只读校验)"]
@@ -150,8 +150,8 @@ flowchart LR
 
 ### 多 Agent 自动发现与轻量归档
 
-- 启动即自动发现并汇总本机已安装的 **Antigravity（CLI / App / IDE）**、**Claude Code**、**OpenAI Codex CLI** 与 **Gemini CLI** 日志，也可通过 `--agy-only` 或 `--agents claude,codex` 指定范围。
-- 仅存在 Antigravity 日志时界面保持简洁（仅区分 `[App]` / `[IDE]`）；检测到多个 Agent 时，在会话表、调用记录与托盘快捷菜单中自动带上单色来源前缀 `[AGY]` / `[App]` / `[IDE]` / `[Claude]` / `[Codex]` / `[Gemini]`。
+- 启动即自动发现并汇总本机已安装的 **Antigravity（CLI / App / IDE）**、**Claude Code**、**OpenAI Codex CLI** 与 **Grok Build** 日志（同时保留对 Gemini CLI 企业版 / API Key 及历史日志的只读兼容），也可通过 `--agy-only` 或 `--agents claude,codex,grok` 指定范围。
+- 仅存在 Antigravity 日志时界面保持简洁（仅区分 `[App]` / `[IDE]`）；检测到多个 Agent 时，在会话表、调用记录与托盘快捷菜单中自动带上单色来源前缀 `[AGY]` / `[App]` / `[IDE]` / `[Claude]` / `[Codex]` / `[Grok]`。
 - 扫描结果会自动以轻量轮次摘要持久化到程序同目录 `archive.json`（按 Agent 家族隔离键值）。历史日志目录被清理后自动回填并标示 `[归档]`，活文件始终优先覆盖、不重复计数（可用 `--no-archive` 关闭）。
 
 ### 六大视图与交互细节
@@ -176,7 +176,7 @@ flowchart LR
   - Antigravity CLI：`agy --conversation <id>`
   - Claude Code：`claude --resume <id>`
   - OpenAI Codex CLI：`codex resume <id>`
-  - Gemini CLI：`gemini --resume <id>`
+  - Grok Build：`grok --resume <id>`（同时兼容 `gemini --resume <id>`）
 - 自动解析 `.exe` / `.cmd` / `.bat`（兼容 npm `.cmd` shim）并做会话 ID 白名单校验；子会话自动关联父会话，桌面 App / IDE 与归档会话给出明确原因提示；置顶状态保存在同目录 `session_meta.json`，不影响统计汇总。
 - **可配置恢复终端**：默认通过 **Windows Terminal + PowerShell 7（`pwsh.exe`）** 启动（未安装时自动回退 Windows PowerShell），加载用户 `$PROFILE` 且退出会话后保留交互 Shell。右键「恢复终端」仅显示本机实际已安装的终端预设，并自动只读发现本机兼容的 Windows Terminal Profiles（过滤 WSL / Azure Cloud Shell，标注默认、管理员及非 PowerShell 仅外观环境 Profile），也可通过 `terminal.json` 定义多套可一键切换的命名 `profiles` 与自定义终端模板。
 
@@ -195,7 +195,8 @@ Gauge 对所有本地 Agent 数据目录坚持**只读访问、单次句柄打�
 | **Antigravity** (CLI / App / IDE) | `~/.gemini/antigravity{,-cli,-ide}` | `brain/<id>/.system_generated/logs/transcript.jsonl`（缺失回退 `transcript_full.jsonl`）、`annotations/<id>.pbtxt`、`cache/conversation_metadata.json` | `conversations/*.db` 及任何 SQLite 文件 |
 | **Claude Code** | `$CLAUDE_CONFIG_DIR` 或 `~/.claude` / `~/.config/claude` | `projects/<proj>/<uuid>.jsonl`、`subagents/agent-*.jsonl`、可选 `sessions-index.json` 与 `agent-*.meta.json` | `settings*.json`、`.credentials.json`、`auth*`、`history.jsonl` |
 | **OpenAI Codex CLI** | `$CODEX_HOME` 或 `~/.codex` | `sessions/YYYY/MM/DD/rollout-*.jsonl`、`archived_sessions/rollout-*.jsonl`、可选 `session_index.jsonl` | `*.sqlite*`（含 WAL/SHM）、`auth.json`、`config.toml`、`history.jsonl` |
-| **Gemini CLI** | `$GEMINI_CLI_HOME` 或 `~/.gemini` | `tmp/<proj>/chats/session-*.{json,jsonl}`、可选 `.project_root` 与 `projects.json` | `oauth_creds.json`、`google_accounts.json`、`jetski-standalone-oauth-token`、`settings.json` |
+| **Grok Build** | `$GROK_HOME` 或 `~/.grok` | `sessions/<cwd>/<id>/usage.json`、`summary.json`、`events.jsonl`、可选 `subagents/<id>/meta.json` | `session_search.sqlite`、`worktrees.db`、`auth.json`、`config.toml`、`models_cache.json`、`prompt_history.jsonl` |
+| **Gemini CLI** *(兼容)* | `$GEMINI_CLI_HOME` 或 `~/.gemini` | `tmp/<proj>/chats/session-*.{json,jsonl}`、可选 `.project_root` 与 `projects.json` | `oauth_creds.json`、`google_accounts.json`、`jetski-standalone-oauth-token`、`settings.json` |
 
 Python CLI（`gauge_stats.py`）通过 `test_gauge_stats.py` 中的 AST 静态检查强制验证源码无写文件调用、无 `sqlite3` 导入且无网络模块导入。
 
@@ -204,7 +205,7 @@ Python CLI（`gauge_stats.py`）通过 `test_gauge_stats.py` 中的 AST 静态�
 
 <br />
 
-所有本地状态与自定义配置均仅读写于 `gauge.exe` 同目录，绝不写入 `~/.gemini`、`~/.claude` 或 `~/.codex`：
+所有本地状态与自定义配置均仅读写于 `gauge.exe` 同目录，绝不写入 `~/.gemini`、`~/.claude`、`~/.codex` 或 `~/.grok`：
 
 - `archive.json`：历史轮次轻量归档（可用 `--no-archive` 禁用）。
 - `budget.json`：全源每日 / 每周美元预算与预警、临界百分比（可在「模型 → 预算 / 桥接」在线编辑）。
@@ -254,9 +255,19 @@ Python CLI（`gauge_stats.py`）通过 `test_gauge_stats.py` 中的 AST 静态�
 
 ## 快速开始
 
-### 下载预编译版（Windows x64 便携版）
+### 一行安装（推荐，Windows 10 / 11 x64，免管理员权限）
 
-前往 [GitHub Releases](https://github.com/Yanagi42/gauge/releases/latest) 下载最新的 `gauge-v*-windows-x64.zip`（含 `gauge.exe`、`agy-statusline.exe`、`gauge_stats.py` 及配套 `.cmd` 启动脚本），解压到任意目录后直接运行 `gauge.exe` 即可。可执行文件仅依赖 Windows 系统自带 DLL，无需安装额外运行时。
+```powershell
+irm https://raw.githubusercontent.com/Yanagi42/gauge/main/install.ps1 | iex
+```
+
+脚本会自动从 [GitHub Releases](https://github.com/Yanagi42/gauge/releases/latest) 下载最新版本、核验 `SHA256SUMS.txt`、安装到 `%LOCALAPPDATA%\Gauge`（升级时保留已有配置与归档 JSON）、加入用户 `PATH` 并创建开始菜单快捷方式 `Gauge`。如需卸载：
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Yanagi42/gauge/main/install.ps1))) -Uninstall
+```
+
+也可以直接前往 [GitHub Releases](https://github.com/Yanagi42/gauge/releases/latest) 手动下载 `gauge-v*-windows-x64.zip` 解压到任意目录双击 `gauge.exe` 运行（仅依赖 Windows 系统自带 DLL，无需额外运行时）。由于未购买商业代码签名证书，手动下载后首次双击若遇到 Windows SmartScreen 提示，点击「更多信息 → 仍要运行」即可，或使用上方 `install.ps1` / 从源码自行编译。
 
 ### 从源码编译（Rust GNU 工具链 + MinGW `windres`）
 
@@ -276,7 +287,7 @@ copy target\release\agy-statusline.exe ..\agy-statusline.exe
 
 # 按来源过滤或指定单个目录
 .\gauge.exe --agy-only
-.\gauge.exe --agents claude,codex
+.\gauge.exe --agents claude,codex,grok
 .\gauge.exe --data-dir "$env:USERPROFILE\.gemini\antigravity-cli"
 
 # 常用启动选项：托盘悬停 / 极简角标 / 浅色纸感 / 费用视图 / 脱敏模式 / 禁用归档 / 副屏 / 单价表
@@ -295,7 +306,7 @@ copy target\release\agy-statusline.exe ..\agy-statusline.exe
 python gauge_stats.py --today --human
 python gauge_stats.py --view sources --human
 python gauge_stats.py --agy-only --today --human
-python gauge_stats.py --agent claude,codex --days 7 --human
+python gauge_stats.py --agent claude,codex,grok --days 7 --human
 python gauge_stats.py --compact
 python gauge_stats.py --view tools --days 7
 python gauge_stats.py --view weekly --sort cost --human
