@@ -719,6 +719,139 @@ pub fn save_statusline_state(path: &Path, snap: &StatuslineSnapshot) -> Result<(
     })
 }
 
+/// Loads an existing saved `statusline_state.json` snapshot (read-only, bounded size).
+pub fn load_statusline_state(path: &Path) -> Option<StatuslineSnapshot> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 256 * 1024 {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    parse_statusline_payload(&text, Utc::now())
+}
+
+fn valid_quota_reset_time(b: &QuotaBucket) -> Option<DateTime<Utc>> {
+    // Filter out placeholder epoch timestamps (`1970-01-01T00:00:00Z`) emitted for untouched windows.
+    b.reset_time_utc.filter(|t| t.timestamp() > 1_577_836_800)
+}
+
+/// Merges account-shared quota buckets from a recent on-disk `existing` snapshot into `incoming`
+/// so an idle `agy` session refreshing its status line never rolls back fresher quota consumed by
+/// another concurrent session (and immediately reflects that fresher quota in its own bar).
+///
+/// Session-local fields (`model_display`, `agent_state`, `context_used_pct`, `official_cost_usd`)
+/// always come from `incoming`.
+pub fn merge_statusline_quota(
+    incoming: &StatuslineSnapshot,
+    existing: &StatuslineSnapshot,
+) -> StatuslineSnapshot {
+    let mut merged = incoming.clone();
+    let now = incoming.captured_at_utc;
+
+    // Ignore stale cached snapshots or snapshots from a different plan/account tier.
+    if (now - existing.captured_at_utc).num_seconds() > STATUSLINE_STALE_SECS {
+        return merged;
+    }
+    if !incoming.plan_tier.is_empty()
+        && !existing.plan_tier.is_empty()
+        && !incoming.plan_tier.eq_ignore_ascii_case(&existing.plan_tier)
+    {
+        return merged;
+    }
+
+    // If the incoming session has not received quota buckets yet (e.g., startup redraw),
+    // inherit non-expired buckets from `existing` while keeping `existing.captured_at_utc`.
+    if merged.buckets.is_empty() && !existing.buckets.is_empty() {
+        let mut inherited = Vec::with_capacity(existing.buckets.len());
+        for eb in &existing.buckets {
+            if let Some(rt) = valid_quota_reset_time(eb) {
+                if rt <= now {
+                    continue;
+                }
+            }
+            let mut b = eb.clone();
+            if let Some(rem) = eb.live_remaining_secs(existing.captured_at_utc, now) {
+                b.reset_in_seconds = Some(rem);
+            }
+            inherited.push(b);
+        }
+        if !inherited.is_empty() {
+            merged.buckets = inherited;
+            merged.captured_at_utc = existing.captured_at_utc;
+        }
+        return merged;
+    }
+
+    for ib in &mut merged.buckets {
+        if ib.disabled {
+            continue;
+        }
+        let Some(eb) = existing
+            .buckets
+            .iter()
+            .find(|b| !b.disabled && b.id.eq_ignore_ascii_case(&ib.id))
+        else {
+            continue;
+        };
+        let (Some(ib_rem), Some(eb_rem)) = (ib.remaining_fraction, eb.remaining_fraction) else {
+            continue;
+        };
+
+        let ib_reset = valid_quota_reset_time(ib);
+        let eb_reset = valid_quota_reset_time(eb);
+
+        // Never adopt an already-expired window from disk.
+        if eb_reset.is_some_and(|t| t <= now) {
+            continue;
+        }
+
+        let adopt_eb = match (ib_reset, eb_reset) {
+            (Some(ir), Some(er)) => {
+                let diff_secs = (er - ir).num_seconds();
+                if diff_secs.abs() <= 180 {
+                    // Same active reset window: quota only decreases monotonically until reset.
+                    eb_rem < ib_rem - 0.0005
+                } else if diff_secs > 180 && ir <= now + chrono::Duration::seconds(60) {
+                    // `incoming` still holds an expired previous window while `existing` rotated into the new window.
+                    true
+                } else {
+                    false
+                }
+            }
+            (None, Some(_er)) => {
+                // `incoming` still shows an untouched idle window (e.g. 1970-01-01 @ 100%)
+                // while another session has already activated it with a future reset time.
+                eb_rem < ib_rem - 0.0005
+            }
+            (None, None) => {
+                // Legacy/countdown-only payloads without explicit RFC3339 reset timestamps.
+                if (now - existing.captured_at_utc).num_seconds() <= 300 {
+                    match (
+                        ib.live_remaining_secs(now, now),
+                        eb.live_remaining_secs(existing.captured_at_utc, now),
+                    ) {
+                        (Some(ir_s), Some(er_s)) if er_s > 0 && (er_s - ir_s).abs() <= 180 => {
+                            eb_rem < ib_rem - 0.0005
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            }
+            (Some(_), None) => false,
+        };
+
+        if adopt_eb {
+            ib.remaining_fraction = eb.remaining_fraction;
+            ib.remaining_amount = eb.remaining_amount;
+            ib.reset_time_utc = eb.reset_time_utc;
+            ib.reset_in_seconds = eb.live_remaining_secs(existing.captured_at_utc, now);
+        }
+    }
+
+    merged
+}
+
 pub struct StatuslineReader {
     path: Option<PathBuf>,
     sig: Option<FileSig>,
@@ -1805,5 +1938,101 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_merge_statusline_quota_cross_session_and_window_rollover() {
+        let now = DateTime::parse_from_rfc3339("2026-11-29T16:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let reset_cur = now + chrono::Duration::seconds(7200);
+        let reset_old = now - chrono::Duration::seconds(600);
+        let reset_new = now + chrono::Duration::seconds(18000);
+        let epoch_zero = DateTime::parse_from_rfc3339("1970-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let make_bucket = |id: &str, rem: f64, reset: Option<DateTime<Utc>>| QuotaBucket {
+            id: id.to_string(),
+            label: friendly_bucket_label(id),
+            remaining_fraction: Some(rem),
+            remaining_amount: None,
+            reset_time_utc: reset,
+            reset_in_seconds: reset.map(|r| (r - now).num_seconds().max(0)),
+            disabled: false,
+        };
+
+        // 1) Same active window: idle session A (74%) must adopt active session B's fresher 60%,
+        //    and also adopt B's activation of an idle 1970 window (100% -> 92%), while preserving A's context/model.
+        let existing_b = StatuslineSnapshot {
+            captured_at_utc: now - chrono::Duration::seconds(20),
+            plan_tier: "Google AI Pro".into(),
+            model_display: "Claude Opus".into(),
+            agent_state: "idle".into(),
+            context_used_pct: Some(55.0),
+            context_window_size: Some(200_000),
+            official_cost_usd: None,
+            buckets: vec![
+                make_bucket("gemini-5h", 0.60, Some(reset_cur)),
+                make_bucket("3p-5h", 0.92, Some(reset_cur)),
+            ],
+        };
+        let incoming_a = StatuslineSnapshot {
+            captured_at_utc: now,
+            plan_tier: "Google AI Pro".into(),
+            model_display: "Gemini 4 Neon".into(),
+            agent_state: "working".into(),
+            context_used_pct: Some(22.0),
+            context_window_size: Some(1_048_576),
+            official_cost_usd: None,
+            buckets: vec![
+                make_bucket("gemini-5h", 0.74, Some(reset_cur + chrono::Duration::seconds(10))),
+                make_bucket("3p-5h", 1.0, Some(epoch_zero)),
+            ],
+        };
+        let merged = merge_statusline_quota(&incoming_a, &existing_b);
+        assert_eq!(merged.model_display, "Gemini 4 Neon");
+        assert_eq!(merged.context_used_pct, Some(22.0));
+        assert!((merged.buckets[0].remaining_fraction.unwrap() - 0.60).abs() < 1e-6);
+        assert!((merged.buckets[1].remaining_fraction.unwrap() - 0.92).abs() < 1e-6);
+        assert_eq!(merged.buckets[1].reset_time_utc, Some(reset_cur));
+
+        // 2) Window rollover: existing held expired old window (12%), incoming has brand-new window (100%) -> keep 100%.
+        let existing_expired = StatuslineSnapshot {
+            captured_at_utc: now - chrono::Duration::seconds(120),
+            plan_tier: "Google AI Pro".into(),
+            model_display: "Gemini 4 Neon".into(),
+            agent_state: "idle".into(),
+            context_used_pct: Some(10.0),
+            context_window_size: None,
+            official_cost_usd: None,
+            buckets: vec![make_bucket("gemini-5h", 0.12, Some(reset_old))],
+        };
+        let incoming_fresh = StatuslineSnapshot {
+            captured_at_utc: now,
+            plan_tier: "Google AI Pro".into(),
+            model_display: "Gemini 4 Neon".into(),
+            agent_state: "idle".into(),
+            context_used_pct: Some(10.0),
+            context_window_size: None,
+            official_cost_usd: None,
+            buckets: vec![make_bucket("gemini-5h", 1.0, Some(reset_new))],
+        };
+        let after_rollover = merge_statusline_quota(&incoming_fresh, &existing_expired);
+        assert!((after_rollover.buckets[0].remaining_fraction.unwrap() - 1.0).abs() < 1e-6);
+        assert_eq!(after_rollover.buckets[0].reset_time_utc, Some(reset_new));
+
+        // 3) Plan tier mismatch -> do not mix quotas across plans/accounts.
+        let mut other_plan = incoming_a.clone();
+        other_plan.plan_tier = "Google AI Ultra".into();
+        let no_mix = merge_statusline_quota(&other_plan, &existing_b);
+        assert!((no_mix.buckets[0].remaining_fraction.unwrap() - 0.74).abs() < 1e-6);
+
+        // 4) Incoming empty buckets (session startup) inherits non-expired cached buckets + preserves captured_at.
+        let mut startup_empty = incoming_a.clone();
+        startup_empty.buckets.clear();
+        let inherited = merge_statusline_quota(&startup_empty, &existing_b);
+        assert_eq!(inherited.buckets.len(), 2);
+        assert_eq!(inherited.captured_at_utc, existing_b.captured_at_utc);
     }
 }

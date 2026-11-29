@@ -21,10 +21,10 @@ use gauge::pricing::PricingCatalog;
 use gauge::quota::{
     default_agy_cli_settings_path, default_statusline_config_path,
     format_statusline_settings_snippet, format_tui_statusline_command, inspect_cli_statusline_at,
-    install_cli_statusline_at, load_statusline_config, parse_statusline_payload_with_meta,
-    resolve_agy_statusline_exe_path, save_statusline_state, uninstall_cli_statusline_at,
-    CliStatuslineStatus, QuotaBucket, StatuslineConfig, StatuslineSnapshot, StatuslineStdinMeta,
-    StatuslineStyle,
+    install_cli_statusline_at, load_statusline_config, load_statusline_state,
+    merge_statusline_quota, parse_statusline_payload_with_meta, resolve_agy_statusline_exe_path,
+    save_statusline_state, uninstall_cli_statusline_at, CliStatuslineStatus, QuotaBucket,
+    StatuslineConfig, StatuslineSnapshot, StatuslineStdinMeta, StatuslineStyle,
 };
 use gauge::stats::{
     scan_antigravity_statusline_metrics, IncrementalScanner, StatuslineLocalMetrics,
@@ -658,18 +658,20 @@ fn build_center_metrics(
         }
     }
 
-    // 5) Compact cost indicator ($2.35).
+    // 5) Compact cost indicator (`日$60.5` for today's total across Antigravity; `$2.35` fallback if session-only).
     if cfg.show_today && !narrow {
-        let usd = if local.today.calls > 0 && local.today.cost.total_usd() > 0.0 {
-            Some(local.today.cost.total_usd())
+        let (usd_opt, is_today) = if local.today.calls > 0 && local.today.cost.total_usd() > 0.0 {
+            (Some(local.today.cost.total_usd()), true)
         } else if local.session.session_cost_usd > 0.0 {
-            Some(local.session.session_cost_usd)
+            (Some(local.session.session_cost_usd), false)
         } else {
-            snap.and_then(|s| s.official_cost_usd)
+            (snap.and_then(|s| s.official_cost_usd), false)
         };
-        if let Some(u) = usd {
+        if let Some(u) = usd_opt {
             if u > 0.004 {
-                tail_parts.push(wrap_sgr(&fmt_usd_short(u, compact), SGR_FG_MUTED, color));
+                let raw = fmt_usd_short(u, compact);
+                let txt = if is_today { format!("日{raw}") } else { raw };
+                tail_parts.push(wrap_sgr(&txt, SGR_FG_MUTED, color));
             }
         }
     }
@@ -827,6 +829,7 @@ fn main() {
     let mut do_status = false;
     let mut state_path: Option<PathBuf> = None;
     let mut skip_scan = false;
+    let mut no_save = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -859,6 +862,7 @@ fn main() {
             "--uninstall" => do_uninstall = true,
             "--status" => do_status = true,
             "--no-scan" => skip_scan = true,
+            "--no-save" => no_save = true,
             "--state" => {
                 if let Some(v) = args.next() {
                     state_path = Some(PathBuf::from(v));
@@ -965,29 +969,50 @@ fn main() {
     };
 
     let target_state = state_path.or_else(gauge::quota::StatuslineReader::default_path);
+    let existing_state = target_state.as_deref().and_then(load_statusline_state);
+    let incoming_had_buckets = parsed_snap.as_ref().is_some_and(|s| !s.buckets.is_empty());
+    let effective_snap = match (parsed_snap, existing_state.as_ref()) {
+        (Some(inc), Some(ex)) => Some(merge_statusline_quota(&inc, ex)),
+        (Some(inc), None) => Some(inc),
+        (None, _) => None,
+    };
+    let should_save = !no_save && (incoming_had_buckets || existing_state.is_none());
+
     let need_scan = !skip_scan && (cfg.show_today || cfg.show_tps || cfg.show_cache_hit);
     let local_metrics = if !need_scan {
-        if let (Some(path), Some(snap)) = (target_state.as_deref(), parsed_snap.as_ref()) {
-            let _ = save_statusline_state(path, snap);
+        if should_save {
+            if let (Some(path), Some(snap)) = (target_state.as_deref(), effective_snap.as_ref()) {
+                let _ = save_statusline_state(path, snap);
+            }
         }
         StatuslineLocalMetrics::default()
-    } else if let (Some(path), Some(snap)) = (target_state.as_deref(), parsed_snap.as_ref()) {
-        let active_cid = stdin_meta.conversation_id.as_deref();
-        let include_today = cfg.show_today || cfg.show_cache_hit;
-        std::thread::scope(|scope| {
-            let write_h = scope.spawn(move || {
-                let _ = save_statusline_state(path, snap);
-            });
+    } else if should_save {
+        if let (Some(path), Some(snap)) = (target_state.as_deref(), effective_snap.as_ref()) {
+            let active_cid = stdin_meta.conversation_id.as_deref();
+            let include_today = cfg.show_today || cfg.show_cache_hit;
+            std::thread::scope(|scope| {
+                let write_h = scope.spawn(move || {
+                    let _ = save_statusline_state(path, snap);
+                });
+                let pricing = PricingCatalog::new(PricingCatalog::default_override_path());
+                let metrics = scan_antigravity_statusline_metrics(
+                    &IncrementalScanner::default_antigravity_dirs(),
+                    &pricing,
+                    active_cid,
+                    include_today,
+                );
+                let _ = write_h.join();
+                metrics
+            })
+        } else {
             let pricing = PricingCatalog::new(PricingCatalog::default_override_path());
-            let metrics = scan_antigravity_statusline_metrics(
+            scan_antigravity_statusline_metrics(
                 &IncrementalScanner::default_antigravity_dirs(),
                 &pricing,
-                active_cid,
-                include_today,
-            );
-            let _ = write_h.join();
-            metrics
-        })
+                stdin_meta.conversation_id.as_deref(),
+                cfg.show_today || cfg.show_cache_hit,
+            )
+        }
     } else {
         let pricing = PricingCatalog::new(PricingCatalog::default_override_path());
         scan_antigravity_statusline_metrics(
@@ -998,7 +1023,7 @@ fn main() {
         )
     };
 
-    let line = render_statusline(parsed_snap.as_ref(), &stdin_meta, &local_metrics, cfg);
+    let line = render_statusline(effective_snap.as_ref(), &stdin_meta, &local_metrics, cfg);
     println!("{line}");
 }
 
@@ -1104,9 +1129,9 @@ mod tests {
         assert!(compact_plain.contains("94%"));
         assert!(compact_plain.contains("C36%"));
         assert!(compact_plain.contains("G5h74%"));
-        assert!(compact_plain.contains("$2.4"));
+        assert!(compact_plain.contains("日$2.4"));
         assert!(
-            display_width(&compact_plain) <= 38,
+            display_width(&compact_plain) <= 40,
             "compact center too wide ({}): {compact_plain}",
             display_width(&compact_plain)
         );

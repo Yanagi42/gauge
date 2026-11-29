@@ -3636,7 +3636,7 @@ impl DashboardView {
                     }
                     ClickAction::ToggleStatuslineToday => {
                         next.show_today = !next.show_today;
-                        ("费用 $", next.show_today)
+                        ("日费用", next.show_today)
                     }
                     _ => unreachable!(),
                 };
@@ -7640,7 +7640,7 @@ impl DashboardView {
                 ClickAction::ToggleStatuslineCacheHit,
             ),
             (
-                if self.statusline_cfg.show_today { "✓ 费用 $" } else { "费用 $" },
+                if self.statusline_cfg.show_today { "✓ 日费用" } else { "日费用" },
                 self.statusline_cfg.show_today,
                 60.0_f32,
                 ClickAction::ToggleStatuslineToday,
@@ -8064,12 +8064,12 @@ impl DashboardView {
             }
             let usd_txt = if compact {
                 if usd_val >= 100.0 {
-                    format!("${:.0}", usd_val)
+                    format!("日${:.0}", usd_val)
                 } else {
-                    format!("${:.1}", usd_val)
+                    format!("日${:.1}", usd_val)
                 }
             } else {
-                format!("${:.2}", usd_val)
+                format!("日${:.2}", usd_val)
             };
             parts.push(PreviewPart::Text {
                 w: m_w(&usd_txt),
