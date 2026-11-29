@@ -61,3 +61,6 @@ opt-level = 3
 
 [profile.release.package.memchr]
 opt-level = 3
+
+[profile.release.package.chrono]
+opt-level = 3

@@ -14,7 +14,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 /// USD price per 1,000,000 tokens.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -1119,15 +1118,11 @@ fn matches_model_prefix(norm: &str, prefix: &str) -> bool {
 }
 
 fn regular_file_sig(path: &Path) -> Option<FileSig> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
-    }
-    let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    let s = crate::sources::stat_regular_file_fast(path)?;
     Some(FileSig {
-        mtime_secs: mtime.as_secs(),
-        mtime_nanos: mtime.subsec_nanos(),
-        len: meta.len(),
+        mtime_secs: s.mtime_secs,
+        mtime_nanos: s.mtime_nanos,
+        len: s.len,
     })
 }
 

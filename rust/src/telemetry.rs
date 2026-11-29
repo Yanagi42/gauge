@@ -708,15 +708,23 @@ pub struct SingleInstanceGuard {
 }
 
 impl SingleInstanceGuard {
-    pub fn acquire() -> Option<Self> {
+    pub fn acquire_named(name: PCWSTR) -> Option<Self> {
         unsafe {
-            let handle = CreateMutexW(None, false, w!("Local\\GaugeRustV1")).ok()?;
+            let handle = CreateMutexW(None, false, name).ok()?;
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 let _ = CloseHandle(handle);
                 return None;
             }
             Some(Self { handle: Some(handle) })
         }
+    }
+
+    pub fn acquire() -> Option<Self> {
+        Self::acquire_named(w!("Local\\GaugeRustV1"))
+    }
+
+    pub fn acquire_dashboard() -> Option<Self> {
+        Self::acquire_named(w!("Local\\GaugeDashboardSingleInstance"))
     }
 }
 
@@ -1300,6 +1308,8 @@ fn collect_notify_buffer_into_queue(
     should_notify
 }
 
+const WATCH_BUF_DWORDS: usize = 4096; // 16 KiB DWORD-aligned kernel notify buffer
+
 struct WatchSlot {
     watch_dir: PathBuf,
     dir_handle: HANDLE,
@@ -1308,8 +1318,8 @@ struct WatchSlot {
     active: bool,
     // Heap-pinned so kernel overlapped I/O pointers remain valid even if the outer Vec mutates.
     ov: Box<OVERLAPPED>,
-    // 4 KiB DWORD-aligned buffer for FILE_NOTIFY_INFORMATION records.
-    buf: Box<[u32; 1024]>,
+    // 16 KiB DWORD-aligned buffer for FILE_NOTIFY_INFORMATION records (allocated directly on heap).
+    buf: Box<[u32]>,
 }
 
 impl WatchSlot {
@@ -1445,7 +1455,7 @@ impl DirWatcher {
                     subtree,
                     active: false,
                     ov: Box::new(OVERLAPPED::default()),
-                    buf: Box::new([0u32; 1024]),
+                    buf: vec![0u32; WATCH_BUF_DWORDS].into_boxed_slice(),
                 };
                 if unsafe { slot.arm(filter) } {
                     slots.push(slot);
@@ -1884,8 +1894,10 @@ pub fn is_other_app_fullscreen() -> bool {
     }
 }
 
+const FULLSCREEN_PROBE_FALLBACK: Duration = Duration::from_secs(20);
+
 /// Gates `SHQueryUserNotificationState()` behind foreground HWND + rect change detection
-/// with a 4-second fallback so idle ticks avoid redundant Explorer/Shell IPC queries.
+/// with a 20-second fallback so idle ticks avoid redundant Explorer/Shell IPC queries.
 #[derive(Default)]
 pub struct FullscreenProbe {
     last_fg: isize,
@@ -1903,6 +1915,11 @@ impl FullscreenProbe {
         self.last_checked = None;
     }
 
+    #[inline]
+    fn is_cache_fresh(same_fg: bool, elapsed: Duration) -> bool {
+        same_fg && elapsed < FULLSCREEN_PROBE_FALLBACK
+    }
+
     pub fn check(&mut self, now: Instant) -> bool {
         let (fg_raw, fg_rect) = unsafe {
             let fg = GetForegroundWindow();
@@ -1913,10 +1930,8 @@ impl FullscreenProbe {
             (fg.0 as isize, rc)
         };
         if let Some(prev) = self.last_checked {
-            if fg_raw == self.last_fg
-                && fg_rect == self.last_fg_rect
-                && now.duration_since(prev) < Duration::from_secs(4)
-            {
+            let same_fg = fg_raw == self.last_fg && fg_rect == self.last_fg_rect;
+            if Self::is_cache_fresh(same_fg, now.duration_since(prev)) {
                 return self.last_result;
             }
         }
@@ -3048,5 +3063,28 @@ mod tests {
         assert_eq!(p.terminal_preset, crate::launcher::TerminalPreset::WtPwsh.to_u8());
         assert!(!p.terminal_new_window);
         assert!(p.terminal_keep_open);
+    }
+
+    #[test]
+    fn test_fullscreen_probe_fallback_interval_and_watcher_buf_16k() {
+        assert_eq!(WATCH_BUF_DWORDS * size_of::<u32>(), 16 * 1024);
+        assert_eq!(FULLSCREEN_PROBE_FALLBACK, Duration::from_secs(20));
+        assert!(FullscreenProbe::is_cache_fresh(true, Duration::from_secs(4)));
+        assert!(FullscreenProbe::is_cache_fresh(true, Duration::from_secs(19)));
+        assert!(!FullscreenProbe::is_cache_fresh(true, Duration::from_secs(20)));
+        assert!(!FullscreenProbe::is_cache_fresh(false, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn test_single_instance_guard_named_conflict_and_release() {
+        let name = w!("Local\\GaugeTestUniqueMutexPhase4A");
+        let g1 = SingleInstanceGuard::acquire_named(name).expect("first acquire succeeds");
+        assert!(
+            SingleInstanceGuard::acquire_named(name).is_none(),
+            "second concurrent acquire must detect ERROR_ALREADY_EXISTS"
+        );
+        drop(g1);
+        let g2 = SingleInstanceGuard::acquire_named(name).expect("re-acquire after drop succeeds");
+        drop(g2);
     }
 }

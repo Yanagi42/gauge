@@ -21,11 +21,15 @@ use std::sync::Arc;
 use crate::pricing::CostBreakdown;
 use crate::sources::{
     clean_single_line, compute_running_hint, decode_file_uri, non_symlink_dir,
-    read_header_fingerprint, try_seek_for_tail, AdapterPoll, CharCount, FileSig, FlexTimestamp,
-    FlexU64, HeaderFingerprint, InternedStrSeed, OptFlexString, ParsedSession, SafeFs,
-    SourceAdapter, SourceScanResult,
+    read_header_fingerprint, retain_latest_turn_for_summary, try_seek_for_tail, AdapterPoll,
+    CharCount, FileSig, FlexTimestamp, FlexU64, HeaderFingerprint, InternedStrIdSeed,
+    OptFlexString, ParsedSession, SafeFs, SessionSummaryData, SourceAdapter, SourceScanResult,
 };
-use crate::stats::{intern_str, SourceKind, TurnRecord};
+use crate::stats::{
+    intern_str_id, push_tools_into_pool, LocalTzCache, SourceKind, StrId, TurnRecord,
+};
+#[cfg(test)]
+use crate::stats::turn_tool_ids_from_pool;
 
 const MAX_PROJECT_ROOT_BYTES: usize = 4 * 1024;
 const MAX_PROJECTS_JSON_BYTES: usize = 4 * 1024 * 1024;
@@ -40,11 +44,13 @@ struct CachedSessionFile {
     conversation_id: String,
     project_hash: String,
     summary: String,
-    default_model: Option<Arc<str>>,
+    default_model: Option<StrId>,
     first_user_preview: String,
     is_subagent: bool,
     parent_id: Option<String>,
     turns: Arc<[TurnRecord]>,
+    tool_pool: Arc<[StrId]>,
+    summary_data: Option<Arc<SessionSummaryData>>,
     last_step_running: bool,
     committed_skipped_lines: usize,
     trailing_skipped_lines: usize,
@@ -67,6 +73,7 @@ pub struct GeminiCliAdapter {
     projects_json_sig: Option<FileSig>,
     projects_lookup: HashMap<String, String>,
     session_hints: HashMap<String, (String, String)>,
+    summary_only: bool,
     has_scanned: bool,
     last_found_root: bool,
 }
@@ -92,6 +99,7 @@ impl GeminiCliAdapter {
             projects_json_sig: None,
             projects_lookup: HashMap::new(),
             session_hints: HashMap::new(),
+            summary_only: false,
             has_scanned: false,
             last_found_root: false,
         }
@@ -337,8 +345,22 @@ impl GeminiCliAdapter {
                     let Some(fh) = self.safe_fs.open_for_read(&file_path, freshly_canon) else {
                         continue;
                     };
-                    let prev = self.session_cache.remove(&file_path);
-                    let fresh = parse_or_tail_session_file(&file_path, fh, sig, prev);
+                    let prev = if self.summary_only {
+                        self.session_cache.remove(&file_path);
+                        None
+                    } else {
+                        self.session_cache.remove(&file_path)
+                    };
+                    let mut fresh = parse_or_tail_session_file(&file_path, fh, sig, prev);
+                    if self.summary_only {
+                        let mut tz = LocalTzCache::new();
+                        fresh.summary_data = Some(Arc::new(SessionSummaryData::from_turns(
+                            &fresh.turns,
+                            &mut tz,
+                        )));
+                        fresh.turns = retain_latest_turn_for_summary(&fresh.turns);
+                        fresh.tool_pool = Arc::from([]);
+                    }
                     files_reparsed += 1;
                     any_changed = true;
                     self.session_cache.insert(file_path.clone(), fresh);
@@ -441,6 +463,8 @@ impl GeminiCliAdapter {
                     parent_id: cached.parent_id.clone(),
                     parent_title: String::new(),
                     turns: Arc::clone(&cached.turns),
+                    tool_pool: Arc::clone(&cached.tool_pool),
+                    summary: cached.summary_data.clone(),
                     last_file_mtime_utc,
                     last_step_running: cached.last_step_running,
                     is_running_hint,
@@ -505,6 +529,68 @@ impl SourceAdapter for GeminiCliAdapter {
         self.scan_internal(scan_now_utc, self.has_scanned)
     }
 
+    fn set_summary_only(&mut self, enabled: bool) {
+        if self.summary_only != enabled {
+            self.summary_only = enabled;
+            self.session_cache.clear();
+            self.has_scanned = false;
+        }
+    }
+
+    fn load_full_session(&mut self, cid: &str, scan_now_utc: DateTime<Utc>) -> Option<ParsedSession> {
+        let target_path = self
+            .session_cache
+            .iter()
+            .find(|(_, c)| c.conversation_id == cid)
+            .map(|(p, _)| p.clone())?;
+        let (sig, fh) = self.safe_fs.open_safe_regular_file(&target_path)?;
+        let fresh = parse_or_tail_session_file(&target_path, fh, sig, None);
+        if fresh.turns.is_empty() {
+            return None;
+        }
+        let proj_dir = target_path.parent().and_then(Path::parent);
+        let proj_dir_name = proj_dir
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let proj_root_ws = proj_dir
+            .and_then(|d| self.project_root_cache.get(&d.join(".project_root")))
+            .map(|(_, ws)| ws.as_str())
+            .unwrap_or("");
+        let workspace = if !proj_root_ws.is_empty() {
+            proj_root_ws.to_string()
+        } else {
+            self.lookup_workspace_in_projects(proj_dir_name, &fresh.project_hash)
+        };
+        let title = if !fresh.summary.is_empty() {
+            fresh.summary.clone()
+        } else if !fresh.first_user_preview.is_empty() {
+            fresh.first_user_preview.clone()
+        } else if fresh.is_subagent {
+            "(子会话)".to_string()
+        } else {
+            fresh.conversation_id.clone()
+        };
+        let last_file_mtime_utc = sig.mtime_utc();
+        let is_running_hint =
+            compute_running_hint(fresh.last_step_running, last_file_mtime_utc, scan_now_utc);
+        Some(ParsedSession {
+            conversation_id: fresh.conversation_id,
+            title,
+            workspace,
+            source: SourceKind::GeminiCli,
+            is_subagent: fresh.is_subagent,
+            parent_id: fresh.parent_id,
+            parent_title: String::new(),
+            turns: fresh.turns,
+            tool_pool: fresh.tool_pool,
+            summary: None,
+            last_file_mtime_utc,
+            last_step_running: fresh.last_step_running,
+            is_running_hint,
+        })
+    }
+
     fn adopt_priced_turns(
         &mut self,
         _cid: &str,
@@ -560,10 +646,10 @@ struct CompactGeminiMsg {
     id: Option<String>,
     msg_type: GeminiMsgType,
     user_preview: Option<String>,
-    model: Option<Arc<str>>,
+    model: Option<StrId>,
     timestamp_utc: Option<DateTime<Utc>>,
     tokens: Option<GeminiTokens>,
-    tool_names: Box<[Arc<str>]>,
+    tool_names: Box<[StrId]>,
     has_running_tool: bool,
     has_thoughts_arr: bool,
     thoughts_arr_chars: u64,
@@ -577,7 +663,11 @@ impl CompactGeminiMsg {
         self.has_running_tool || self.tokens.is_none()
     }
 
-    fn to_turn(&self, default_model: Option<&Arc<str>>) -> Option<TurnRecord> {
+    fn to_turn(
+        &self,
+        default_model: Option<StrId>,
+        tool_pool: &mut Vec<StrId>,
+    ) -> Option<TurnRecord> {
         if self.msg_type != GeminiMsgType::Gemini {
             return None;
         }
@@ -599,27 +689,25 @@ impl CompactGeminiMsg {
         } else {
             0
         };
-        let model = self
-            .model
-            .clone()
-            .or_else(|| default_model.cloned())
-            .unwrap_or_else(|| intern_str("unknown"));
-        Some(TurnRecord {
-            step_index: 0,
-            timestamp_utc: self.timestamp_utc,
+        let model = self.model.or(default_model).unwrap_or(StrId::UNKNOWN);
+        let (tool_start, tool_len) = push_tools_into_pool(tool_pool, &self.tool_names);
+        Some(TurnRecord::new(
+            0,
+            self.timestamp_utc,
             model,
-            is_checkpoint: false,
+            false,
             input_tokens,
             cache_read_tokens,
-            cache_write_tokens: 0,
-            cache_write_1h_tokens: 0,
+            0,
+            0,
             output_tokens,
             reasoning_tokens,
-            tool_names: self.tool_names.clone(),
+            tool_start,
+            tool_len,
             thinking_chars,
-            gen_secs: None,
-            cost: CostBreakdown::default(),
-        })
+            None,
+            CostBreakdown::default(),
+        ))
     }
 }
 
@@ -628,7 +716,7 @@ struct SessionMetaState {
     session_id: String,
     project_hash: String,
     summary: String,
-    default_model: Option<Arc<str>>,
+    default_model: Option<StrId>,
     is_subagent: bool,
     parent_id: Option<String>,
 }
@@ -714,11 +802,11 @@ impl<'de> de::DeserializeSeed<'de> for GeminiTokensSeed {
 
 struct GeminiToolCallsSeed;
 impl<'de> de::DeserializeSeed<'de> for GeminiToolCallsSeed {
-    type Value = (Box<[Arc<str>]>, bool);
+    type Value = (Box<[StrId]>, bool);
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = (Box<[Arc<str>]>, bool);
+            type Value = (Box<[StrId]>, bool);
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("Gemini toolCalls array")
             }
@@ -749,11 +837,11 @@ impl<'de> de::DeserializeSeed<'de> for GeminiToolCallsSeed {
 
 struct GeminiToolCallItemSeed;
 impl<'de> de::DeserializeSeed<'de> for GeminiToolCallItemSeed {
-    type Value = (Option<Arc<str>>, bool);
+    type Value = (Option<StrId>, bool);
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = (Option<Arc<str>>, bool);
+            type Value = (Option<StrId>, bool);
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("Gemini toolCall object")
             }
@@ -763,7 +851,7 @@ impl<'de> de::DeserializeSeed<'de> for GeminiToolCallItemSeed {
                 while let Some(KeyStr(k)) = map.next_key::<KeyStr<'de>>()? {
                     match k.as_ref() {
                         "name" => {
-                            name = map.next_value_seed(InternedStrSeed)?;
+                            name = map.next_value_seed(InternedStrIdSeed)?;
                         }
                         "status" => {
                             if let OptFlexString(Some(s)) = map.next_value()? {
@@ -941,10 +1029,10 @@ impl<'de> de::DeserializeSeed<'de> for CompactGeminiMsgSeed {
                 let mut msg_type = GeminiMsgType::Other;
                 let mut display_content: Option<String> = None;
                 let mut content: Option<String> = None;
-                let mut model: Option<Arc<str>> = None;
+                let mut model: Option<StrId> = None;
                 let mut timestamp_utc: Option<DateTime<Utc>> = None;
                 let mut tokens: Option<GeminiTokens> = None;
-                let mut tool_names: Box<[Arc<str>]> = Box::new([]);
+                let mut tool_names: Box<[StrId]> = Box::new([]);
                 let mut has_running_tool = false;
                 let mut has_thoughts_arr = false;
                 let mut thoughts_arr_chars = 0u64;
@@ -975,7 +1063,7 @@ impl<'de> de::DeserializeSeed<'de> for CompactGeminiMsgSeed {
                             content = map.next_value_seed(GeminiUserTextSeed)?;
                         }
                         "model" => {
-                            model = map.next_value_seed(InternedStrSeed)?;
+                            model = map.next_value_seed(InternedStrIdSeed)?;
                         }
                         "timestamp" => {
                             let FlexTimestamp(ts) = map.next_value()?;
@@ -1127,7 +1215,7 @@ impl<'de, 'a> de::DeserializeSeed<'de> for GeminiClassicJsonSeed<'a> {
                             }
                         }
                         "model" => {
-                            if let Some(m) = map.next_value_seed(InternedStrSeed)? {
+                            if let Some(m) = map.next_value_seed(InternedStrIdSeed)? {
                                 self.meta.default_model = Some(m);
                             }
                         }
@@ -1208,7 +1296,7 @@ fn parse_session_json(path: &Path, fh: File, sig: FileSig) -> CachedSessionFile 
         return empty_cached_session(path, sig, 0, false);
     }
     let limited = fh.take(MAX_SESSION_JSON_BYTES as u64);
-    let mut reader = BufReader::with_capacity(64 * 1024, limited);
+    let mut reader = BufReader::with_capacity(32 * 1024, limited);
     // Strip optional UTF-8 BOM cleanly before feeding serde_json::Deserializer.
     if let Ok(peek) = reader.fill_buf() {
         if peek.starts_with(&[0xEF, 0xBB, 0xBF]) {
@@ -1241,7 +1329,7 @@ fn try_tail_session_jsonl(
     prev: &CachedSessionFile,
 ) -> Option<CachedSessionFile> {
     let fh = fh_opt?;
-    let mut reader = BufReader::with_capacity(64 * 1024, fh);
+    let mut reader = BufReader::with_capacity(32 * 1024, fh);
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut offset = prev.committed_offset;
     let mut committed_offset = prev.committed_offset;
@@ -1312,9 +1400,10 @@ fn try_tail_session_jsonl(
     }
 
     let mut turns_vec = prev.turns.to_vec();
+    let mut tool_pool = prev.tool_pool.to_vec();
     for msg in &new_msgs {
-        if let Some(mut turn) = msg.to_turn(default_model.as_ref()) {
-            turn.step_index = turns_vec.len() as i64;
+        if let Some(mut turn) = msg.to_turn(default_model, &mut tool_pool) {
+            turn.set_step_index(turns_vec.len() as i64);
             turns_vec.push(turn);
         }
     }
@@ -1333,6 +1422,8 @@ fn try_tail_session_jsonl(
         is_subagent: prev.is_subagent,
         parent_id: prev.parent_id.clone(),
         turns: turns_vec.into(),
+        tool_pool: tool_pool.into(),
+        summary_data: None,
         last_step_running,
         committed_skipped_lines,
         trailing_skipped_lines,
@@ -1345,7 +1436,7 @@ fn parse_session_jsonl(
     sig: FileSig,
     header: HeaderFingerprint,
 ) -> CachedSessionFile {
-    let mut reader = BufReader::with_capacity(64 * 1024, fh);
+    let mut reader = BufReader::with_capacity(32 * 1024, fh);
     let mut meta = SessionMetaState::default();
     let mut messages: Vec<CompactGeminiMsg> = Vec::new();
     let mut committed_skipped_lines = 0usize;
@@ -1557,7 +1648,7 @@ fn apply_meta_fields_value(meta: &mut SessionMetaState, map: &serde_json::Map<St
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        meta.default_model = Some(intern_str(m));
+        meta.default_model = Some(intern_str_id(m));
     }
     if let Some(kind) = map.get("kind").and_then(Value::as_str) {
         meta.is_subagent = kind.trim().eq_ignore_ascii_case("subagent");
@@ -1605,7 +1696,7 @@ fn compact_msg_from_value_map(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(intern_str);
+        .map(intern_str_id);
     let timestamp_utc = crate::sources::parse_timestamp_utc(msg.get("timestamp"));
     let tokens = msg.get("tokens").and_then(Value::as_object).map(|tok| GeminiTokens {
         input: crate::sources::val_to_u64(tok.get("input")),
@@ -1638,7 +1729,7 @@ fn apply_msg_patch(target: &mut CompactGeminiMsg, patch: &serde_json::Map<String
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        target.model = Some(intern_str(m));
+        target.model = Some(intern_str_id(m));
     }
     if let Some(ts) = patch.get("timestamp") {
         target.timestamp_utc = crate::sources::parse_timestamp_utc(Some(ts));
@@ -1716,6 +1807,7 @@ fn finalize_session(
 
     let mut first_user_preview = String::new();
     let mut turns: Vec<TurnRecord> = Vec::new();
+    let mut tool_pool: Vec<StrId> = Vec::new();
     let mut id_to_slot: HashMap<&str, usize> = HashMap::new();
 
     for msg in messages {
@@ -1727,7 +1819,7 @@ fn finalize_session(
             }
             continue;
         }
-        let Some(turn) = msg.to_turn(meta.default_model.as_ref()) else {
+        let Some(turn) = msg.to_turn(meta.default_model, &mut tool_pool) else {
             continue;
         };
         if let Some(id) = msg.id.as_deref() {
@@ -1744,7 +1836,7 @@ fn finalize_session(
     }
 
     for (idx, t) in turns.iter_mut().enumerate() {
-        t.step_index = idx as i64;
+        t.set_step_index(idx as i64);
     }
 
     let last_step_running = messages.last().map(CompactGeminiMsg::is_running).unwrap_or(false);
@@ -1764,6 +1856,8 @@ fn finalize_session(
         is_subagent,
         parent_id,
         turns: turns.into(),
+        tool_pool: tool_pool.into(),
+        summary_data: None,
         last_step_running,
         committed_skipped_lines,
         trailing_skipped_lines,
@@ -1789,13 +1883,15 @@ fn empty_cached_session(
         is_subagent: false,
         parent_id: None,
         turns: Arc::from(Vec::new()),
+        tool_pool: Arc::from([]),
+        summary_data: None,
         last_step_running: false,
         committed_skipped_lines: skipped_lines,
         trailing_skipped_lines: 0,
     }
 }
 
-fn extract_tools_from_value(val: Option<&Value>) -> (Box<[Arc<str>]>, bool) {
+fn extract_tools_from_value(val: Option<&Value>) -> (Box<[StrId]>, bool) {
     let Some(Value::Array(arr)) = val else {
         return (Box::new([]), false);
     };
@@ -1809,7 +1905,7 @@ fn extract_tools_from_value(val: Option<&Value>) -> (Box<[Arc<str>]>, bool) {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                names.push(intern_str(name));
+                names.push(intern_str_id(name));
             }
             if let Some(status) = o.get("status").and_then(Value::as_str) {
                 let s = status.trim().to_ascii_lowercase();
@@ -2244,33 +2340,36 @@ mod tests {
         assert_eq!(s1.turns.len(), 3);
 
         let t1 = &s1.turns[0];
-        assert_eq!(&*t1.model, "gemini-2.5-pro");
-        assert_eq!(t1.cache_read_tokens, 6000);
-        assert_eq!(t1.input_tokens, 4300);
-        assert_eq!(t1.cache_write_tokens, 0);
-        assert_eq!(t1.cache_write_1h_tokens, 0);
-        assert_eq!(t1.output_tokens, 1700);
-        assert_eq!(t1.reasoning_tokens, 1200);
+        assert_eq!(t1.model_str(), "gemini-2.5-pro");
+        assert_eq!(t1.cache_read_tokens(), 6000);
+        assert_eq!(t1.input_tokens(), 4300);
+        assert_eq!(t1.cache_write_tokens(), 0);
+        assert_eq!(t1.cache_write_1h_tokens(), 0);
+        assert_eq!(t1.output_tokens(), 1700);
+        assert_eq!(t1.reasoning_tokens(), 1200);
         assert_eq!(t1.total_input(), 10300);
         assert_eq!(t1.total_tokens(), 12000);
         assert!(t1.has_thinking());
-        let t1_tools: Vec<&str> = t1.tool_names.iter().map(AsRef::as_ref).collect();
+        let t1_tools: Vec<&str> = turn_tool_ids_from_pool(&s1.tool_pool, t1)
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
         assert_eq!(t1_tools, vec!["read_file", "run_shell_command"]);
-        assert_eq!(t1.cost, CostBreakdown::default());
+        assert_eq!(t1.cost_breakdown(), CostBreakdown::default());
 
         let t2 = &s1.turns[1];
-        assert_eq!(t2.cache_read_tokens, 500);
-        assert_eq!(t2.input_tokens, 1500);
-        assert_eq!(t2.output_tokens, 250);
-        assert_eq!(t2.reasoning_tokens, 0);
-        assert!(t2.thinking_chars > 0);
+        assert_eq!(t2.cache_read_tokens(), 500);
+        assert_eq!(t2.input_tokens(), 1500);
+        assert_eq!(t2.output_tokens(), 250);
+        assert_eq!(t2.reasoning_tokens(), 0);
+        assert!(t2.thinking_chars() > 0);
         assert!(t2.has_thinking());
 
         let t3 = &s1.turns[2];
-        assert_eq!(t3.cache_read_tokens, 100);
-        assert_eq!(t3.input_tokens, 25);
-        assert_eq!(t3.output_tokens, 40);
-        assert_eq!(t3.thinking_chars, 0);
+        assert_eq!(t3.cache_read_tokens(), 100);
+        assert_eq!(t3.input_tokens(), 25);
+        assert_eq!(t3.output_tokens(), 40);
+        assert_eq!(t3.thinking_chars(), 0);
         assert!(!t3.has_thinking());
 
         let s2 = res
@@ -2378,18 +2477,21 @@ mod tests {
         assert_eq!(s.title, "Updated Title Via Set");
         assert_eq!(s.turns.len(), 2);
 
-        assert_eq!(s.turns[0].input_tokens, 850);
-        assert_eq!(s.turns[0].cache_read_tokens, 200);
-        assert_eq!(s.turns[0].output_tokens, 420);
-        assert_eq!(s.turns[0].reasoning_tokens, 300);
-        let t0_tools: Vec<&str> = s.turns[0].tool_names.iter().map(AsRef::as_ref).collect();
+        assert_eq!(s.turns[0].input_tokens(), 850);
+        assert_eq!(s.turns[0].cache_read_tokens(), 200);
+        assert_eq!(s.turns[0].output_tokens(), 420);
+        assert_eq!(s.turns[0].reasoning_tokens(), 300);
+        let t0_tools: Vec<&str> = turn_tool_ids_from_pool(&s.tool_pool, &s.turns[0])
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
         assert_eq!(t0_tools, vec!["grep_search"]);
 
-        assert_eq!(s.turns[1].input_tokens, 810);
-        assert_eq!(s.turns[1].cache_read_tokens, 1200);
-        assert_eq!(s.turns[1].output_tokens, 300);
-        assert_eq!(s.turns[1].reasoning_tokens, 220);
-        assert!(s.turns[1].timestamp_utc.is_some());
+        assert_eq!(s.turns[1].input_tokens(), 810);
+        assert_eq!(s.turns[1].cache_read_tokens(), 1200);
+        assert_eq!(s.turns[1].output_tokens(), 300);
+        assert_eq!(s.turns[1].reasoning_tokens(), 220);
+        assert!(s.turns[1].timestamp_utc().is_some());
     }
 
     #[test]
@@ -2416,10 +2518,10 @@ mod tests {
         assert_eq!(res.sessions.len(), 1);
         let turns = &res.sessions[0].turns;
         assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0].input_tokens, 300);
-        assert_eq!(turns[0].cache_read_tokens, 100);
-        assert_eq!(turns[0].output_tokens, 100);
-        assert_eq!(turns[0].reasoning_tokens, 10);
+        assert_eq!(turns[0].input_tokens(), 300);
+        assert_eq!(turns[0].cache_read_tokens(), 100);
+        assert_eq!(turns[0].output_tokens(), 100);
+        assert_eq!(turns[0].reasoning_tokens(), 10);
     }
 
     #[test]
@@ -2539,7 +2641,7 @@ mod tests {
         assert_eq!(r1.files_cached, 0);
         assert_eq!(r1.skipped_empty, 1);
         assert_eq!(r1.sessions.len(), 1);
-        assert_eq!(r1.sessions[0].turns[0].output_tokens, 50);
+        assert_eq!(r1.sessions[0].turns[0].output_tokens(), 50);
         assert_eq!(
             adapter.lookup_session_hint("parent-no-turns"),
             Some(("Parent Hint Title".to_string(), "/repo/cache-test".to_string()))
@@ -2565,7 +2667,7 @@ mod tests {
         assert_eq!(r3.files_reparsed, 1);
         assert_eq!(r3.files_cached, 1);
         assert_eq!(r3.sessions[0].title, "Cached Session Updated");
-        assert_eq!(r3.sessions[0].turns[0].output_tokens, 175);
+        assert_eq!(r3.sessions[0].turns[0].output_tokens(), 175);
 
         fs::remove_file(&active_path).unwrap();
         let r4 = adapter.scan(Utc::now());

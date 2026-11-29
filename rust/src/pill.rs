@@ -7,22 +7,29 @@
 //!   - Restrained Obsidian Charcoal or Warm Paper theme (zero AI neon cyan/purple/mint!).
 //!   - No redundant hover popup: hovering smoothly illuminates the rim; left-click opens dashboard.
 
+use std::f32::consts::PI;
+use std::mem::{size_of, zeroed};
+use std::ptr;
+
 use chrono::Utc;
-use windows::core::{w, Result};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::core::{w, Result, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
-use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, ExtTextOutW,
+    GdiFlush, GetTextExtentPoint32W, GetTextFaceW, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
+    ETO_CLIPPED, ETO_OPAQUE, FF_DONTCARE, FW_MEDIUM, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ,
+    OUT_DEFAULT_PRECIS, TRANSPARENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, SetForegroundWindow, TrackPopupMenu,
-    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    UpdateLayeredWindow, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA,
 };
 
-use crate::d2d::{
-    draw_area_series, draw_line, draw_ring_gauge, draw_text, fill_circle, fill_round_rect,
-    linear_v_brush, load_color, rect_f, rgba, stroke_round_rect, theme_for, with_alpha,
-    D2DFactories, Fonts, LayeredSurface, Theme,
-};
+use crate::d2d::{load_color, rgba, theme_for, with_alpha, Theme};
 use crate::launcher::{
     TerminalAvailability, TerminalConfig, TerminalPreset, WtProfileEntry, WtProfileKind,
 };
@@ -111,8 +118,8 @@ fn severity_to_u8(s: AlertSeverity) -> u8 {
 }
 
 fn quantize_spark_y(pct: f32) -> u8 {
-    // Sparkline plot height is 14 DIP (PILL_H_STD - 16); 0.5 DIP buckets -> 0..=28.
-    (pct.clamp(0.0, 100.0) * 0.28).round() as u8
+    // Sparkline plot height is 14 DIP (PILL_H_STD - 16); 1.0 DIP buckets -> 0..=14.
+    (pct.clamp(0.0, 100.0) * 0.14).round() as u8
 }
 
 fn cpu_color_band(pct: f32) -> u8 {
@@ -203,8 +210,760 @@ fn segs_visually_equal(a: &[PillTokenSeg], b: &[PillTokenSeg]) -> bool {
             .all(|(x, y)| x.text == y.text && x.color_tag == y.color_tag)
 }
 
+const PILL_UTF16_STACK: usize = 64;
+
+#[inline]
+fn with_pill_utf16<R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+    let mut stack = [0u16; PILL_UTF16_STACK];
+    let mut len = 0usize;
+    let mut overflow = false;
+    for u in text.encode_utf16() {
+        if len < PILL_UTF16_STACK {
+            stack[len] = u;
+            len += 1;
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    if !overflow {
+        f(&stack[..len])
+    } else {
+        let heap: Vec<u16> = text.encode_utf16().collect();
+        f(&heap)
+    }
+}
+
+unsafe fn create_bgra_dib_with_bits(dc: HDC, width_px: i32, height_px: i32) -> Result<(HBITMAP, *mut u32)> {
+    let mut bi: BITMAPINFO = zeroed();
+    bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = width_px;
+    bi.bmiHeader.biHeight = -height_px;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB.0;
+    let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+    let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+    if bits.is_null() {
+        let _ = DeleteObject(bmp);
+        return Err(windows::core::Error::from_win32());
+    }
+    Ok((bmp, bits as *mut u32))
+}
+
+/// Picks the best installed monospace font via pure GDI (`GetTextFaceW`, ~0.1 ms, zero DirectWrite/COM).
+unsafe fn pick_gdi_mono_family(dc: HDC) -> PCWSTR {
+    let candidates: &[(&str, PCWSTR)] = &[
+        ("Maple Mono Normal NF CN", w!("Maple Mono Normal NF CN")),
+        ("JetBrainsMonoNL Nerd Font", w!("JetBrainsMonoNL Nerd Font")),
+        ("Cascadia Mono", w!("Cascadia Mono")),
+        ("Consolas", w!("Consolas")),
+    ];
+    let mut face_buf = [0u16; 64];
+    for &(expected, wide) in candidates {
+        let hf = CreateFontW(
+            -16,
+            0,
+            0,
+            0,
+            FW_SEMIBOLD.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            ANTIALIASED_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            wide,
+        );
+        if !hf.0.is_null() {
+            let prev = SelectObject(dc, hf);
+            let n = GetTextFaceW(dc, Some(&mut face_buf));
+            let _ = SelectObject(dc, prev);
+            let _ = DeleteObject(hf);
+            if n > 0 {
+                let actual = String::from_utf16_lossy(&face_buf[..(n as usize).saturating_sub(1)]);
+                if actual.eq_ignore_ascii_case(expected) {
+                    return wide;
+                }
+            }
+        }
+    }
+    w!("Consolas")
+}
+
+/// Zero-Direct2D / zero-DirectWrite / zero-WARP premultiplied-BGRA CPU-SDF surface +
+/// 2×-supersampled GDI grayscale-AA text rasterizer for the floating corner capsule.
+/// Keeps the resident pill process free of `d3d10warp.dll`, `d3d11.dll`, `dxgi.dll`,
+/// and WARP threadpools (~1.6 MB graphics footprint, 4 threads total).
+struct CpuPillSurface {
+    dc: HDC,
+    bmp: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits: *mut u32,
+    width_px: i32,
+    height_px: i32,
+    dpi: f32,
+
+    text_dc: HDC,
+    text_bmp: HBITMAP,
+    text_old: HGDIOBJ,
+    text_bits: *mut u32,
+    text_w: i32,
+    text_h: i32,
+    mono_family: PCWSTR,
+    font_tok_2x: HFONT,
+    font_num_2x: HFONT,
+    font_dpi_i: i32,
+}
+
+impl CpuPillSurface {
+    fn new(width_px: i32, height_px: i32, dpi: f32) -> Result<Self> {
+        let w = width_px.max(1);
+        let h = height_px.max(1);
+        let tw = (w * 2).max(2);
+        let th = (h * 2).max(2);
+        unsafe {
+            let dc = CreateCompatibleDC(HDC::default());
+            if dc.is_invalid() {
+                return Err(windows::core::Error::from_win32());
+            }
+            let (bmp, bits) = match create_bgra_dib_with_bits(dc, w, h) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = DeleteDC(dc);
+                    return Err(e);
+                }
+            };
+            let old_obj = SelectObject(dc, bmp);
+
+            let text_dc = CreateCompatibleDC(HDC::default());
+            if text_dc.is_invalid() {
+                let _ = SelectObject(dc, old_obj);
+                let _ = DeleteObject(bmp);
+                let _ = DeleteDC(dc);
+                return Err(windows::core::Error::from_win32());
+            }
+            let (text_bmp, text_bits) = match create_bgra_dib_with_bits(text_dc, tw, th) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = DeleteDC(text_dc);
+                    let _ = SelectObject(dc, old_obj);
+                    let _ = DeleteObject(bmp);
+                    let _ = DeleteDC(dc);
+                    return Err(e);
+                }
+            };
+            let text_old = SelectObject(text_dc, text_bmp);
+            SetBkMode(text_dc, TRANSPARENT);
+            SetBkColor(text_dc, COLORREF(0x0000_0000));
+            SetTextColor(text_dc, COLORREF(0x00FF_FFFF));
+
+            let mono_family = pick_gdi_mono_family(text_dc);
+            let mut surf = Self {
+                dc,
+                bmp,
+                old_obj,
+                bits,
+                width_px: w,
+                height_px: h,
+                dpi,
+                text_dc,
+                text_bmp,
+                text_old,
+                text_bits,
+                text_w: tw,
+                text_h: th,
+                mono_family,
+                font_tok_2x: HFONT::default(),
+                font_num_2x: HFONT::default(),
+                font_dpi_i: 0,
+            };
+            surf.ensure_fonts(dpi);
+            Ok(surf)
+        }
+    }
+
+    fn ensure_fonts(&mut self, dpi: f32) {
+        let dpi_i = dpi.round().max(96.0) as i32;
+        if self.font_dpi_i == dpi_i && !self.font_tok_2x.0.is_null() && !self.font_num_2x.0.is_null() {
+            return;
+        }
+        let scale = dpi / 96.0;
+        let tok_h2 = -((12.0 * scale * 2.0).round() as i32).max(16);
+        let num_h2 = -((10.5 * scale * 2.0).round() as i32).max(14);
+        unsafe {
+            if !self.font_tok_2x.0.is_null() {
+                let _ = DeleteObject(self.font_tok_2x);
+            }
+            if !self.font_num_2x.0.is_null() {
+                let _ = DeleteObject(self.font_num_2x);
+            }
+            self.font_tok_2x = CreateFontW(
+                tok_h2,
+                0,
+                0,
+                0,
+                FW_SEMIBOLD.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as u32,
+                OUT_DEFAULT_PRECIS.0 as u32,
+                CLIP_DEFAULT_PRECIS.0 as u32,
+                ANTIALIASED_QUALITY.0 as u32,
+                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                self.mono_family,
+            );
+            self.font_num_2x = CreateFontW(
+                num_h2,
+                0,
+                0,
+                0,
+                FW_MEDIUM.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as u32,
+                OUT_DEFAULT_PRECIS.0 as u32,
+                CLIP_DEFAULT_PRECIS.0 as u32,
+                ANTIALIASED_QUALITY.0 as u32,
+                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                self.mono_family,
+            );
+        }
+        self.font_dpi_i = dpi_i;
+    }
+
+    fn resize(&mut self, width_px: i32, height_px: i32, dpi: f32) -> Result<()> {
+        let w = width_px.max(1);
+        let h = height_px.max(1);
+        self.dpi = dpi;
+        self.ensure_fonts(dpi);
+        if self.width_px != w || self.height_px != h {
+            unsafe {
+                let (new_bmp, new_bits) = create_bgra_dib_with_bits(self.dc, w, h)?;
+                let prev = SelectObject(self.dc, new_bmp);
+                let _ = DeleteObject(prev);
+                self.bmp = new_bmp;
+                self.bits = new_bits;
+                self.width_px = w;
+                self.height_px = h;
+
+                let tw = (w * 2).max(2);
+                let th = (h * 2).max(2);
+                if self.text_w < tw || self.text_h < th || self.text_w > tw + 128 {
+                    let (nb, nbits) = create_bgra_dib_with_bits(self.text_dc, tw, th)?;
+                    let prev_t = SelectObject(self.text_dc, nb);
+                    let _ = DeleteObject(prev_t);
+                    self.text_bmp = nb;
+                    self.text_bits = nbits;
+                    self.text_w = tw;
+                    self.text_h = th;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn size_px(&self) -> (i32, i32) {
+        (self.width_px, self.height_px)
+    }
+
+    fn dpi(&self) -> f32 {
+        self.dpi
+    }
+
+    fn measure_text_dip(&self, text: &str, is_num: bool, dpi: f32) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let scale = (dpi / 96.0).max(0.5);
+        let hf = if is_num { self.font_num_2x } else { self.font_tok_2x };
+        with_pill_utf16(text, |wide| unsafe {
+            let prev = SelectObject(self.text_dc, hf);
+            let mut sz = SIZE::default();
+            let ok = GetTextExtentPoint32W(self.text_dc, wide, &mut sz).as_bool();
+            let _ = SelectObject(self.text_dc, prev);
+            if ok && sz.cx > 0 {
+                (sz.cx as f32 / (2.0 * scale)).ceil()
+            } else {
+                (text.chars().count() as f32 * 7.2).ceil()
+            }
+        })
+    }
+
+    #[inline]
+    fn pixels_mut(&mut self) -> &mut [u32] {
+        unsafe { std::slice::from_raw_parts_mut(self.bits, (self.width_px * self.height_px) as usize) }
+    }
+
+    fn clear_transparent(&mut self) {
+        self.pixels_mut().fill(0);
+    }
+
+    /// Premultiplied-BGRA Porter-Duff `SrcOver` pixel composite (`r,g,b <= a` invariant guaranteed).
+    #[inline]
+    fn blend_px(&mut self, x: i32, y: i32, col: D2D1_COLOR_F, cov: f32) {
+        if x < 0 || y < 0 || x >= self.width_px || y >= self.height_px {
+            return;
+        }
+        let sa = (col.a * cov).clamp(0.0, 1.0);
+        if sa <= 1.0 / 512.0 {
+            return;
+        }
+        let idx = (y * self.width_px + x) as usize;
+        let dst = unsafe { *self.bits.add(idx) };
+        let da = ((dst >> 24) & 0xFF) as f32 * (1.0 / 255.0);
+        let dr = ((dst >> 16) & 0xFF) as f32 * (1.0 / 255.0);
+        let dg = ((dst >> 8) & 0xFF) as f32 * (1.0 / 255.0);
+        let db = (dst & 0xFF) as f32 * (1.0 / 255.0);
+        let inv = 1.0 - sa;
+        let oa = (sa + da * inv).clamp(0.0, 1.0);
+        let or = (col.r * sa + dr * inv).clamp(0.0, oa);
+        let og = (col.g * sa + dg * inv).clamp(0.0, oa);
+        let ob = (col.b * sa + db * inv).clamp(0.0, oa);
+        let pa = (oa * 255.0 + 0.5) as u32;
+        let pr = ((or * 255.0 + 0.5) as u32).min(pa);
+        let pg = ((og * 255.0 + 0.5) as u32).min(pa);
+        let pb = ((ob * 255.0 + 0.5) as u32).min(pa);
+        unsafe {
+            *self.bits.add(idx) = (pa << 24) | (pr << 16) | (pg << 8) | pb;
+        }
+    }
+
+    #[inline]
+    fn sdf_round_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, rad: f32) -> f32 {
+        let r = rad.min(hx).min(hy).max(0.0);
+        let qx = (px - cx).abs() - (hx - r);
+        let qy = (py - cy).abs() - (hy - r);
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+    }
+
+    fn fill_soft_shadow_round_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rad: f32,
+        blur_dip: f32,
+        col: D2D1_COLOR_F,
+    ) {
+        let s = self.dpi / 96.0;
+        let cx = (x + w * 0.5) * s;
+        let cy = (y + h * 0.5) * s;
+        let hx = (w * 0.5) * s;
+        let hy = (h * 0.5) * s;
+        let r = rad * s;
+        let blur = (blur_dip * s).max(1.0);
+        let x0 = ((x - blur_dip) * s).floor().max(0.0) as i32;
+        let y0 = ((y - blur_dip) * s).floor().max(0.0) as i32;
+        let x1 = ((x + w + blur_dip) * s).ceil().min(self.width_px as f32) as i32;
+        let y1 = ((y + h + blur_dip) * s).ceil().min(self.height_px as f32) as i32;
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                let d = Self::sdf_round_box(fx, fy, cx, cy, hx, hy, r);
+                if d < blur {
+                    let t = ((blur - d) / (blur + 1.0)).clamp(0.0, 1.0);
+                    let smooth = t * t * (3.0 - 2.0 * t);
+                    self.blend_px(px, py, col, smooth);
+                }
+            }
+        }
+    }
+
+    fn fill_round_rect_vgrad(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rad: f32,
+        top: D2D1_COLOR_F,
+        bot: D2D1_COLOR_F,
+    ) {
+        let s = self.dpi / 96.0;
+        let cx = (x + w * 0.5) * s;
+        let cy = (y + h * 0.5) * s;
+        let hx = (w * 0.5) * s;
+        let hy = (h * 0.5) * s;
+        let r = rad * s;
+        let y_top_px = y * s;
+        let inv_h_px = 1.0 / (h * s).max(1.0);
+        let x0 = (x * s - 1.5).floor().max(0.0) as i32;
+        let y0 = (y * s - 1.5).floor().max(0.0) as i32;
+        let x1 = ((x + w) * s + 1.5).ceil().min(self.width_px as f32) as i32;
+        let y1 = ((y + h) * s + 1.5).ceil().min(self.height_px as f32) as i32;
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            let t = ((fy - y_top_px) * inv_h_px).clamp(0.0, 1.0);
+            let col = D2D1_COLOR_F {
+                r: top.r + (bot.r - top.r) * t,
+                g: top.g + (bot.g - top.g) * t,
+                b: top.b + (bot.b - top.b) * t,
+                a: top.a + (bot.a - top.a) * t,
+            };
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                let d = Self::sdf_round_box(fx, fy, cx, cy, hx, hy, r);
+                if d < 0.75 {
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    self.blend_px(px, py, col, cov);
+                }
+            }
+        }
+    }
+
+    fn stroke_round_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rad: f32,
+        col: D2D1_COLOR_F,
+        stroke_dip: f32,
+    ) {
+        let s = self.dpi / 96.0;
+        let cx = (x + w * 0.5) * s;
+        let cy = (y + h * 0.5) * s;
+        let hx = (w * 0.5) * s;
+        let hy = (h * 0.5) * s;
+        let r = rad * s;
+        let half_sw = (stroke_dip * s * 0.5).max(0.35);
+        let pad = half_sw + 1.5;
+        let x0 = (x * s - pad).floor().max(0.0) as i32;
+        let y0 = (y * s - pad).floor().max(0.0) as i32;
+        let x1 = ((x + w) * s + pad).ceil().min(self.width_px as f32) as i32;
+        let y1 = ((y + h) * s + pad).ceil().min(self.height_px as f32) as i32;
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                let d = Self::sdf_round_box(fx, fy, cx, cy, hx, hy, r).abs();
+                if d < half_sw + 0.75 {
+                    let cov = (half_sw + 0.5 - d).clamp(0.0, 1.0);
+                    self.blend_px(px, py, col, cov);
+                }
+            }
+        }
+    }
+
+    fn fill_circle(&mut self, cx_dip: f32, cy_dip: f32, r_dip: f32, col: D2D1_COLOR_F) {
+        let s = self.dpi / 96.0;
+        let cx = cx_dip * s;
+        let cy = cy_dip * s;
+        let r = r_dip * s;
+        let x0 = (cx - r - 1.5).floor().max(0.0) as i32;
+        let y0 = (cy - r - 1.5).floor().max(0.0) as i32;
+        let x1 = (cx + r + 1.5).ceil().min(self.width_px as f32) as i32;
+        let y1 = (cy + r + 1.5).ceil().min(self.height_px as f32) as i32;
+        for py in y0..y1 {
+            let dy = py as f32 + 0.5 - cy;
+            for px in x0..x1 {
+                let dx = px as f32 + 0.5 - cx;
+                let d = dx.hypot(dy) - r;
+                if d < 0.75 {
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    self.blend_px(px, py, col, cov);
+                }
+            }
+        }
+    }
+
+    fn draw_line_aa(
+        &mut self,
+        x0_dip: f32,
+        y0_dip: f32,
+        x1_dip: f32,
+        y1_dip: f32,
+        col: D2D1_COLOR_F,
+        width_dip: f32,
+    ) {
+        let s = self.dpi / 96.0;
+        let ax = x0_dip * s;
+        let ay = y0_dip * s;
+        let bx = x1_dip * s;
+        let by = y1_dip * s;
+        let half_w = (width_dip * s * 0.5).max(0.4);
+        let pad = half_w + 1.5;
+        let min_x = (ax.min(bx) - pad).floor().max(0.0) as i32;
+        let max_x = (ax.max(bx) + pad).ceil().min(self.width_px as f32) as i32;
+        let min_y = (ay.min(by) - pad).floor().max(0.0) as i32;
+        let max_y = (ay.max(by) + pad).ceil().min(self.height_px as f32) as i32;
+        let abx = bx - ax;
+        let aby = by - ay;
+        let len2 = abx * abx + aby * aby;
+        for py in min_y..max_y {
+            let fy = py as f32 + 0.5;
+            for px in min_x..max_x {
+                let fx = px as f32 + 0.5;
+                let t = if len2 > 1e-6 {
+                    (((fx - ax) * abx + (fy - ay) * aby) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dx = fx - (ax + abx * t);
+                let dy = fy - (ay + aby * t);
+                let d = dx.hypot(dy) - half_w;
+                if d < 0.75 {
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    self.blend_px(px, py, col, cov);
+                }
+            }
+        }
+    }
+
+    fn draw_area_series(
+        &mut self,
+        pts: &[(f32, f32)],
+        y_base_dip: f32,
+        y_top_dip: f32,
+        line_col: D2D1_COLOR_F,
+        stroke_dip: f32,
+        fill_alpha: f32,
+    ) {
+        if pts.len() < 2 {
+            return;
+        }
+        let s = self.dpi / 96.0;
+        if fill_alpha > 0.0 {
+            let yb = y_base_dip * s;
+            let yt = y_top_dip * s;
+            let inv_span = 1.0 / (yb - yt).max(1.0);
+            let x0 = (pts[0].0 * s).floor().max(0.0) as i32;
+            let x1 = (pts[pts.len() - 1].0 * s).ceil().min(self.width_px as f32) as i32;
+            let y0 = yt.floor().max(0.0) as i32;
+            let y1 = yb.ceil().min(self.height_px as f32) as i32;
+            let mut seg = 0usize;
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                while seg + 2 < pts.len() && pts[seg + 1].0 * s < fx {
+                    seg += 1;
+                }
+                let ax = pts[seg].0 * s;
+                let ay = pts[seg].1 * s;
+                let bx = pts[seg + 1].0 * s;
+                let by = pts[seg + 1].1 * s;
+                let t = if (bx - ax).abs() > 1e-4 {
+                    ((fx - ax) / (bx - ax)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let curve_y = ay + (by - ay) * t;
+                for py in y0..y1 {
+                    let fy = py as f32 + 0.5;
+                    if fy >= curve_y - 0.5 && fy <= yb {
+                        let edge = (fy - curve_y + 0.5).clamp(0.0, 1.0);
+                        let grad = (1.0 - ((fy - yt) * inv_span).clamp(0.0, 1.0)) * fill_alpha;
+                        self.blend_px(px, py, with_alpha(line_col, grad), edge);
+                    }
+                }
+            }
+        }
+        for seg in pts.windows(2) {
+            self.draw_line_aa(seg[0].0, seg[0].1, seg[1].0, seg[1].1, line_col, stroke_dip);
+        }
+    }
+
+    /// Exact analytical circular track + rounded-cap clockwise arc gauge (12 o'clock start).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_ring_gauge(
+        &mut self,
+        cx_dip: f32,
+        cy_dip: f32,
+        r_dip: f32,
+        stroke_dip: f32,
+        pct: f32,
+        track_col: D2D1_COLOR_F,
+        arc_col: D2D1_COLOR_F,
+    ) {
+        let s = self.dpi / 96.0;
+        let cx = cx_dip * s;
+        let cy = cy_dip * s;
+        let r = r_dip * s;
+        let half_sw = (stroke_dip * s * 0.5).max(0.5);
+        let pad = r + half_sw + 1.5;
+        let x0 = (cx - pad).floor().max(0.0) as i32;
+        let y0 = (cy - pad).floor().max(0.0) as i32;
+        let x1 = (cx + pad).ceil().min(self.width_px as f32) as i32;
+        let y1 = (cy + pad).ceil().min(self.height_px as f32) as i32;
+
+        let frac = (pct / 100.0).clamp(0.0, 1.0);
+        let sweep = frac * 2.0 * PI;
+        let cap0_x = cx;
+        let cap0_y = cy - r;
+        let cap1_x = cx + r * sweep.sin();
+        let cap1_y = cy - r * sweep.cos();
+
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            let dy = fy - cy;
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                let dx = fx - cx;
+                let dist_c = dx.hypot(dy);
+                let d_ring = (dist_c - r).abs() - half_sw;
+                if d_ring < 0.75 {
+                    let track_cov = (0.5 - d_ring).clamp(0.0, 1.0);
+                    self.blend_px(px, py, track_col, track_cov);
+                }
+                if frac > 0.004 {
+                    let d_arc = if frac >= 0.996 {
+                        d_ring
+                    } else {
+                        // Clockwise angle from 12 o'clock (0..2*PI).
+                        let ang = (dy.atan2(dx) + PI * 0.5).rem_euclid(2.0 * PI);
+                        let d_cap0 = (fx - cap0_x).hypot(fy - cap0_y) - half_sw;
+                        let d_cap1 = (fx - cap1_x).hypot(fy - cap1_y) - half_sw;
+                        let d_caps = d_cap0.min(d_cap1);
+                        if ang <= sweep {
+                            d_ring.min(d_caps)
+                        } else {
+                            d_caps
+                        }
+                    };
+                    if d_arc < 0.75 {
+                        let cov = (0.5 - d_arc).clamp(0.0, 1.0);
+                        self.blend_px(px, py, arc_col, cov);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Renders grayscale-antialiased text at 2× supersampling via GDI `ExtTextOutW` into the
+    /// scratch mask DIB and 2×2 box-downsamples coverage into the premultiplied BGRA surface.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_2x(
+        &mut self,
+        text: &str,
+        is_num: bool,
+        x_dip: f32,
+        y_dip: f32,
+        w_dip: f32,
+        h_dip: f32,
+        col: D2D1_COLOR_F,
+        is_dark_bg: bool,
+    ) {
+        if text.is_empty() || w_dip <= 0.0 || h_dip <= 0.0 {
+            return;
+        }
+        let s2 = (self.dpi / 96.0) * 2.0;
+        let bx0 = ((x_dip * s2).floor() as i32).clamp(0, self.text_w);
+        let by0 = ((y_dip * s2).floor() as i32).clamp(0, self.text_h);
+        let bx1 = (((x_dip + w_dip) * s2).ceil() as i32).clamp(bx0, self.text_w);
+        let by1 = (((y_dip + h_dip) * s2).ceil() as i32).clamp(by0, self.text_h);
+        if bx1 <= bx0 || by1 <= by0 {
+            return;
+        }
+        let hf = if is_num { self.font_num_2x } else { self.font_tok_2x };
+        let clip_rc = RECT {
+            left: bx0,
+            top: by0,
+            right: bx1,
+            bottom: by1,
+        };
+        with_pill_utf16(text, |wide| unsafe {
+            let prev = SelectObject(self.text_dc, hf);
+            let mut sz = SIZE::default();
+            let _ = GetTextExtentPoint32W(self.text_dc, wide, &mut sz);
+            let ty2 = (y_dip * s2 + ((h_dip * s2) - sz.cy as f32) * 0.5).round() as i32;
+            let tx2 = (x_dip * s2).round() as i32;
+            let _ = ExtTextOutW(
+                self.text_dc,
+                tx2,
+                ty2,
+                ETO_OPAQUE | ETO_CLIPPED,
+                Some(&clip_rc),
+                PCWSTR(wide.as_ptr()),
+                wide.len() as u32,
+                None,
+            );
+            let _ = SelectObject(self.text_dc, prev);
+            let _ = GdiFlush();
+        });
+
+        let dx0 = (bx0 / 2).clamp(0, self.width_px);
+        let dy0 = (by0 / 2).clamp(0, self.height_px);
+        let dx1 = ((bx1 + 1) / 2).clamp(dx0, self.width_px);
+        let dy1 = ((by1 + 1) / 2).clamp(dy0, self.height_px);
+        let gamma = if is_dark_bg { 0.86_f32 } else { 0.92_f32 };
+        let tw = self.text_w as usize;
+        for py in dy0..dy1 {
+            let sy0 = (py * 2).min(self.text_h - 1) as usize;
+            let sy1 = (py * 2 + 1).min(self.text_h - 1) as usize;
+            for px in dx0..dx1 {
+                let sx0 = (px * 2).min(self.text_w - 1) as usize;
+                let sx1 = (px * 2 + 1).min(self.text_w - 1) as usize;
+                let sum = unsafe {
+                    ((*self.text_bits.add(sy0 * tw + sx0)) & 0xFF)
+                        + ((*self.text_bits.add(sy0 * tw + sx1)) & 0xFF)
+                        + ((*self.text_bits.add(sy1 * tw + sx0)) & 0xFF)
+                        + ((*self.text_bits.add(sy1 * tw + sx1)) & 0xFF)
+                };
+                if sum > 0 {
+                    let cov = (sum as f32 * (1.0 / 1020.0)).powf(gamma);
+                    self.blend_px(px, py, col, cov);
+                }
+            }
+        }
+    }
+
+    fn present_to_layered(&self, hwnd: HWND, x: i32, y: i32) {
+        let dst_pt = POINT { x, y };
+        let sz = SIZE {
+            cx: self.width_px,
+            cy: self.height_px,
+        };
+        let src_pt = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                HDC::default(),
+                Some(&dst_pt),
+                Some(&sz),
+                self.dc,
+                Some(&src_pt),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+        }
+    }
+}
+
+impl Drop for CpuPillSurface {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.font_tok_2x.0.is_null() {
+                let _ = DeleteObject(self.font_tok_2x);
+            }
+            if !self.font_num_2x.0.is_null() {
+                let _ = DeleteObject(self.font_num_2x);
+            }
+            let _ = SelectObject(self.text_dc, self.text_old);
+            let _ = DeleteObject(self.text_bmp);
+            let _ = DeleteDC(self.text_dc);
+            let _ = SelectObject(self.dc, self.old_obj);
+            let _ = DeleteObject(self.bmp);
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
 pub struct PillRenderer {
-    surface: Option<LayeredSurface>,
+    surface: Option<CpuPillSurface>,
     pos_cache_key: Option<(usize, Option<(i32, i32)>, i32, i32, i32)>,
     cached_pos: (i32, i32),
     flyout_pos_cache: Option<(RECT, i32, i32, i32, (i32, i32))>,
@@ -570,8 +1329,6 @@ impl PillRenderer {
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
-        factories: &D2DFactories,
-        fonts: &Fonts,
         hwnd: HWND,
         dpi: f32,
         monitor_index: usize,
@@ -600,6 +1357,13 @@ impl PillRenderer {
         let show_ram = (items & PILL_ITEM_RAM) != 0;
         let has_sys = show_cpu || show_ram;
 
+        // Ensure a lightweight GDI font/DC exists before measuring pill text segments (0 D2D/DWrite).
+        if self.surface.is_none() {
+            self.surface = Some(CpuPillSurface::new(16, 16, dpi)?);
+        } else if let Some(s) = &mut self.surface {
+            s.ensure_fonts(dpi);
+        }
+        let surface_opt = self.surface.take();
         self.ensure_token_segs_with(
             snapshot_gen,
             items,
@@ -608,8 +1372,14 @@ impl PillRenderer {
             dpi_i,
             today_key,
             snapshot,
-            |text| factories.measure_text_width(text, &fonts.pill_tok),
+            |text| {
+                surface_opt
+                    .as_ref()
+                    .map(|s| s.measure_text_dip(text, false, dpi))
+                    .unwrap_or_else(|| (text.chars().count() as f32 * 7.2).ceil())
+            },
         );
+        self.surface = surface_opt;
 
         let mut content_w = 23.0 + self.cached_segs_w; // Left dot zone + cached token segments
         if !self.cached_segs.is_empty() && has_sys {
@@ -696,54 +1466,145 @@ impl PillRenderer {
             telemetry,
         );
 
-        if self.surface.is_some() && self.last_render_key == Some(render_key) {
+        if self.surface.as_ref().is_some_and(|s| s.size_px() == (px_w, px_h))
+            && self.last_render_key == Some(render_key)
+        {
             return Ok((win_x, win_y));
         }
 
-        match &mut self.surface {
-            Some(s) => {
-                if s.size_px() != (px_w, px_h) || (s.dpi() - dpi).abs() > 0.5 {
-                    s.resize(px_w, px_h, dpi)?;
-                }
-            }
-            None => {
-                self.surface = Some(LayeredSurface::new(factories, px_w, px_h, dpi)?);
-            }
+        if let Some(s) = &mut self.surface {
+            s.resize(px_w, px_h, dpi)?;
+        } else {
+            self.surface = Some(CpuPillSurface::new(px_w, px_h, dpi)?);
         }
 
         let segs = &self.cached_segs;
         let ctx_warn = self.cached_ctx_warn;
-        if let Some(surface) = &self.surface {
-            surface.render_and_present(hwnd, win_x, win_y, |rt| {
-                draw_pill_capsule(
-                    factories,
-                    rt,
-                    fonts,
-                    theme,
-                    dip_w,
-                    dip_h,
-                    hovered,
-                    dash_open,
-                    recent_activity,
-                    ctx_warn,
-                    max_severity,
-                    segs,
-                    show_cpu,
-                    show_ram,
-                    telemetry,
-                );
-            })?;
+        if let Some(surface) = &mut self.surface {
+            draw_pill_capsule_cpu(
+                surface,
+                theme,
+                dip_w,
+                dip_h,
+                hovered,
+                dash_open,
+                recent_activity,
+                ctx_warn,
+                max_severity,
+                segs,
+                show_cpu,
+                show_ram,
+                telemetry,
+            );
+            surface.present_to_layered(hwnd, win_x, win_y);
             self.last_render_key = Some(render_key);
         }
         Ok((win_x, win_y))
     }
+
+    /// Renders a sample pill directly to an in-memory premultiplied BGRA buffer (no HWND needed)
+    /// for unit-test invariant verification and visual PNG inspection.
+    #[cfg(test)]
+    pub fn render_to_bgra_for_test(
+        &mut self,
+        dpi: f32,
+        light_theme: bool,
+        hovered: bool,
+        dash_open: bool,
+        recent_activity: bool,
+        pill_items: u32,
+        today_key: &str,
+        max_severity: AlertSeverity,
+        snapshot_gen: u64,
+        snapshot: &ScanSnapshot,
+        telemetry: &SystemTelemetry,
+    ) -> Result<(i32, i32, Vec<u8>)> {
+        let scale = dpi / 96.0;
+        let dpi_i = dpi.round() as i32;
+        let theme = theme_for(light_theme);
+        let items = {
+            let m = pill_items & PILL_ITEMS_ALL_MASK;
+            if m != 0 { m } else { PILL_ITEMS_DEFAULT }
+        };
+        let show_cpu = (items & PILL_ITEM_CPU) != 0;
+        let show_ram = (items & PILL_ITEM_RAM) != 0;
+        let has_sys = show_cpu || show_ram;
+
+        if self.surface.is_none() {
+            self.surface = Some(CpuPillSurface::new(16, 16, dpi)?);
+        } else if let Some(s) = &mut self.surface {
+            s.ensure_fonts(dpi);
+        }
+        let surface_opt = self.surface.take();
+        self.ensure_token_segs_with(
+            snapshot_gen,
+            items,
+            has_sys,
+            light_theme,
+            dpi_i,
+            today_key,
+            snapshot,
+            |text| {
+                surface_opt
+                    .as_ref()
+                    .map(|s| s.measure_text_dip(text, false, dpi))
+                    .unwrap_or_else(|| (text.chars().count() as f32 * 7.2).ceil())
+            },
+        );
+        self.surface = surface_opt;
+
+        let mut content_w = 23.0 + self.cached_segs_w;
+        if !self.cached_segs.is_empty() && has_sys {
+            content_w += 14.0;
+        }
+        if show_cpu {
+            content_w += 63.0;
+        }
+        if show_cpu && show_ram {
+            content_w += 12.0;
+        }
+        if show_ram {
+            content_w += 47.0;
+        }
+        content_w += 12.0;
+
+        let pw = content_w.max(68.0);
+        let ph = PILL_H_STD;
+        let dip_w = pw + SHADOW_PAD * 2.0;
+        let dip_h = ph + SHADOW_PAD * 2.0;
+        let px_w = (dip_w * scale).round() as i32;
+        let px_h = (dip_h * scale).round() as i32;
+        if let Some(s) = &mut self.surface {
+            s.resize(px_w, px_h, dpi)?;
+        }
+        let segs = &self.cached_segs;
+        let ctx_warn = self.cached_ctx_warn;
+        let surf = self.surface.as_mut().expect("surface");
+        draw_pill_capsule_cpu(
+            surf,
+            theme,
+            dip_w,
+            dip_h,
+            hovered,
+            dash_open,
+            recent_activity,
+            ctx_warn,
+            max_severity,
+            segs,
+            show_cpu,
+            show_ram,
+            telemetry,
+        );
+        let slice = unsafe {
+            std::slice::from_raw_parts(surf.bits as *const u8, (px_w * px_h * 4) as usize)
+        };
+        Ok((px_w, px_h, slice.to_vec()))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_pill_capsule(
-    factories: &D2DFactories,
-    rt: &ID2D1RenderTarget,
-    fonts: &Fonts,
+fn draw_pill_capsule_cpu(
+    surf: &mut CpuPillSurface,
     theme: &Theme,
     dip_w: f32,
     dip_h: f32,
@@ -757,26 +1618,33 @@ fn draw_pill_capsule(
     show_ram: bool,
     telemetry: &SystemTelemetry,
 ) {
+    surf.clear_transparent();
+
     let pw = dip_w - SHADOW_PAD * 2.0;
     let ph = dip_h - SHADOW_PAD * 2.0;
     let x = SHADOW_PAD;
     let y = SHADOW_PAD;
     let radius = ph * 0.5;
-    let pill_r = rect_f(x, y, pw, ph);
 
-    // Feathered soft ambient shadow
-    for (spread, dy, a) in [
-        (5.0, 3.0, 0.08),
-        (3.0, 2.0, 0.13),
-        (1.5, 1.0, 0.18),
-    ] {
-        fill_round_rect(
-            rt,
-            rect_f(x - spread, y - spread + dy, pw + spread * 2.0, ph + spread * 2.0),
-            radius + spread,
-            rgba(0, 0, 0, a * theme.shadow_alpha),
-        );
-    }
+    // Smooth feathered ambient shadow (analytical SDF falloff — zero banding!)
+    surf.fill_soft_shadow_round_rect(
+        x,
+        y + 2.2,
+        pw,
+        ph,
+        radius,
+        6.0,
+        rgba(0, 0, 0, 0.24 * theme.shadow_alpha),
+    );
+    surf.fill_soft_shadow_round_rect(
+        x,
+        y + 1.0,
+        pw,
+        ph,
+        radius,
+        2.6,
+        rgba(0, 0, 0, 0.16 * theme.shadow_alpha),
+    );
 
     // Smooth neutral obsidian / warm paper capsule surface
     let (bg_t, bg_b) = if hovered {
@@ -784,20 +1652,15 @@ fn draw_pill_capsule(
     } else {
         (theme.pill_bg_top, theme.pill_bg_bot)
     };
-    if let Some(grad) = linear_v_brush(rt, y, y + ph, bg_t, bg_b) {
-        let rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
-            rect: pill_r,
-            radiusX: radius,
-            radiusY: radius,
-        };
-        unsafe { rt.FillRoundedRectangle(&rr, &grad) };
-    } else {
-        fill_round_rect(rt, pill_r, radius, bg_t);
-    }
+    surf.fill_round_rect_vgrad(x, y, pw, ph, radius, bg_t, bg_b);
 
     // Ultra-crisp hairline rim (subtly tinted when hovered or dashboard is open)
-    let rim = if hovered || dash_open { theme.pill_rim_hover } else { theme.pill_rim };
-    stroke_round_rect(rt, rect_f(x + 0.5, y + 0.5, pw - 1.0, ph - 1.0), radius - 0.5, rim, 0.9);
+    let rim = if hovered || dash_open {
+        theme.pill_rim_hover
+    } else {
+        theme.pill_rim
+    };
+    surf.stroke_round_rect(x + 0.5, y + 0.5, pw - 1.0, ph - 1.0, radius - 0.5, rim, 0.9);
 
     let cy = y + ph * 0.5;
     let dot_x = x + 13.0;
@@ -811,26 +1674,26 @@ fn draw_pill_capsule(
         theme.sage
     };
     if alert_severity != AlertSeverity::Normal || recent_activity || ctx_warn || hovered || dash_open {
-        fill_circle(rt, dot_x, cy, 5.0, with_alpha(dot_col, 0.24));
+        surf.fill_circle(dot_x, cy, 5.0, with_alpha(dot_col, 0.24));
     }
-    fill_circle(rt, dot_x, cy, 2.6, dot_col);
+    surf.fill_circle(dot_x, cy, 2.6, dot_col);
 
     let mut cur_x = x + 23.0;
 
     // Composable Token segments (Total / Non-Cached Δ / Cache Hit% / Active Ctx)
     for (i, seg) in segs.iter().enumerate() {
         if i > 0 {
-            fill_circle(rt, cur_x + 6.0, cy, 1.2, theme.muted);
+            surf.fill_circle(cur_x + 6.0, cy, 1.2, theme.muted);
             cur_x += 12.0;
         }
-        draw_text(rt, &seg.text, &fonts.pill_tok, rect_f(cur_x, y, seg.width + 2.0, ph), seg.color);
+        surf.draw_text_2x(&seg.text, false, cur_x, y, seg.width + 2.0, ph, seg.color, theme.is_dark);
         cur_x += seg.width;
     }
 
     let has_sys = show_cpu || show_ram;
     if !segs.is_empty() && has_sys {
         let div_x = cur_x + 7.0;
-        draw_line(rt, div_x, y + 8.0, div_x, y + ph - 8.0, theme.border, 1.0);
+        surf.draw_line_aa(div_x, y + 8.0, div_x, y + ph - 8.0, theme.border, 1.0);
         cur_x += 14.0;
     }
 
@@ -843,7 +1706,7 @@ fn draw_pill_capsule(
         let wave_t = y + 8.0;
         let wave_b = y + ph - 8.0;
 
-        draw_line(rt, wave_l, wave_b, wave_l + wave_w, wave_b, theme.grid, 0.8);
+        surf.draw_line_aa(wave_l, wave_b, wave_l + wave_w, wave_b, theme.grid, 0.8);
         let hist_len = telemetry.history.len();
         if hist_len >= 2 {
             let n = hist_len.min(16);
@@ -855,27 +1718,21 @@ fn draw_pill_capsule(
                 let py = wave_b - (s.cpu_pct.clamp(0.0, 100.0) / 100.0) * (wave_b - wave_t);
                 pts[i] = (px, py);
             }
-            draw_area_series(factories, rt, &pts[..n], wave_b, wave_t, theme.accent, 1.3, 0.22);
+            surf.draw_area_series(&pts[..n], wave_b, wave_t, theme.accent, 1.3, 0.22);
         } else {
             let py = wave_b - (tel.cpu_pct.clamp(0.0, 100.0) / 100.0) * (wave_b - wave_t);
-            draw_line(rt, wave_l, py, wave_l + wave_w, py, theme.accent, 1.3);
+            surf.draw_line_aa(wave_l, py, wave_l + wave_w, py, theme.accent, 1.3);
         }
 
         let cpu_col = load_color(theme, tel.cpu_pct, 60.0, 85.0);
         let mut cpu_buf = [0u8; 8];
         let cpu_str = fmt_pct_buf(tel.cpu_pct.clamp(0.0, 100.0).round() as u8, &mut cpu_buf);
-        draw_text(
-            rt,
-            cpu_str,
-            &fonts.pill_num,
-            rect_f(wave_l + wave_w + 5.0, y, 30.0, ph),
-            cpu_col,
-        );
+        surf.draw_text_2x(cpu_str, true, wave_l + wave_w + 5.0, y, 30.0, ph, cpu_col, theme.is_dark);
         cur_x += 63.0;
     }
 
     if show_cpu && show_ram {
-        fill_circle(rt, cur_x + 6.0, cy, 1.2, theme.muted);
+        surf.fill_circle(cur_x + 6.0, cy, 1.2, theme.muted);
         cur_x += 12.0;
     }
 
@@ -889,25 +1746,18 @@ fn draw_pill_capsule(
         } else {
             theme.ram
         };
-        draw_ring_gauge(
-            factories,
-            rt,
-            ring_cx,
-            cy,
-            5.5,
-            2.0,
-            tel.mem_pct,
-            theme.border,
-            ram_col,
-        );
+        surf.draw_ring_gauge(ring_cx, cy, 5.5, 2.0, tel.mem_pct, theme.border, ram_col);
         let mut ram_buf = [0u8; 8];
         let ram_str = fmt_pct_buf(tel.mem_pct.clamp(0.0, 100.0).round() as u8, &mut ram_buf);
-        draw_text(
-            rt,
+        surf.draw_text_2x(
             ram_str,
-            &fonts.pill_num,
-            rect_f(cur_x + 17.0, y, 30.0, ph),
+            true,
+            cur_x + 17.0,
+            y,
+            30.0,
+            ph,
             load_color(theme, tel.mem_pct, 75.0, 88.0),
+            theme.is_dark,
         );
     }
 }
@@ -1261,10 +2111,11 @@ mod tests {
         assert_eq!(fmt_pct_buf(255, &mut buf), "100%");
 
         assert_eq!(quantize_spark_y(0.0), 0);
-        assert_eq!(quantize_spark_y(50.0), 14);
-        assert_eq!(quantize_spark_y(100.0), 28);
+        assert_eq!(quantize_spark_y(50.0), 7);
+        assert_eq!(quantize_spark_y(52.0), 7); // sub-1.0 DIP jitter stays in same bucket
+        assert_eq!(quantize_spark_y(100.0), 14);
         assert_eq!(quantize_spark_y(-5.0), 0);
-        assert_eq!(quantize_spark_y(140.0), 28);
+        assert_eq!(quantize_spark_y(140.0), 14);
     }
 
     #[test]
@@ -1432,5 +2283,101 @@ mod tests {
             &tel,
         );
         assert_ne!(k1, k3);
+    }
+
+    #[test]
+    fn test_cpu_pill_render_obsidian_and_paper_premultiplied_invariants() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+
+        let mut snap = ScanSnapshot {
+            data_dir: PathBuf::from("."),
+            data_dirs: Vec::new(),
+            sessions: Vec::new(),
+            agg: crate::stats::aggregate_sessions(&[]),
+            statusline: None,
+            statusline_changed: false,
+            budget: crate::quota::BudgetConfig::default(),
+            budget_changed: false,
+            budget_path: None,
+            session_meta: HashMap::new(),
+            session_meta_changed: false,
+            session_meta_path: None,
+            archived_sessions_count: 0,
+            archive_enabled: false,
+            archive_path: None,
+            model_rate_labels: HashMap::new(),
+            pricing_rows: Vec::new(),
+            pricing_path: None,
+            custom_pricing_count: 0,
+            pricing_changed: false,
+            skipped_empty: 0,
+            skipped_lines: 0,
+            files_cached: 0,
+            files_reparsed: 0,
+            scan_ms: 0.0,
+            warning: None,
+        };
+        let mut tc = TokenCounts::default();
+        tc.input_tokens = 18_000_000;
+        tc.cache_read_tokens = 160_000_000;
+        tc.output_tokens = 3_680_000;
+        tc.calls = 142;
+        tc.cost.input_usd = 24.5;
+        tc.cost.cache_read_usd = 18.2;
+        tc.cost.output_usd = 32.46;
+        snap.agg.by_day.insert("2026-11-28".to_string(), tc);
+
+        let mut tel = SystemTelemetry::new(16);
+        for (i, pct) in [18.0, 22.0, 35.0, 28.0, 44.0, 52.0, 38.0, 26.0, 31.0, 24.0].iter().enumerate() {
+            let mut s = tel.latest;
+            s.timestamp += i as f64;
+            s.cpu_pct = *pct;
+            s.mem_pct = 54.0;
+            tel.history.push_back(s);
+            tel.latest = s;
+        }
+
+        let items = PILL_ITEM_TOTAL | PILL_ITEM_COST | PILL_ITEM_CPU | PILL_ITEM_RAM;
+        let mut renderer = PillRenderer::new();
+        let dump_dir = std::env::var("GAUGE_DUMP_PILL_DIR").ok();
+        for (light, name) in [(false, "obsidian"), (true, "paper")] {
+            let (w, h, bgra) = renderer
+                .render_to_bgra_for_test(
+                    120.0,
+                    light,
+                    false,
+                    false,
+                    false,
+                    items,
+                    "2026-11-28",
+                    AlertSeverity::Normal,
+                    1,
+                    &snap,
+                    &tel,
+                )
+                .expect("cpu pill render");
+            assert!(w > 180 && h > 40, "{name}: {w}x{h}");
+            assert_eq!(bgra.len(), (w * h * 4) as usize);
+            // Corner pixel must be transparent; center must be opaque; every pixel must obey premultiplied invariant.
+            assert_eq!(bgra[3], 0, "{name} corner must be transparent");
+            let mut opaque_count = 0usize;
+            for px in bgra.chunks_exact(4) {
+                let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
+                assert!(b <= a && g <= a && r <= a, "{name}: premul violated ({r},{g},{b},{a})");
+                if a >= 200 {
+                    opaque_count += 1;
+                }
+            }
+            assert!(opaque_count > (w * h / 4) as usize, "{name} capsule body missing");
+
+            // Optional raw BGRA dump for visual PNG inspection when GAUGE_DUMP_PILL_DIR is set.
+            if let Some(ref dir) = dump_dir {
+                let path = std::path::Path::new(dir).join(format!("pill_{name}_{w}x{h}.bgra"));
+                let _ = std::fs::write(path, &bgra);
+            }
+        }
+        assert!(renderer.release_surface());
+        assert!(!renderer.release_surface());
     }
 }

@@ -22,11 +22,14 @@ use std::sync::Arc;
 use crate::pricing::CostBreakdown;
 use crate::sources::{
     clean_single_line, compute_running_hint, is_uuid_like, non_symlink_dir,
-    read_header_fingerprint, try_seek_for_tail, AdapterPoll, FileSig, FlexTimestamp, FlexU64,
-    HeaderFingerprint, InternedStrSeed, OptFlexString, ParsedSession, SafeFs, SourceAdapter,
-    SourceScanResult,
+    read_header_fingerprint, retain_latest_turn_for_summary, try_seek_for_tail, AdapterPoll,
+    FileSig, FlexTimestamp, FlexU64, HeaderFingerprint, InternedStrIdSeed, OptFlexString,
+    ParsedSession, SafeFs, SessionSummaryData, SourceAdapter, SourceScanResult,
 };
-use crate::stats::{intern_str, SourceKind, TurnRecord};
+use crate::stats::{
+    intern_str_id, push_tools_into_pool, turn_tool_ids_from_pool, LocalTzCache, SourceKind, StrId,
+    TurnRecord,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct RawUsage {
@@ -83,7 +86,7 @@ struct CachedRollout {
     session_id: String,
     session_cwd: String,
     turn_cwd: String,
-    current_model: Option<Arc<str>>,
+    current_model: Option<StrId>,
     first_user_message: String,
     is_subagent: bool,
     parent_id: Option<String>,
@@ -91,13 +94,15 @@ struct CachedRollout {
     subagent_role: String,
     prev_total: Option<RawUsage>,
     next_step_index: i64,
-    pending_tools: Vec<Arc<str>>,
+    pending_tools: Vec<StrId>,
     pending_reasoning: bool,
     /// Number of trailing tools/reasoning provisionally attached to `turns.last()` at EOF
     /// (undone when tailing resumes and a new `token_count` turn arrives).
     provisional_tail_tools: usize,
     provisional_tail_thinking: bool,
     turns: Arc<[TurnRecord]>,
+    tool_pool: Arc<[StrId]>,
+    summary_data: Option<Arc<SessionSummaryData>>,
     last_step_running: bool,
     committed_skipped_lines: usize,
     trailing_skipped_lines: usize,
@@ -130,6 +135,7 @@ pub struct CodexAdapter {
     index_cache: HashMap<String, IndexEntry>,
     /// Lightweight `(title, workspace)` hints populated for all scanned rollouts (including 0-turn).
     session_hints: HashMap<String, (String, String)>,
+    summary_only: bool,
     has_scanned: bool,
     last_found_root: bool,
 }
@@ -142,6 +148,7 @@ impl CodexAdapter {
             index_sig: None,
             index_cache: HashMap::new(),
             session_hints: HashMap::new(),
+            summary_only: false,
             has_scanned: false,
             last_found_root: false,
         }
@@ -324,8 +331,24 @@ impl CodexAdapter {
                 let Some(fh) = self.safe_fs.open_for_read(&path, freshly_canon) else {
                     continue;
                 };
-                let prev = self.rollout_cache.remove(&path);
-                let fresh = parse_or_tail_rollout_file(fh, &path, sig, prev);
+                let prev = if self.summary_only {
+                    self.rollout_cache.remove(&path);
+                    None
+                } else {
+                    self.rollout_cache.remove(&path)
+                };
+                let mut fresh = parse_or_tail_rollout_file(fh, &path, sig, prev);
+                if self.summary_only {
+                    let mut tz = LocalTzCache::new();
+                    fresh.summary_data = Some(Arc::new(SessionSummaryData::from_turns(
+                        &fresh.turns,
+                        &mut tz,
+                    )));
+                    fresh.turns = retain_latest_turn_for_summary(&fresh.turns);
+                    fresh.tool_pool = Arc::from([]);
+                    fresh.pending_tools.clear();
+                    fresh.pending_tools.shrink_to_fit();
+                }
                 files_reparsed += 1;
                 any_changed = true;
                 self.rollout_cache.insert(path.clone(), fresh);
@@ -419,6 +442,8 @@ impl CodexAdapter {
                 parent_id,
                 parent_title: String::new(),
                 turns: Arc::clone(&cached.turns),
+                tool_pool: Arc::clone(&cached.tool_pool),
+                summary: cached.summary_data.clone(),
                 last_file_mtime_utc,
                 last_step_running: cached.last_step_running,
                 is_running_hint,
@@ -506,6 +531,82 @@ impl SourceAdapter for CodexAdapter {
 
     fn poll_changes(&mut self, scan_now_utc: DateTime<Utc>) -> AdapterPoll {
         self.scan_internal(scan_now_utc, self.has_scanned)
+    }
+
+    fn set_summary_only(&mut self, enabled: bool) {
+        if self.summary_only != enabled {
+            self.summary_only = enabled;
+            self.rollout_cache.clear();
+            self.has_scanned = false;
+        }
+    }
+
+    fn load_full_session(&mut self, cid: &str, scan_now_utc: DateTime<Utc>) -> Option<ParsedSession> {
+        let target_path = self
+            .rollout_cache
+            .iter()
+            .find(|(_, c)| c.session_id == cid)
+            .map(|(p, _)| p.clone())?;
+        let (sig, fh) = self.safe_fs.open_safe_regular_file(&target_path)?;
+        let fresh = parse_or_tail_rollout_file(fh, &target_path, sig, None);
+        if fresh.turns.is_empty() {
+            return None;
+        }
+        let idx_entry = self.index_cache.get(&fresh.session_id);
+        let raw_workspace = if !fresh.workspace().is_empty() {
+            fresh.workspace().to_string()
+        } else if let Some(ie) = idx_entry.filter(|e| !e.workspace.is_empty()) {
+            ie.workspace.clone()
+        } else {
+            String::new()
+        };
+        let title = if let Some(ie) = idx_entry.filter(|e| !e.title.is_empty()) {
+            ie.title.clone()
+        } else if !fresh.first_user_message.is_empty() {
+            fresh.first_user_message.clone()
+        } else if fresh.is_subagent {
+            if !fresh.subagent_nickname.is_empty() && !fresh.subagent_role.is_empty() {
+                format!("{} ({})", fresh.subagent_nickname, fresh.subagent_role)
+            } else if !fresh.subagent_nickname.is_empty() {
+                fresh.subagent_nickname.clone()
+            } else {
+                "(子会话)".to_string()
+            }
+        } else {
+            fresh.session_id.clone()
+        };
+        let workspace = if raw_workspace.is_empty() {
+            "(未知工作区)".to_string()
+        } else {
+            raw_workspace
+        };
+        let parent_id = if fresh.is_subagent {
+            fresh
+                .parent_id
+                .as_deref()
+                .filter(|p| !p.is_empty() && *p != fresh.session_id.as_str())
+                .map(String::from)
+        } else {
+            None
+        };
+        let last_file_mtime_utc = sig.mtime_utc();
+        let is_running_hint =
+            compute_running_hint(fresh.last_step_running, last_file_mtime_utc, scan_now_utc);
+        Some(ParsedSession {
+            conversation_id: fresh.session_id,
+            title,
+            workspace,
+            source: SourceKind::Codex,
+            is_subagent: fresh.is_subagent,
+            parent_id,
+            parent_title: String::new(),
+            turns: fresh.turns,
+            tool_pool: fresh.tool_pool,
+            summary: None,
+            last_file_mtime_utc,
+            last_step_running: fresh.last_step_running,
+            is_running_hint,
+        })
     }
 
     fn adopt_priced_turns(
@@ -699,20 +800,20 @@ struct RawCodexSource {
 struct RawCodexTokenInfo {
     total_token_usage: Option<RawUsage>,
     last_token_usage: Option<RawUsage>,
-    model: Option<Arc<str>>,
+    model: Option<StrId>,
 }
 
 struct RawCodexPayload {
     payload_type: Option<String>,
     id: Option<String>,
     cwd: Option<String>,
-    model: Option<Arc<str>>,
-    collab_model: Option<Arc<str>>,
+    model: Option<StrId>,
+    collab_model: Option<StrId>,
     source: Option<RawCodexSource>,
     agent_nickname: Option<String>,
     agent_role: Option<String>,
-    name: Option<Arc<str>>,
-    tool_name: Option<Arc<str>>,
+    name: Option<StrId>,
+    tool_name: Option<StrId>,
     role: Option<String>,
     user_text: Option<String>,
     info: Option<RawCodexTokenInfo>,
@@ -834,7 +935,7 @@ impl<'de> de::DeserializeSeed<'de> for CodexPayloadSeed {
                             }
                         }
                         "model" => {
-                            p.model = map.next_value_seed(InternedStrSeed)?;
+                            p.model = map.next_value_seed(InternedStrIdSeed)?;
                         }
                         "collaboration_mode" => {
                             p.collab_model = map.next_value_seed(CodexCollabModelSeed)?;
@@ -859,10 +960,10 @@ impl<'de> de::DeserializeSeed<'de> for CodexPayloadSeed {
                             }
                         }
                         "name" => {
-                            p.name = map.next_value_seed(InternedStrSeed)?;
+                            p.name = map.next_value_seed(InternedStrIdSeed)?;
                         }
                         "tool_name" => {
-                            p.tool_name = map.next_value_seed(InternedStrSeed)?;
+                            p.tool_name = map.next_value_seed(InternedStrIdSeed)?;
                         }
                         "role" => {
                             if let OptFlexString(Some(s)) = map.next_value()? {
@@ -909,11 +1010,11 @@ impl<'de> de::DeserializeSeed<'de> for CodexPayloadSeed {
 
 struct CodexCollabModelSeed;
 impl<'de> de::DeserializeSeed<'de> for CodexCollabModelSeed {
-    type Value = Option<Arc<str>>;
+    type Value = Option<StrId>;
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = Option<Arc<str>>;
+            type Value = Option<StrId>;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("collaboration_mode object")
             }
@@ -945,11 +1046,11 @@ impl<'de> de::DeserializeSeed<'de> for CodexCollabModelSeed {
 
 struct CodexSettingsModelSeed;
 impl<'de> de::DeserializeSeed<'de> for CodexSettingsModelSeed {
-    type Value = Option<Arc<str>>;
+    type Value = Option<StrId>;
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = Option<Arc<str>>;
+            type Value = Option<StrId>;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("settings object")
             }
@@ -957,7 +1058,7 @@ impl<'de> de::DeserializeSeed<'de> for CodexSettingsModelSeed {
                 let mut m = None;
                 while let Some(k) = map.next_key::<&str>()? {
                     if k == "model" {
-                        m = map.next_value_seed(InternedStrSeed)?;
+                        m = map.next_value_seed(InternedStrIdSeed)?;
                     } else {
                         let _: IgnoredAny = map.next_value()?;
                     }
@@ -1243,7 +1344,7 @@ impl<'de> de::DeserializeSeed<'de> for CodexTokenInfoSeed {
                             info.last_token_usage = map.next_value_seed(CodexRawUsageSeed)?;
                         }
                         "model" => {
-                            info.model = map.next_value_seed(InternedStrSeed)?;
+                            info.model = map.next_value_seed(InternedStrIdSeed)?;
                         }
                         _ => {
                             let _: IgnoredAny = map.next_value()?;
@@ -1363,6 +1464,8 @@ fn parse_or_tail_rollout_file(
         provisional_tail_tools: 0,
         provisional_tail_thinking: false,
         turns: Arc::from(Vec::new()),
+        tool_pool: Arc::from([]),
+        summary_data: None,
         last_step_running: false,
         committed_skipped_lines: 0,
         trailing_skipped_lines: 0,
@@ -1377,17 +1480,24 @@ fn parse_rollout_from_offset(
     header: HeaderFingerprint,
     mut state: CachedRollout,
 ) -> CachedRollout {
-    let mut reader = BufReader::with_capacity(64 * 1024, fh);
+    let mut reader = BufReader::with_capacity(32 * 1024, fh);
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut offset = state.committed_offset;
     let mut committed_offset = state.committed_offset;
     let mut trailing_skipped_lines = 0usize;
 
     let mut turns_vec: Option<Vec<TurnRecord>> = None;
+    let mut pool_vec: Option<Vec<StrId>> = None;
     fn ensure_turns_mut<'a>(
         opt: &'a mut Option<Vec<TurnRecord>>,
         base: &Arc<[TurnRecord]>,
     ) -> &'a mut Vec<TurnRecord> {
+        opt.get_or_insert_with(|| base.to_vec())
+    }
+    fn ensure_pool_mut<'a>(
+        opt: &'a mut Option<Vec<StrId>>,
+        base: &Arc<[StrId]>,
+    ) -> &'a mut Vec<StrId> {
         opt.get_or_insert_with(|| base.to_vec())
     }
 
@@ -1395,15 +1505,27 @@ fn parse_rollout_from_offset(
     if state.provisional_tail_tools > 0 || state.provisional_tail_thinking {
         let tv = ensure_turns_mut(&mut turns_vec, &state.turns);
         if let Some(last) = tv.last_mut() {
-            if state.provisional_tail_tools > 0 && last.tool_names.len() >= state.provisional_tail_tools {
-                let keep = last.tool_names.len() - state.provisional_tail_tools;
-                let mut prev_tools = last.tool_names.to_vec();
-                let restored: Vec<Arc<str>> = prev_tools.drain(keep..).collect();
-                last.tool_names = prev_tools.into_boxed_slice();
-                state.pending_tools.splice(0..0, restored);
+            if state.provisional_tail_tools > 0 {
+                let pv = ensure_pool_mut(&mut pool_vec, &state.tool_pool);
+                let cur_slice = turn_tool_ids_from_pool(pv, last);
+                if cur_slice.len() >= state.provisional_tail_tools {
+                    let keep = cur_slice.len() - state.provisional_tail_tools;
+                    let restored: Vec<StrId> = cur_slice[keep..].to_vec();
+                    let start = last.tool_start();
+                    let span_end = start as usize + cur_slice.len();
+                    if span_end == pv.len() {
+                        pv.truncate(start as usize + keep);
+                    }
+                    if keep == 0 {
+                        last.clear_tools();
+                    } else {
+                        last.set_tool_span(start, keep as u16);
+                    }
+                    state.pending_tools.splice(0..0, restored);
+                }
             }
             if state.provisional_tail_thinking {
-                last.thinking_chars = 0;
+                last.set_thinking_chars(0);
                 state.pending_reasoning = true;
             }
         }
@@ -1521,7 +1643,7 @@ fn parse_rollout_from_offset(
                         let tool_name = payload
                             .name
                             .or(payload.tool_name)
-                            .unwrap_or_else(|| intern_str(item_type));
+                            .unwrap_or_else(|| intern_str_id(item_type));
                         state.pending_tools.push(tool_name);
                     }
                     "reasoning" => {
@@ -1607,7 +1729,14 @@ fn parse_rollout_from_offset(
                         }
 
                         let saw_reasoning = std::mem::take(&mut state.pending_reasoning);
-                        let tool_names = std::mem::take(&mut state.pending_tools).into_boxed_slice();
+                        let (tool_start, tool_len) = if state.pending_tools.is_empty() {
+                            (0, 0)
+                        } else {
+                            let pv = ensure_pool_mut(&mut pool_vec, &state.tool_pool);
+                            let span = push_tools_into_pool(pv, &state.pending_tools);
+                            state.pending_tools.clear();
+                            span
+                        };
                         let thinking_chars = if saw_reasoning && reasoning_tokens == 0 {
                             1
                         } else {
@@ -1616,27 +1745,27 @@ fn parse_rollout_from_offset(
 
                         let model = state
                             .current_model
-                            .clone()
                             .or(info.model)
-                            .unwrap_or_else(|| intern_str("unknown"));
+                            .unwrap_or(StrId::UNKNOWN);
 
                         let tv = ensure_turns_mut(&mut turns_vec, &state.turns);
-                        tv.push(TurnRecord {
-                            step_index: state.next_step_index,
-                            timestamp_utc: parsed.timestamp_utc,
+                        tv.push(TurnRecord::new(
+                            state.next_step_index,
+                            parsed.timestamp_utc,
                             model,
-                            is_checkpoint: false,
+                            false,
                             input_tokens,
                             cache_read_tokens,
-                            cache_write_tokens: 0,
-                            cache_write_1h_tokens: 0,
+                            0,
+                            0,
                             output_tokens,
                             reasoning_tokens,
-                            tool_names,
+                            tool_start,
+                            tool_len,
                             thinking_chars,
-                            gen_secs: None,
-                            cost: CostBreakdown::default(),
-                        });
+                            None,
+                            CostBreakdown::default(),
+                        ));
                         state.next_step_index += 1;
                     }
                     _ => {}
@@ -1656,15 +1785,35 @@ fn parse_rollout_from_offset(
             let tv = ensure_turns_mut(&mut turns_vec, &state.turns);
             if let Some(last) = tv.last_mut() {
                 if !state.pending_tools.is_empty() {
+                    let pv = ensure_pool_mut(&mut pool_vec, &state.tool_pool);
+                    let cur_len = last.tool_count();
+                    let cur_start = last.tool_start();
                     let added = state.pending_tools.len();
-                    let mut combined = last.tool_names.to_vec();
-                    combined.extend(state.pending_tools.drain(..));
-                    last.tool_names = combined.into_boxed_slice();
-                    state.provisional_tail_tools = added;
+                    if cur_len == 0 {
+                        let (ns, nl) = push_tools_into_pool(pv, &state.pending_tools);
+                        state.pending_tools.clear();
+                        last.set_tool_span(ns, nl);
+                        state.provisional_tail_tools = nl as usize;
+                    } else if cur_start as usize + cur_len == pv.len()
+                        && cur_len + added <= u16::MAX as usize
+                    {
+                        pv.extend(state.pending_tools.drain(..));
+                        last.set_tool_span(cur_start, (cur_len + added) as u16);
+                        state.provisional_tail_tools = added;
+                    } else {
+                        let mut combined = turn_tool_ids_from_pool(pv, last).to_vec();
+                        let prev_len = combined.len();
+                        combined.extend(state.pending_tools.drain(..));
+                        let (ns, nl) = push_tools_into_pool(pv, &combined);
+                        last.set_tool_span(ns, nl);
+                        state.provisional_tail_tools = (nl as usize).saturating_sub(prev_len);
+                    }
                 }
-                if state.pending_reasoning && last.reasoning_tokens == 0 && last.thinking_chars == 0
+                if state.pending_reasoning
+                    && last.reasoning_tokens() == 0
+                    && last.thinking_chars() == 0
                 {
-                    last.thinking_chars = 1;
+                    last.set_thinking_chars(1);
                     state.pending_reasoning = false;
                     state.provisional_tail_thinking = true;
                 }
@@ -1674,6 +1823,9 @@ fn parse_rollout_from_offset(
 
     if let Some(tv) = turns_vec {
         state.turns = tv.into();
+    }
+    if let Some(pv) = pool_vec {
+        state.tool_pool = pv.into();
     }
     if state.session_id.is_empty() {
         state.session_id = session_id_from_filename(path);
@@ -1759,24 +1911,24 @@ mod tests {
         assert_eq!(sess.turns.len(), 2);
 
         let t0 = &sess.turns[0];
-        assert_eq!(&*t0.model, "gpt-5.3-codex");
-        assert_eq!(t0.input_tokens, 2500);
-        assert_eq!(t0.cache_read_tokens, 7500);
-        assert_eq!(t0.cache_write_tokens, 0);
-        assert_eq!(t0.cache_write_1h_tokens, 0);
-        assert_eq!(t0.output_tokens, 600);
-        assert_eq!(t0.reasoning_tokens, 250);
+        assert_eq!(t0.model_str(), "gpt-5.3-codex");
+        assert_eq!(t0.input_tokens(), 2500);
+        assert_eq!(t0.cache_read_tokens(), 7500);
+        assert_eq!(t0.cache_write_tokens(), 0);
+        assert_eq!(t0.cache_write_1h_tokens(), 0);
+        assert_eq!(t0.output_tokens(), 600);
+        assert_eq!(t0.reasoning_tokens(), 250);
         assert_eq!(t0.total_input(), 10000);
         assert_eq!(t0.total_tokens(), 10600);
         assert!(t0.has_thinking());
-        assert_eq!(t0.thinking_chars, 0);
-        assert_eq!(t0.cost, CostBreakdown::default());
+        assert_eq!(t0.thinking_chars(), 0);
+        assert_eq!(t0.cost_breakdown(), CostBreakdown::default());
 
         let t1 = &sess.turns[1];
-        assert_eq!(t1.input_tokens, 0);
-        assert_eq!(t1.cache_read_tokens, 300);
-        assert_eq!(t1.output_tokens, 80);
-        assert_eq!(t1.reasoning_tokens, 80);
+        assert_eq!(t1.input_tokens(), 0);
+        assert_eq!(t1.cache_read_tokens(), 300);
+        assert_eq!(t1.output_tokens(), 80);
+        assert_eq!(t1.reasoning_tokens(), 80);
         assert_eq!(t1.total_input(), 300);
         assert!(t1.has_thinking());
     }
@@ -1802,25 +1954,29 @@ mod tests {
         let mut adapter = CodexAdapter::new(root.path().to_path_buf());
         let res = adapter.scan(scan_now());
         assert_eq!(res.sessions.len(), 1);
-        let turns = &res.sessions[0].turns;
+        let sess = &res.sessions[0];
+        let turns = &sess.turns;
         assert_eq!(turns.len(), 2);
 
-        assert_eq!(turns[0].input_tokens, 1500);
-        assert_eq!(turns[0].cache_read_tokens, 500);
-        assert_eq!(turns[0].output_tokens, 100);
-        assert_eq!(turns[0].reasoning_tokens, 0);
+        assert_eq!(turns[0].input_tokens(), 1500);
+        assert_eq!(turns[0].cache_read_tokens(), 500);
+        assert_eq!(turns[0].output_tokens(), 100);
+        assert_eq!(turns[0].reasoning_tokens(), 0);
         assert!(!turns[0].has_thinking());
 
-        assert_eq!(turns[1].input_tokens, 500);
-        assert_eq!(turns[1].cache_read_tokens, 2500);
-        assert_eq!(turns[1].output_tokens, 150);
-        assert_eq!(turns[1].reasoning_tokens, 40);
+        assert_eq!(turns[1].input_tokens(), 500);
+        assert_eq!(turns[1].cache_read_tokens(), 2500);
+        assert_eq!(turns[1].output_tokens(), 150);
+        assert_eq!(turns[1].reasoning_tokens(), 40);
         assert!(turns[1].has_thinking());
-        let t1_tools: Vec<&str> = turns[1].tool_names.iter().map(AsRef::as_ref).collect();
+        let t1_tools: Vec<&str> = turn_tool_ids_from_pool(&sess.tool_pool, &turns[1])
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
         assert_eq!(t1_tools, vec!["shell_command"]);
 
         let sum_in: u64 = turns.iter().map(TurnRecord::total_input).sum();
-        let sum_out: u64 = turns.iter().map(|t| t.output_tokens).sum();
+        let sum_out: u64 = turns.iter().map(TurnRecord::output_tokens).sum();
         assert_eq!(sum_in, 5000);
         assert_eq!(sum_out, 250);
     }
@@ -1848,10 +2004,10 @@ mod tests {
         let turns = &res.sessions[0].turns;
         assert_eq!(turns.len(), 4);
 
-        assert_eq!((turns[0].input_tokens, turns[0].cache_read_tokens, turns[0].output_tokens, turns[0].reasoning_tokens), (2000, 2000, 300, 50));
-        assert_eq!((turns[1].input_tokens, turns[1].cache_read_tokens, turns[1].output_tokens, turns[1].reasoning_tokens), (600, 300, 100, 15));
-        assert_eq!((turns[2].input_tokens, turns[2].cache_read_tokens, turns[2].output_tokens, turns[2].reasoning_tokens), (500, 1000, 100, 10));
-        assert_eq!((turns[3].input_tokens, turns[3].cache_read_tokens, turns[3].output_tokens, turns[3].reasoning_tokens), (600, 200, 50, 0));
+        assert_eq!((turns[0].input_tokens(), turns[0].cache_read_tokens(), turns[0].output_tokens(), turns[0].reasoning_tokens()), (2000, 2000, 300, 50));
+        assert_eq!((turns[1].input_tokens(), turns[1].cache_read_tokens(), turns[1].output_tokens(), turns[1].reasoning_tokens()), (600, 300, 100, 15));
+        assert_eq!((turns[2].input_tokens(), turns[2].cache_read_tokens(), turns[2].output_tokens(), turns[2].reasoning_tokens()), (500, 1000, 100, 10));
+        assert_eq!((turns[3].input_tokens(), turns[3].cache_read_tokens(), turns[3].output_tokens(), turns[3].reasoning_tokens()), (600, 200, 50, 0));
     }
 
     #[test]
@@ -1885,8 +2041,11 @@ mod tests {
         assert_eq!(sess.workspace, r"C:\work\fallback-cwd");
         assert_eq!(sess.turns.len(), 3);
 
-        assert_eq!(&*sess.turns[0].model, "gpt-5.2-codex");
-        let t0_tools: Vec<&str> = sess.turns[0].tool_names.iter().map(AsRef::as_ref).collect();
+        assert_eq!(sess.turns[0].model_str(), "gpt-5.2-codex");
+        let t0_tools: Vec<&str> = turn_tool_ids_from_pool(&sess.tool_pool, &sess.turns[0])
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
         assert_eq!(
             t0_tools,
             vec![
@@ -1897,18 +2056,18 @@ mod tests {
                 "mcp__docs__search",
             ]
         );
-        assert_eq!(sess.turns[0].reasoning_tokens, 0);
-        assert_eq!(sess.turns[0].thinking_chars, 1);
+        assert_eq!(sess.turns[0].reasoning_tokens(), 0);
+        assert_eq!(sess.turns[0].thinking_chars(), 1);
         assert!(sess.turns[0].has_thinking());
 
-        assert_eq!(&*sess.turns[1].model, "gpt-5.3-codex");
-        assert!(sess.turns[1].tool_names.is_empty());
-        assert_eq!(sess.turns[1].thinking_chars, 1);
+        assert_eq!(sess.turns[1].model_str(), "gpt-5.3-codex");
+        assert!(!sess.turns[1].has_tools());
+        assert_eq!(sess.turns[1].thinking_chars(), 1);
         assert!(sess.turns[1].has_thinking());
 
-        assert_eq!(&*sess.turns[2].model, "gpt-5.3-codex");
-        assert!(sess.turns[2].tool_names.is_empty());
-        assert_eq!(sess.turns[2].thinking_chars, 0);
+        assert_eq!(sess.turns[2].model_str(), "gpt-5.3-codex");
+        assert!(!sess.turns[2].has_tools());
+        assert_eq!(sess.turns[2].thinking_chars(), 0);
         assert!(!sess.turns[2].has_thinking());
     }
 
@@ -2086,7 +2245,7 @@ mod tests {
         assert_eq!(r1.files_cached, 0);
         assert_eq!(r1.sessions.len(), 2);
         let c1_init = r1.sessions.iter().find(|s| s.conversation_id == "c1").unwrap();
-        assert_eq!(c1_init.turns[0].tool_names.len(), 1); // provisionally attached
+        assert_eq!(c1_init.turns[0].tool_count(), 1); // provisionally attached
 
         let r2 = adapter.scan(scan_now());
         assert_eq!(r2.files_reparsed, 0);
@@ -2106,8 +2265,11 @@ mod tests {
         assert_eq!(r3.files_cached, 1);
         let c1 = r3.sessions.iter().find(|s| s.conversation_id == "c1").unwrap();
         assert_eq!(c1.turns.len(), 2);
-        assert!(c1.turns[0].tool_names.is_empty());
-        let t1_tools: Vec<&str> = c1.turns[1].tool_names.iter().map(AsRef::as_ref).collect();
+        assert!(!c1.turns[0].has_tools());
+        let t1_tools: Vec<&str> = turn_tool_ids_from_pool(&c1.tool_pool, &c1.turns[1])
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
         assert_eq!(t1_tools, vec!["exec_command"]);
 
         fs::remove_file(&p2).unwrap();
@@ -2139,6 +2301,6 @@ mod tests {
             "8c1095e2-1558-4a06-bfde-446204f978aa"
         );
         assert_eq!(res.sessions[0].workspace, "(未知工作区)");
-        assert_eq!(&*res.sessions[0].turns[0].model, "unknown");
+        assert_eq!(res.sessions[0].turns[0].model_str(), "unknown");
     }
 }

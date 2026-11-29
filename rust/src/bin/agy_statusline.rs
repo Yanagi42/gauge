@@ -180,16 +180,31 @@ fn main() {
     };
 
     let target_state = state_path.or_else(gauge::quota::StatuslineReader::default_path);
-    if let (Some(path), Some(snap)) = (target_state.as_deref(), parsed_snap.as_ref()) {
-        // Persist sanitized official quota state for gauge.exe & gauge_stats.py.
-        let _ = save_statusline_state(path, snap);
-    }
-
     let (today_tokens, today_usd, today_calls) = if skip_scan {
+        if let (Some(path), Some(snap)) = (target_state.as_deref(), parsed_snap.as_ref()) {
+            let _ = save_statusline_state(path, snap);
+        }
         (0, 0.0, 0)
+    } else if let (Some(path), Some(snap)) = (target_state.as_deref(), parsed_snap.as_ref()) {
+        // Overlap non-fsync atomic state write with today's Antigravity transcript scan.
+        std::thread::scope(|scope| {
+            let write_h = scope.spawn(move || {
+                let _ = save_statusline_state(path, snap);
+            });
+            let pricing = PricingCatalog::new(PricingCatalog::default_override_path());
+            let tc = scan_antigravity_today_totals(
+                &IncrementalScanner::default_antigravity_dirs(),
+                &pricing,
+            );
+            let _ = write_h.join();
+            (tc.total_tokens(), tc.cost.total_usd(), tc.calls)
+        })
     } else {
         let pricing = PricingCatalog::new(PricingCatalog::default_override_path());
-        let tc = scan_antigravity_today_totals(&IncrementalScanner::default_antigravity_dirs(), &pricing);
+        let tc = scan_antigravity_today_totals(
+            &IncrementalScanner::default_antigravity_dirs(),
+            &pricing,
+        );
         (tc.total_tokens(), tc.cost.total_usd(), tc.calls)
     };
 
@@ -317,7 +332,16 @@ mod tests {
         assert_eq!(fast.cache_write_tokens, full.cache_write_tokens);
         assert_eq!(fast.output_tokens, full.output_tokens);
         assert_eq!(fast.peak_context, full.peak_context);
-        assert!((fast.cost.total_usd() - full.cost.total_usd()).abs() < 1e-9);
+        // Compact `TurnRecord` stores per-turn USD components as `f32` (~7 significant digits),
+        // so `by_day` sums agree with `f64` fast-path within < $0.000001 (1e-6).
+        let diff = (fast.cost.total_usd() - full.cost.total_usd()).abs();
+        assert!(
+            diff < 1e-6,
+            "fast=${:.9} vs full=${:.9} (diff={:.3e})",
+            fast.cost.total_usd(),
+            full.cost.total_usd(),
+            diff
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

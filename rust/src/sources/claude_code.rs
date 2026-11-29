@@ -23,11 +23,15 @@ use std::sync::Arc;
 use crate::pricing::CostBreakdown;
 use crate::sources::{
     clean_single_line, compute_running_hint, non_symlink_dir, read_header_fingerprint,
-    try_seek_for_tail, AdapterPoll, CharCount, FileSig, FlexTimestamp, FlexU64, HeaderFingerprint,
-    InternedStrSeed, OptFlexBool, OptFlexString, ParsedSession, SafeFs, SourceAdapter,
-    SourceScanResult,
+    retain_latest_turn_for_summary, try_seek_for_tail, AdapterPoll, CharCount, FileSig,
+    FlexTimestamp, FlexU64, HeaderFingerprint, InternedStrIdSeed, OptFlexBool, OptFlexString,
+    ParsedSession, SafeFs, SessionSummaryData, SourceAdapter, SourceScanResult,
 };
-use crate::stats::{intern_str, SourceKind, TurnRecord};
+use crate::stats::{
+    push_tools_into_pool, LocalTzCache, SourceKind, StrId, TurnRecord,
+};
+#[cfg(test)]
+use crate::stats::turn_tool_ids_from_pool;
 
 const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_META_BYTES: usize = 1024 * 1024;
@@ -48,14 +52,14 @@ enum DedupKey {
 struct DedupTurnAcc {
     first_seq: usize,
     timestamp_utc: Option<DateTime<Utc>>,
-    model: Arc<str>,
+    model: StrId,
     has_usage: bool,
     input_tokens: u64,
     cache_read_tokens: u64,
     cache_write_tokens: u64,
     cache_write_1h_tokens: u64,
     output_tokens: u64,
-    tool_names: Vec<Arc<str>>,
+    tool_names: Vec<StrId>,
     seen_tool_ids: HashSet<String>,
     thinking_chars: u64,
 }
@@ -73,6 +77,8 @@ struct CachedClaudeTranscript {
     header: HeaderFingerprint,
     committed_offset: u64,
     turns: Arc<[TurnRecord]>,
+    tool_pool: Arc<[StrId]>,
+    summary_data: Option<Arc<SessionSummaryData>>,
     cwd: String,
     custom_title: String,
     summary: String,
@@ -118,6 +124,7 @@ pub struct ClaudeCodeAdapter {
     meta_cache: HashMap<PathBuf, CachedSubagentMeta>,
     /// Fallback `(title, workspace)` hints keyed by main session ID for zero-turn parent lookups.
     session_hints: HashMap<String, (String, String)>,
+    summary_only: bool,
     has_scanned: bool,
     last_found_root: bool,
 }
@@ -130,6 +137,7 @@ impl ClaudeCodeAdapter {
             index_cache: HashMap::new(),
             meta_cache: HashMap::new(),
             session_hints: HashMap::new(),
+            summary_only: false,
             has_scanned: false,
             last_found_root: false,
         }
@@ -233,12 +241,28 @@ impl ClaudeCodeAdapter {
         let Some(fh) = self.safe_fs.open_for_read(path, freshly_canon) else {
             return (false, false);
         };
-        let prev = self.transcript_cache.remove(path);
-        let retain_tail = sig
-            .mtime_utc()
-            .map(|mt| (scan_now_utc - mt).num_seconds() <= ACTIVE_TAIL_RETENTION_SECS)
-            .unwrap_or(false);
-        let parsed = parse_or_tail_claude_jsonl(fh, sig, prev, retain_tail);
+        let prev = if self.summary_only {
+            self.transcript_cache.remove(path);
+            None
+        } else {
+            self.transcript_cache.remove(path)
+        };
+        let retain_tail = !self.summary_only
+            && sig
+                .mtime_utc()
+                .map(|mt| (scan_now_utc - mt).num_seconds() <= ACTIVE_TAIL_RETENTION_SECS)
+                .unwrap_or(false);
+        let mut parsed = parse_or_tail_claude_jsonl(fh, sig, prev, retain_tail);
+        if self.summary_only {
+            let mut tz = LocalTzCache::new();
+            parsed.summary_data = Some(Arc::new(SessionSummaryData::from_turns(
+                &parsed.turns,
+                &mut tz,
+            )));
+            parsed.turns = retain_latest_turn_for_summary(&parsed.turns);
+            parsed.tool_pool = Arc::from([]);
+            parsed.tail_state = None;
+        }
         *files_reparsed += 1;
         self.transcript_cache.insert(path.to_path_buf(), parsed);
         (true, true)
@@ -517,6 +541,8 @@ impl ClaudeCodeAdapter {
                     raw_title,
                     raw_workspace,
                     turns_arc,
+                    tool_pool_arc,
+                    summary_data,
                     last_file_mtime_utc,
                     last_step_running,
                 ) = {
@@ -533,6 +559,8 @@ impl ClaudeCodeAdapter {
                         resolve_main_title(cached, idx_entry).to_string(),
                         resolve_main_workspace(cached, idx_entry, idx_orig_ws).to_string(),
                         Arc::clone(&cached.turns),
+                        Arc::clone(&cached.tool_pool),
+                        cached.summary_data.clone(),
                         cached.sig.mtime_utc(),
                         cached.last_step_running,
                     )
@@ -562,6 +590,8 @@ impl ClaudeCodeAdapter {
                     parent_id: None,
                     parent_title: String::new(),
                     turns: turns_arc,
+                    tool_pool: tool_pool_arc,
+                    summary: summary_data,
                     last_file_mtime_utc,
                     last_step_running,
                     is_running_hint,
@@ -613,6 +643,8 @@ impl ClaudeCodeAdapter {
                     parent_id: Some(parent_uuid),
                     parent_title: String::new(),
                     turns: Arc::clone(&cached.turns),
+                    tool_pool: Arc::clone(&cached.tool_pool),
+                    summary: cached.summary_data.clone(),
                     last_file_mtime_utc,
                     last_step_running: cached.last_step_running,
                     is_running_hint,
@@ -674,6 +706,109 @@ impl SourceAdapter for ClaudeCodeAdapter {
 
     fn poll_changes(&mut self, scan_now_utc: DateTime<Utc>) -> AdapterPoll {
         self.scan_internal(scan_now_utc, self.has_scanned)
+    }
+
+    fn set_summary_only(&mut self, enabled: bool) {
+        if self.summary_only != enabled {
+            self.summary_only = enabled;
+            self.transcript_cache.clear();
+            self.has_scanned = false;
+        }
+    }
+
+    fn load_full_session(&mut self, cid: &str, scan_now_utc: DateTime<Utc>) -> Option<ParsedSession> {
+        let is_sub = cid.contains("__");
+        let target_path = if let Some((parent_uuid, agent_id)) = cid.split_once("__") {
+            let expected_file = format!("agent-{agent_id}.jsonl");
+            self.transcript_cache.keys().find(|p| {
+                p.file_name().and_then(|s| s.to_str()) == Some(expected_file.as_str())
+                    && p.parent()
+                        .and_then(|d| d.file_name())
+                        .and_then(|s| s.to_str())
+                        == Some("subagents")
+                    && p.parent()
+                        .and_then(Path::parent)
+                        .and_then(|d| d.file_name())
+                        .and_then(|s| s.to_str())
+                        == Some(parent_uuid)
+            })?
+            .clone()
+        } else {
+            let expected_file = format!("{cid}.jsonl");
+            self.transcript_cache
+                .keys()
+                .find(|p| p.file_name().and_then(|s| s.to_str()) == Some(expected_file.as_str()))?
+                .clone()
+        };
+        let (sig, fh) = self.safe_fs.open_safe_regular_file(&target_path)?;
+        let parsed = parse_or_tail_claude_jsonl(fh, sig, None, false);
+        if parsed.turns.is_empty() {
+            return None;
+        }
+        let (title, workspace, parent_id) = if is_sub {
+            let (parent_uuid, agent_id) = cid.split_once("__")?;
+            let meta_path = target_path.parent()?.join(format!("agent-{agent_id}.meta.json"));
+            let meta = self.meta_cache.get(&meta_path);
+            let idx_orig = target_path
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                .and_then(|proj| self.index_cache.get(&proj.join("sessions-index.json")))
+                .map(|i| i.original_path.as_str())
+                .unwrap_or("");
+            let title = resolve_subagent_title(&parsed, meta, cid);
+            let workspace = if !parsed.cwd.is_empty() {
+                parsed.cwd.clone()
+            } else if let Some((_, pws)) = self.session_hints.get(parent_uuid) {
+                if !pws.is_empty() {
+                    pws.clone()
+                } else {
+                    UNKNOWN_WORKSPACE.to_string()
+                }
+            } else if !idx_orig.is_empty() {
+                idx_orig.to_string()
+            } else {
+                UNKNOWN_WORKSPACE.to_string()
+            };
+            (title, workspace, Some(parent_uuid.to_string()))
+        } else {
+            let idx = target_path
+                .parent()
+                .and_then(|proj| self.index_cache.get(&proj.join("sessions-index.json")));
+            let idx_entry = idx.and_then(|i| i.entries.get(cid));
+            let idx_orig_ws = idx.map(|i| i.original_path.as_str()).unwrap_or("");
+            let raw_title = resolve_main_title(&parsed, idx_entry).to_string();
+            let raw_ws = resolve_main_workspace(&parsed, idx_entry, idx_orig_ws).to_string();
+            let title = if raw_title.is_empty() {
+                cid.to_string()
+            } else {
+                raw_title
+            };
+            let ws = if raw_ws.is_empty() {
+                UNKNOWN_WORKSPACE.to_string()
+            } else {
+                raw_ws
+            };
+            (title, ws, None)
+        };
+        let last_file_mtime_utc = sig.mtime_utc();
+        let is_running_hint =
+            compute_running_hint(parsed.last_step_running, last_file_mtime_utc, scan_now_utc);
+        Some(ParsedSession {
+            conversation_id: cid.to_string(),
+            title,
+            workspace,
+            source: SourceKind::ClaudeCode,
+            is_subagent: is_sub,
+            parent_id,
+            parent_title: String::new(),
+            turns: parsed.turns,
+            tool_pool: parsed.tool_pool,
+            summary: None,
+            last_file_mtime_utc,
+            last_step_running: parsed.last_step_running,
+            is_running_hint,
+        })
     }
 
     fn adopt_priced_turns(
@@ -938,11 +1073,11 @@ struct RawClaudeUsage {
 
 struct RawClaudeMessage {
     id: Option<String>,
-    model: Option<Arc<str>>,
+    model: Option<StrId>,
     is_api_error: bool,
     stop_reason: Option<String>,
     usage: Option<RawClaudeUsage>,
-    tools: Vec<(Option<String>, Arc<str>)>,
+    tools: Vec<(Option<String>, StrId)>,
     thinking_chars: u64,
     user_text: Option<String>,
 }
@@ -1110,7 +1245,7 @@ impl<'de> de::DeserializeSeed<'de> for ClaudeMessageSeed {
                             }
                         }
                         "model" => {
-                            msg.model = map.next_value_seed(InternedStrSeed)?;
+                            msg.model = map.next_value_seed(InternedStrIdSeed)?;
                         }
                         "isApiErrorMessage" => {
                             if let OptFlexBool(Some(b)) = map.next_value()? {
@@ -1258,13 +1393,13 @@ struct ClaudeContentSeed {
 }
 
 impl<'de> de::DeserializeSeed<'de> for ClaudeContentSeed {
-    type Value = (Vec<(Option<String>, Arc<str>)>, u64, Option<String>);
+    type Value = (Vec<(Option<String>, StrId)>, u64, Option<String>);
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         struct V {
             capture_user_text: bool,
         }
         impl<'de> Visitor<'de> for V {
-            type Value = (Vec<(Option<String>, Arc<str>)>, u64, Option<String>);
+            type Value = (Vec<(Option<String>, StrId)>, u64, Option<String>);
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("Claude message content")
             }
@@ -1313,7 +1448,7 @@ impl<'de> de::DeserializeSeed<'de> for ClaudeContentSeed {
 }
 
 enum ClaudeBlockResult {
-    Tool(Option<String>, Arc<str>),
+    Tool(Option<String>, StrId),
     Thinking(u64),
     UserText(String),
     None,
@@ -1337,7 +1472,7 @@ impl<'de> de::DeserializeSeed<'de> for ClaudeBlockSeed {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut btype: Option<String> = None;
                 let mut id: Option<String> = None;
-                let mut name: Option<Arc<str>> = None;
+                let mut name: Option<StrId> = None;
                 let mut thinking_chars: Option<u64> = None;
                 let mut text_chars: Option<u64> = None;
                 let mut user_text: Option<String> = None;
@@ -1358,7 +1493,7 @@ impl<'de> de::DeserializeSeed<'de> for ClaudeBlockSeed {
                             }
                         }
                         "name" => {
-                            name = map.next_value_seed(InternedStrSeed)?;
+                            name = map.next_value_seed(InternedStrIdSeed)?;
                         }
                         "thinking" => {
                             let CharCount(c) = map.next_value()?;
@@ -1486,7 +1621,7 @@ fn parse_claude_from_offset(
     mut committed_skipped_lines: usize,
     retain_tail: bool,
 ) -> CachedClaudeTranscript {
-    let mut reader = BufReader::with_capacity(64 * 1024, fh);
+    let mut reader = BufReader::with_capacity(32 * 1024, fh);
     let mut buf = Vec::with_capacity(8 * 1024);
     let mut offset = start_offset;
     let mut committed_offset = start_offset;
@@ -1607,8 +1742,8 @@ fn parse_claude_from_offset(
         if message.is_api_error {
             continue;
         }
-        if let Some(m) = message.model.as_deref() {
-            if m.eq_ignore_ascii_case("<synthetic>") {
+        if let Some(m) = message.model {
+            if m.as_str().eq_ignore_ascii_case("<synthetic>") {
                 continue;
             }
         }
@@ -1651,7 +1786,7 @@ fn parse_claude_from_offset(
             DedupTurnAcc {
                 first_seq: seq,
                 timestamp_utc: None,
-                model: intern_str("unknown"),
+                model: StrId::UNKNOWN,
                 has_usage: false,
                 input_tokens: 0,
                 cache_read_tokens: 0,
@@ -1665,7 +1800,7 @@ fn parse_claude_from_offset(
         });
 
         if let Some(m) = message.model {
-            if &*m != "unknown" {
+            if m != StrId::UNKNOWN {
                 acc.model = m;
             }
         }
@@ -1708,13 +1843,14 @@ fn parse_claude_from_offset(
                 if acc.seen_tool_ids.insert(tid) {
                     acc.tool_names.push(tool_name);
                 }
-            } else if !acc.tool_names.iter().any(|existing| existing.as_ref() == tool_name.as_ref()) {
+            } else if !acc.tool_names.contains(&tool_name) {
                 acc.tool_names.push(tool_name);
             }
         }
         acc.thinking_chars = acc.thinking_chars.saturating_add(message.thinking_chars);
     }
 
+    let mut tool_pool: Vec<StrId> = Vec::new();
     let turns: Arc<[TurnRecord]> = if retain_tail {
         let mut refs: Vec<&DedupTurnAcc> = dedup.by_key.values().collect();
         refs.sort_by_key(|a| a.first_seq);
@@ -1732,22 +1868,24 @@ fn parse_claude_from_offset(
                 continue;
             }
             let step_index = (out.len() + 1) as i64;
-            out.push(TurnRecord {
+            let (tool_start, tool_len) = push_tools_into_pool(&mut tool_pool, &acc.tool_names);
+            out.push(TurnRecord::new(
                 step_index,
-                timestamp_utc: acc.timestamp_utc,
-                model: Arc::clone(&acc.model),
-                is_checkpoint: false,
-                input_tokens: acc.input_tokens,
-                cache_read_tokens: acc.cache_read_tokens,
-                cache_write_tokens: acc.cache_write_tokens,
-                cache_write_1h_tokens: acc.cache_write_1h_tokens.min(acc.cache_write_tokens),
-                output_tokens: acc.output_tokens,
-                reasoning_tokens: 0,
-                tool_names: acc.tool_names.clone().into_boxed_slice(),
-                thinking_chars: acc.thinking_chars,
-                gen_secs: None,
-                cost: CostBreakdown::default(),
-            });
+                acc.timestamp_utc,
+                acc.model,
+                false,
+                acc.input_tokens,
+                acc.cache_read_tokens,
+                acc.cache_write_tokens,
+                acc.cache_write_1h_tokens.min(acc.cache_write_tokens),
+                acc.output_tokens,
+                0,
+                tool_start,
+                tool_len,
+                acc.thinking_chars,
+                None,
+                CostBreakdown::default(),
+            ));
         }
         out.into()
     } else {
@@ -1767,22 +1905,24 @@ fn parse_claude_from_offset(
                 continue;
             }
             let step_index = (out.len() + 1) as i64;
-            out.push(TurnRecord {
+            let (tool_start, tool_len) = push_tools_into_pool(&mut tool_pool, &acc.tool_names);
+            out.push(TurnRecord::new(
                 step_index,
-                timestamp_utc: acc.timestamp_utc,
-                model: acc.model,
-                is_checkpoint: false,
-                input_tokens: acc.input_tokens,
-                cache_read_tokens: acc.cache_read_tokens,
-                cache_write_tokens: acc.cache_write_tokens,
-                cache_write_1h_tokens: acc.cache_write_1h_tokens.min(acc.cache_write_tokens),
-                output_tokens: acc.output_tokens,
-                reasoning_tokens: 0,
-                tool_names: acc.tool_names.into_boxed_slice(),
-                thinking_chars: acc.thinking_chars,
-                gen_secs: None,
-                cost: CostBreakdown::default(),
-            });
+                acc.timestamp_utc,
+                acc.model,
+                false,
+                acc.input_tokens,
+                acc.cache_read_tokens,
+                acc.cache_write_tokens,
+                acc.cache_write_1h_tokens.min(acc.cache_write_tokens),
+                acc.output_tokens,
+                0,
+                tool_start,
+                tool_len,
+                acc.thinking_chars,
+                None,
+                CostBreakdown::default(),
+            ));
         }
         dedup.by_key = HashMap::new();
         out.into()
@@ -1793,6 +1933,8 @@ fn parse_claude_from_offset(
         header,
         committed_offset,
         turns,
+        tool_pool: tool_pool.into(),
+        summary_data: None,
         cwd,
         custom_title,
         summary,
@@ -1891,26 +2033,32 @@ mod tests {
         assert_eq!(s.turns.len(), 3);
 
         let t1 = &s.turns[0];
-        assert_eq!(t1.input_tokens, 120);
-        assert_eq!(t1.cache_read_tokens, 5000);
-        assert_eq!(t1.cache_write_tokens, 300);
-        assert_eq!(t1.cache_write_1h_tokens, 0);
-        assert_eq!(t1.output_tokens, 180);
-        assert_eq!(t1.reasoning_tokens, 0);
-        let t1_tools: Vec<&str> = t1.tool_names.iter().map(AsRef::as_ref).collect();
+        assert_eq!(t1.input_tokens(), 120);
+        assert_eq!(t1.cache_read_tokens(), 5000);
+        assert_eq!(t1.cache_write_tokens(), 300);
+        assert_eq!(t1.cache_write_1h_tokens(), 0);
+        assert_eq!(t1.output_tokens(), 180);
+        assert_eq!(t1.reasoning_tokens(), 0);
+        let t1_tools: Vec<&str> = turn_tool_ids_from_pool(&s.tool_pool, t1)
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
         assert_eq!(t1_tools, vec!["Read", "Edit"]);
-        assert_eq!(t1.thinking_chars, "Checking parser".chars().count() as u64);
+        assert_eq!(t1.thinking_chars(), "Checking parser".chars().count() as u64);
         assert!(t1.has_thinking());
-        assert_eq!(t1.cost, CostBreakdown::default());
+        assert_eq!(t1.cost_breakdown(), CostBreakdown::default());
 
         let t2 = &s.turns[1];
-        assert_eq!(t2.output_tokens, 95);
-        assert!(t2.thinking_chars >= 1);
+        assert_eq!(t2.output_tokens(), 95);
+        assert!(t2.thinking_chars() >= 1);
         assert!(t2.has_thinking());
 
         let t3 = &s.turns[2];
-        assert_eq!(t3.output_tokens, 25);
-        let t3_tools: Vec<&str> = t3.tool_names.iter().map(AsRef::as_ref).collect();
+        assert_eq!(t3.output_tokens(), 25);
+        let t3_tools: Vec<&str> = turn_tool_ids_from_pool(&s.tool_pool, t3)
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
         assert_eq!(t3_tools, vec!["Bash"]);
         assert!(!t3.has_thinking());
 
@@ -1940,9 +2088,9 @@ mod tests {
         let res = adapter.scan(Utc::now());
         assert_eq!(res.sessions.len(), 1);
         assert_eq!(res.sessions[0].turns.len(), 1);
-        assert_eq!(&*res.sessions[0].turns[0].model, "claude-opus-4-5");
-        assert_eq!(res.sessions[0].turns[0].input_tokens, 42);
-        assert_eq!(res.sessions[0].turns[0].output_tokens, 18);
+        assert_eq!(res.sessions[0].turns[0].model_str(), "claude-opus-4-5");
+        assert_eq!(res.sessions[0].turns[0].input_tokens(), 42);
+        assert_eq!(res.sessions[0].turns[0].output_tokens(), 18);
         assert_eq!(res.sessions[0].workspace, UNKNOWN_WORKSPACE);
         assert_eq!(res.sessions[0].title, uuid);
 
@@ -1972,13 +2120,13 @@ mod tests {
         let turns = &res.sessions[0].turns;
         assert_eq!(turns.len(), 2);
 
-        assert_eq!(turns[0].cache_write_tokens, 1000);
-        assert_eq!(turns[0].cache_write_1h_tokens, 600);
+        assert_eq!(turns[0].cache_write_tokens(), 1000);
+        assert_eq!(turns[0].cache_write_1h_tokens(), 600);
         assert_eq!(turns[0].total_input(), 200 + 3000 + 1000);
         assert_eq!(turns[0].total_tokens(), 200 + 3000 + 1000 + 50);
 
-        assert_eq!(turns[1].cache_write_tokens, 800);
-        assert_eq!(turns[1].cache_write_1h_tokens, 800);
+        assert_eq!(turns[1].cache_write_tokens(), 800);
+        assert_eq!(turns[1].cache_write_1h_tokens(), 800);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -2126,8 +2274,8 @@ mod tests {
         let parent = by_id[parent_uuid];
         assert!(!parent.is_subagent);
         assert_eq!(parent.turns.len(), 1);
-        assert_eq!(parent.turns[0].input_tokens, 100);
-        assert_eq!(parent.turns[0].output_tokens, 40);
+        assert_eq!(parent.turns[0].input_tokens(), 100);
+        assert_eq!(parent.turns[0].output_tokens(), 40);
 
         let sub1_id = format!("{parent_uuid}__a1b2c3");
         let sub1 = by_id[sub1_id.as_str()];
@@ -2136,8 +2284,8 @@ mod tests {
         assert_eq!(sub1.title, "Audit auth modules");
         assert_eq!(sub1.workspace, "C:/repo/main");
         assert_eq!(sub1.turns.len(), 1);
-        assert_eq!(sub1.turns[0].input_tokens, 200);
-        assert_eq!(sub1.turns[0].output_tokens, 60);
+        assert_eq!(sub1.turns[0].input_tokens(), 200);
+        assert_eq!(sub1.turns[0].output_tokens(), 60);
 
         assert_eq!(
             adapter.lookup_session_hint(empty_parent),
@@ -2288,8 +2436,8 @@ mod tests {
         assert!(res.found_root);
         assert_eq!(res.sessions.len(), 1);
         assert_eq!(res.sessions[0].conversation_id, valid_uuid);
-        assert_eq!(res.sessions[0].turns[0].input_tokens, 11);
-        assert_eq!(res.sessions[0].turns[0].output_tokens, 7);
+        assert_eq!(res.sessions[0].turns[0].input_tokens(), 11);
+        assert_eq!(res.sessions[0].turns[0].output_tokens(), 7);
         assert_eq!(res.skipped_lines, 1);
 
         assert!(adapter.safe_fs.is_safe_regular_file(&outside_file).is_none());
@@ -2343,10 +2491,13 @@ mod tests {
             .find(|s| s.conversation_id == uuid)
             .unwrap();
         assert_eq!(main_s.turns.len(), 1);
-        assert_eq!(main_s.turns[0].cache_read_tokens, 4000);
-        assert_eq!(main_s.turns[0].output_tokens, 250);
+        assert_eq!(main_s.turns[0].cache_read_tokens(), 4000);
+        assert_eq!(main_s.turns[0].output_tokens(), 250);
         assert!(main_s.turns[0].has_thinking());
-        let tools: Vec<&str> = main_s.turns[0].tool_names.iter().map(AsRef::as_ref).collect();
+        let tools: Vec<&str> = turn_tool_ids_from_pool(&main_s.tool_pool, &main_s.turns[0])
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
         assert_eq!(tools, vec!["Read", "Read"]);
 
         let sub_s = r1

@@ -22,15 +22,14 @@ use windows::core::Result;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
-use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::d2d::{
     draw_activity_heatmap, draw_area_series, draw_brand_dial_icon, draw_editorial_bars, draw_line,
     draw_pace_bar, draw_ring_gauge, draw_text, editorial_bar_label_stride, fill_circle, fill_rect,
-    fill_round_rect, hit_rect, load_color, rect_f, stroke_circle, stroke_round_rect, theme_for,
-    with_alpha, BarItem, BarUnit, D2DFactories, DashFonts, Fonts, HeatmapDay, HeatmapGridGeom,
-    Theme, WindowSurface,
+    fill_round_rect, hit_rect, is_recreate_target_err, load_color, rect_f, stroke_circle,
+    stroke_round_rect, theme_for, with_alpha, BarItem, BarUnit, D2DFactories, DashFonts, Fonts,
+    HeatmapDay, HeatmapGridGeom, Theme, WindowSurface,
 };
 use crate::launcher::{
     classify_resume_capability, find_resumable_parent, normalize_workspace_path_str,
@@ -38,15 +37,15 @@ use crate::launcher::{
 };
 use crate::pricing::{
     fmt_cost, fmt_cost_compact, fmt_rate_plain, fmt_usd, fmt_usd_compact, fmt_usd_precise,
-    PriceSource, PricingTableRow,
+    CostBreakdown, PriceSource, PricingTableRow,
 };
-use crate::quota::{evaluate_alerts, fmt_countdown, AlertSeverity, BudgetConfig, QuotaProvenance};
+use crate::quota::{fmt_countdown, AlertSeverity, BudgetConfig, QuotaProvenance};
 use crate::stats::{
     compute_active_duration_secs, compute_primary_model, filter_snapshot_range, fmt_commas,
     fmt_compact, fmt_duration_short, fmt_gap, fmt_num, is_compaction_model, iso_week_bounds,
-    iso_week_key, iso_week_range_label, weekday_cn, workspace_short_name, AgentFamily,
+    iso_week_key, iso_week_range_label, turn_tool_ids_from_pool, weekday_cn, AgentFamily,
     AggregatedStats, DateScope, ModelCacheStats, ScanSnapshot, SessionInfo, SessionSort,
-    SourceKind, TokenCounts, TurnRecord,
+    SourceKind, StrId, TokenCounts, TurnRecord,
 };
 use crate::telemetry::{apply_win11_frame, copy_text_to_clipboard, SystemTelemetry};
 
@@ -164,6 +163,141 @@ impl std::fmt::Write for FmtBuf {
     }
 }
 
+/// Zero-allocation slice mirror of `stats::workspace_short_name`.
+#[inline]
+fn workspace_short_slice(workspace: &str) -> &str {
+    let trimmed = workspace.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed == "(未知工作区)" || trimmed == "(unknown)" {
+        return "";
+    }
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+}
+
+/// Zero-allocation UTF-8 safe prefix slice of at most `max_chars` scalar values.
+#[inline]
+fn str_prefix_chars(s: &str, max_chars: usize) -> &str {
+    if s.is_ascii() {
+        return &s[..s.len().min(max_chars)];
+    }
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}
+
+fn fmt_commas_buf(buf: &mut FmtBuf, mut v: u64) {
+    let mut rev = [0u8; 26];
+    let mut n = 0usize;
+    let mut digits = 0usize;
+    loop {
+        if digits > 0 && digits % 3 == 0 {
+            rev[n] = b',';
+            n += 1;
+        }
+        rev[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        digits += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    rev[..n].reverse();
+    if let Ok(s) = std::str::from_utf8(&rev[..n]) {
+        let _ = buf.write_str(s);
+    }
+}
+
+fn fmt_compact_buf(buf: &mut FmtBuf, v: u64) {
+    if v >= 1_000_000_000 {
+        let _ = write!(buf, "{:.2}B", v as f64 / 1_000_000_000.0);
+    } else if v >= 1_000_000 {
+        let _ = write!(buf, "{:.2}M", v as f64 / 1_000_000.0);
+    } else if v >= 10_000 {
+        let _ = write!(buf, "{:.1}K", v as f64 / 1_000.0);
+    } else if v >= 1_000 {
+        let _ = write!(buf, "{:.2}K", v as f64 / 1_000.0);
+    } else {
+        let _ = write!(buf, "{v}");
+    }
+}
+
+#[inline]
+fn fmt_num_buf(buf: &mut FmtBuf, v: u64, human: bool) {
+    if human {
+        fmt_compact_buf(buf, v);
+    } else {
+        fmt_commas_buf(buf, v);
+    }
+}
+
+fn fmt_usd_compact_buf(buf: &mut FmtBuf, v: f64) {
+    if !v.is_finite() || v <= 0.0 {
+        let _ = buf.write_str("$0.00");
+        return;
+    }
+    if v >= 10_000.0 {
+        let _ = write!(buf, "${:.1}K", v / 1_000.0);
+    } else if v >= 1_000.0 {
+        let _ = write!(buf, "${:.2}K", v / 1_000.0);
+    } else if v >= 0.01 {
+        let _ = write!(buf, "${v:.2}");
+    } else if v >= 0.001 {
+        let _ = write!(buf, "${v:.3}");
+    } else {
+        let _ = buf.write_str("<$0.001");
+    }
+}
+
+fn fmt_usd_precise_buf(buf: &mut FmtBuf, v: f64) {
+    if !v.is_finite() || v <= 0.0 {
+        let _ = buf.write_str("$0.00");
+        return;
+    }
+    if v >= 1_000.0 {
+        let rounded = (v * 100.0).round() as u64;
+        let dollars = rounded / 100;
+        let cents = rounded % 100;
+        let _ = buf.write_str("$");
+        fmt_commas_buf(buf, dollars);
+        let _ = write!(buf, ".{cents:02}");
+    } else if v >= 0.01 {
+        let _ = write!(buf, "${v:.2}");
+    } else if v >= 0.0001 {
+        let _ = write!(buf, "${v:.4}");
+    } else {
+        let _ = buf.write_str("<$0.0001");
+    }
+}
+
+#[inline]
+fn fmt_usd_buf(buf: &mut FmtBuf, v: f64, human: bool) {
+    if human {
+        fmt_usd_compact_buf(buf, v);
+    } else {
+        fmt_usd_precise_buf(buf, v);
+    }
+}
+
+fn fmt_cost_buf(buf: &mut FmtBuf, cost: &CostBreakdown, calls: u64, human: bool) {
+    if calls == 0 {
+        let _ = buf.write_str("$0.00");
+        return;
+    }
+    if cost.is_fully_unpriced(calls) {
+        let _ = buf.write_str("-");
+        return;
+    }
+    fmt_usd_buf(buf, cost.total_usd(), human);
+    if cost.has_unpriced() {
+        let _ = buf.write_str("*");
+    }
+}
+
 fn is_unknown_workspace(ws: &str) -> bool {
     let t = ws.trim();
     t.is_empty() || t == "(未知工作区)" || t == "(unknown)"
@@ -228,10 +362,10 @@ pub fn format_turn_thinking(t: &TurnRecord) -> Option<String> {
     if !t.has_thinking() {
         return None;
     }
-    if t.reasoning_tokens > 0 {
-        Some(format!("{} tok", fmt_commas(t.reasoning_tokens)))
-    } else if t.thinking_chars > 0 {
-        Some(format!("{} 字", fmt_commas(t.thinking_chars)))
+    if t.reasoning_tokens() > 0 {
+        Some(format!("{} tok", fmt_commas(t.reasoning_tokens())))
+    } else if t.thinking_chars() > 0 {
+        Some(format!("{} 字", fmt_commas(t.thinking_chars())))
     } else {
         None
     }
@@ -465,7 +599,7 @@ impl Redactor {
     }
 
     pub fn workspace_short(&self, ws: &str) -> String {
-        if workspace_short_name(ws).is_empty() {
+        if workspace_short_slice(ws).is_empty() {
             String::new()
         } else {
             self.workspace_label(ws)
@@ -508,7 +642,7 @@ fn local_date_range_to_utc(
 #[derive(Debug, Clone, Copy)]
 enum CompiledTurnFilter<'a> {
     Model(&'a str),
-    UtcRange(DateTime<Utc>, DateTime<Utc>),
+    UtcRange(i64, i64),
     DateFallback(NaiveDate),
     WeekFallback((NaiveDate, NaiveDate)),
     Never,
@@ -519,14 +653,14 @@ impl CompiledTurnFilter<'_> {
     #[inline]
     fn matches_turn(&self, t: &TurnRecord) -> bool {
         match *self {
-            CompiledTurnFilter::Model(m) => t.model.as_ref() == m,
-            CompiledTurnFilter::UtcRange(start_utc, end_utc) => t
-                .timestamp_utc
-                .is_some_and(|u| u >= start_utc && u < end_utc),
+            CompiledTurnFilter::Model(m) => t.model_str() == m,
+            CompiledTurnFilter::UtcRange(start_ms, end_ms) => t
+                .timestamp_ms()
+                .is_some_and(|ms| ms >= start_ms && ms < end_ms),
             CompiledTurnFilter::DateFallback(target) => t
-                .timestamp_utc
+                .timestamp_utc()
                 .is_some_and(|u| u.with_timezone(&Local).date_naive() == target),
-            CompiledTurnFilter::WeekFallback((mon, sun)) => t.timestamp_utc.is_some_and(|u| {
+            CompiledTurnFilter::WeekFallback((mon, sun)) => t.timestamp_utc().is_some_and(|u| {
                 let d = u.with_timezone(&Local).date_naive();
                 d >= mon && d <= sun
             }),
@@ -542,14 +676,18 @@ impl SessionFilter {
             SessionFilter::Model(m) => CompiledTurnFilter::Model(m.as_str()),
             SessionFilter::Date(day) => match NaiveDate::parse_from_str(day, "%Y-%m-%d").ok() {
                 Some(d) => match local_date_range_to_utc(d, d) {
-                    Some((s, e)) => CompiledTurnFilter::UtcRange(s, e),
+                    Some((s, e)) => {
+                        CompiledTurnFilter::UtcRange(s.timestamp_millis(), e.timestamp_millis())
+                    }
                     None => CompiledTurnFilter::DateFallback(d),
                 },
                 None => CompiledTurnFilter::Never,
             },
             SessionFilter::Week(wk) => match iso_week_bounds(wk) {
                 Some((mon, sun)) => match local_date_range_to_utc(mon, sun) {
-                    Some((s, e)) => CompiledTurnFilter::UtcRange(s, e),
+                    Some((s, e)) => {
+                        CompiledTurnFilter::UtcRange(s.timestamp_millis(), e.timestamp_millis())
+                    }
                     None => CompiledTurnFilter::WeekFallback((mon, sun)),
                 },
                 None => CompiledTurnFilter::Never,
@@ -567,8 +705,8 @@ impl SessionFilter {
                 let disp = match redactor {
                     Some(r) => r.workspace_label(ws),
                     None => {
-                        let s = workspace_short_name(ws);
-                        if s.is_empty() { ws.clone() } else { s }
+                        let s = workspace_short_slice(ws);
+                        if s.is_empty() { ws.clone() } else { s.to_string() }
                     }
                 };
                 format!("项目: {}  ×", disp)
@@ -620,8 +758,8 @@ fn slice_session(s: &SessionInfo, f: &SessionFilter) -> Option<SessionInfo> {
     let turns_vec: Vec<TurnRecord> = s
         .turns
         .iter()
+        .copied()
         .filter(|t| compiled.matches_turn(t))
-        .cloned()
         .collect();
     if turns_vec.is_empty() {
         return None;
@@ -634,20 +772,20 @@ fn slice_session(s: &SessionInfo, f: &SessionFilter) -> Option<SessionInfo> {
     let mut thinking_turns = 0u32;
     for t in &turns_vec {
         counts.add_call_with_cost(
-            t.input_tokens,
-            t.cache_read_tokens,
-            t.cache_write_tokens,
-            t.output_tokens,
-            t.cost,
+            t.input_tokens(),
+            t.cache_read_tokens(),
+            t.cache_write_tokens(),
+            t.output_tokens(),
+            t.cost_breakdown(),
         );
-        models.insert(t.model.to_string());
-        if t.is_checkpoint {
+        models.insert(t.model_str().to_string());
+        if t.is_checkpoint() {
             compaction_count = compaction_count.saturating_add(1);
         }
         if t.has_thinking() {
             thinking_turns = thinking_turns.saturating_add(1);
         }
-        if let Some(ts) = t.timestamp_utc.map(|u| u.with_timezone(&Local)) {
+        if let Some(ts) = t.timestamp_utc().map(|u| u.with_timezone(&Local)) {
             first_time = Some(first_time.map_or(ts, |p| p.min(ts)));
             last_time = Some(last_time.map_or(ts, |p| p.max(ts)));
         }
@@ -682,17 +820,54 @@ struct DisplaySessionRow {
     is_pinned: bool,
 }
 
-/// One model call (= one transcript step carrying token counters) in the call log.
-/// Indexes into `cached_sessions` (or `pinned_out_of_scope` when `out_of_scope` is true),
-/// so building the log never copies turn data.
+const CALL_GAP_NONE: i32 = i32::MIN;
+const CALL_OOS_BIT: u32 = 0x8000_0000;
+
+/// Compact 12-byte index into `cached_sessions` (or `pinned_out_of_scope` when `out_of_scope`
+/// is set) for one model call (= one transcript step carrying token counters) in the call log.
 #[derive(Debug, Clone, Copy)]
 struct CallRow {
-    out_of_scope: bool,
-    sess_idx: usize,
-    turn_idx: usize,
-    /// Seconds since the previous timestamped step of the same session (includes tool execution
-    /// and user think time, so it is an interval rather than pure model latency).
-    gap_secs: Option<i64>,
+    sess_packed: u32,
+    turn_idx: u32,
+    /// Seconds since the previous timestamped step of the same session (`CALL_GAP_NONE` = None).
+    gap_secs_raw: i32,
+}
+
+impl CallRow {
+    #[inline]
+    fn new(out_of_scope: bool, sess_idx: usize, turn_idx: usize, gap_secs: Option<i64>) -> Self {
+        let idx = (sess_idx as u32) & !CALL_OOS_BIT;
+        let sess_packed = if out_of_scope { idx | CALL_OOS_BIT } else { idx };
+        let gap_secs_raw = gap_secs.map_or(CALL_GAP_NONE, |g| {
+            let clamped = g.clamp((CALL_GAP_NONE + 1) as i64, i32::MAX as i64) as i32;
+            clamped
+        });
+        Self {
+            sess_packed,
+            turn_idx: turn_idx.min(u32::MAX as usize) as u32,
+            gap_secs_raw,
+        }
+    }
+
+    #[inline]
+    fn out_of_scope(self) -> bool {
+        (self.sess_packed & CALL_OOS_BIT) != 0
+    }
+
+    #[inline]
+    fn sess_idx(self) -> usize {
+        (self.sess_packed & !CALL_OOS_BIT) as usize
+    }
+
+    #[inline]
+    fn turn_idx(self) -> usize {
+        self.turn_idx as usize
+    }
+
+    #[inline]
+    fn gap_secs(self) -> Option<i64> {
+        (self.gap_secs_raw != CALL_GAP_NONE).then_some(self.gap_secs_raw as i64)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -950,10 +1125,28 @@ struct HitBox {
     action: ClickAction,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ScrollbarGeom {
+    hit_rect: D2D_RECT_F,
+    track_top: f32,
+    track_h: f32,
+    thumb_y: f32,
+    thumb_h: f32,
+    max_scroll: usize,
+}
+
+impl ScrollbarGeom {
+    fn scroll_for_thumb_top(&self, desired_thumb_top: f32) -> usize {
+        let travel = self.track_h - self.thumb_h;
+        if travel <= 0.5 || self.max_scroll == 0 {
+            return 0;
+        }
+        let ratio = ((desired_thumb_top - self.track_top) / travel).clamp(0.0, 1.0);
+        (ratio * self.max_scroll as f32).round() as usize
+    }
+}
+
 pub struct DashboardView {
-    /// Isolated dashboard-only Direct2D + DirectWrite factory (lazily created on first show,
-    /// dropped on hide AFTER `surface` so D3D10Warp tile pools are genuinely released).
-    dash_factories: Option<D2DFactories>,
     surface: Option<WindowSurface>,
     pub active_tab: Tab,
     prev_token_tab: Tab,
@@ -999,6 +1192,9 @@ pub struct DashboardView {
     pub scroll_rows: usize,
     max_scroll: usize,
     sessions_vis_rows: usize,
+    scrollbar: Option<ScrollbarGeom>,
+    scrollbar_drag_grab_y: Option<f32>,
+    scrollbar_hovered: bool,
     hit_boxes: Vec<HitBox>,
     session_row_rects: Vec<(D2D_RECT_F, String)>,
     plot_rects: Vec<D2D_RECT_F>,
@@ -1012,6 +1208,9 @@ pub struct DashboardView {
     pinned_out_of_scope: Vec<SessionInfo>,
     pinned_ids: HashSet<String>,
     cached_agg: AggregatedStats,
+    /// When true, `scope == DateScope::All` borrows `snapshot.sessions` & `snapshot.agg` zero-copy.
+    borrowing_all_scope: bool,
+    last_snap_ptr: usize,
     all_total: TokenCounts,
     all_sessions_count: usize,
     all_root_sessions: usize,
@@ -1028,7 +1227,6 @@ pub struct DashboardView {
     overview_rows_cache: RefCell<Option<SessionRowsCache>>,
     call_rows_cache: RefCell<Option<CallRowsCache>>,
     session_detail_cache: RefCell<Option<SessionDetailCache>>,
-    cached_alert_level: Option<(u64, i64, u8)>,
     last_hero_telemetry_sig: Option<HeroTelemetrySig>,
     hero_block4_layout: Option<HeroBlock4Layout>,
     last_full_paint: Option<Instant>,
@@ -1140,28 +1338,28 @@ fn draw_session_metric_cells(
     human: bool,
 ) {
     let r = |i: usize| rect_f(xs[i], ry, ws[i], cell_h);
-    // Tier 4: quiet count (stack-formatted, 0 heap allocs)
+    // All 6 metric cells formatted on stack via FmtBuf (0 heap allocs per row)
     let mut fbuf = FmtBuf::new();
     let _ = write!(fbuf, "{}轮", counts.calls);
     draw_text(rt, fbuf.as_str(), &fonts.mono_small_right, r(0), theme.muted);
     // Tier 1 (Tok mode) / Tier 3 ($ mode): 总Token
+    fbuf.clear();
+    fmt_num_buf(&mut fbuf, counts.total_tokens(), human);
     draw_text(
         rt,
-        &fmt_num(counts.total_tokens(), human),
+        fbuf.as_str(),
         if cost_mode { &fonts.mono_small_right } else { &fonts.mono_med_right },
         r(1),
         if cost_mode { theme.sub } else { theme.text },
     );
     // Tier 2: fresh input & output (crisp ink in Tok mode, subdued in $ mode)
     let driver_col = if cost_mode { theme.sub } else { theme.text };
-    draw_text(
-        rt,
-        &fmt_num(counts.input_tokens + counts.cache_write_tokens, human),
-        &fonts.mono_small_right,
-        r(2),
-        driver_col,
-    );
-    draw_text(rt, &fmt_num(counts.output_tokens, human), &fonts.mono_small_right, r(3), driver_col);
+    fbuf.clear();
+    fmt_num_buf(&mut fbuf, counts.input_tokens + counts.cache_write_tokens, human);
+    draw_text(rt, fbuf.as_str(), &fonts.mono_small_right, r(2), driver_col);
+    fbuf.clear();
+    fmt_num_buf(&mut fbuf, counts.output_tokens, human);
+    draw_text(rt, fbuf.as_str(), &fonts.mono_small_right, r(3), driver_col);
     // Tier 2: semantic cache hit rate
     draw_text(rt, hit_str, &fonts.mono_small_right, r(4), hit_col);
     // Tier 1 ($ mode) / Tier 2 accent (Tok mode): cost
@@ -1174,6 +1372,84 @@ fn draw_session_metric_cells(
     );
 }
 
+fn compute_vertical_scrollbar(
+    card_right: f32,
+    track_top: f32,
+    track_bottom: f32,
+    vis_rows: usize,
+    total_rows: usize,
+    scroll_rows: usize,
+    max_scroll: usize,
+) -> Option<ScrollbarGeom> {
+    if max_scroll == 0 || total_rows == 0 {
+        return None;
+    }
+    let track_h = (track_bottom - track_top).max(20.0);
+    let thumb_h = ((vis_rows as f32 / total_rows as f32) * track_h).clamp(24.0, track_h);
+    let ratio = (scroll_rows.min(max_scroll) as f32) / (max_scroll as f32);
+    let thumb_y = track_top + ratio * (track_h - thumb_h);
+    // Generous 14 DIP hit target along the right card edge so grabbing a slim editorial thumb
+    // feels effortless without overlapping rightmost metric values.
+    let hit_rect = rect_f(card_right - 14.0, track_top - 4.0, 14.0, track_h + 8.0);
+    Some(ScrollbarGeom {
+        hit_rect,
+        track_top,
+        track_h,
+        thumb_y,
+        thumb_h,
+        max_scroll,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_vertical_scrollbar(
+    rt: &ID2D1RenderTarget,
+    theme: &Theme,
+    card_right: f32,
+    track_top: f32,
+    track_bottom: f32,
+    vis_rows: usize,
+    total_rows: usize,
+    scroll_rows: usize,
+    max_scroll: usize,
+    mouse_dip: Option<(f32, f32)>,
+    dragging: bool,
+) -> Option<ScrollbarGeom> {
+    let sb = compute_vertical_scrollbar(
+        card_right,
+        track_top,
+        track_bottom,
+        vis_rows,
+        total_rows,
+        scroll_rows,
+        max_scroll,
+    )?;
+    let hovered = dragging || mouse_dip.is_some_and(|(mx, my)| hit_rect(&sb.hit_rect, mx, my));
+    if hovered {
+        fill_round_rect(
+            rt,
+            rect_f(card_right - 8.5, sb.track_top, 5.0, sb.track_h),
+            2.5,
+            with_alpha(theme.border, if theme.is_dark { 0.48 } else { 0.58 }),
+        );
+        let thumb_col = if dragging { theme.accent } else { theme.sub };
+        fill_round_rect(
+            rt,
+            rect_f(card_right - 8.5, sb.thumb_y, 5.0, sb.thumb_h),
+            2.5,
+            thumb_col,
+        );
+    } else {
+        fill_round_rect(
+            rt,
+            rect_f(card_right - 7.0, sb.thumb_y, 3.0, sb.thumb_h),
+            1.5,
+            theme.muted,
+        );
+    }
+    Some(sb)
+}
+
 impl DashboardView {
     pub fn new(
         fresh_only: bool,
@@ -1182,8 +1458,8 @@ impl DashboardView {
         group_subagents: bool,
         privacy_mode: bool,
     ) -> Self {
+        let today = Local::now().date_naive();
         Self {
-            dash_factories: None,
             surface: None,
             active_tab: Tab::Overview,
             prev_token_tab: Tab::Overview,
@@ -1196,8 +1472,8 @@ impl DashboardView {
             model_view: ModelViewMode::CacheCompare,
             model_sort: ModelSort::TotalDesc,
             scope,
-            custom_since: Local::now().date_naive().checked_sub_days(chrono::Days::new(6)),
-            custom_until: Some(Local::now().date_naive()),
+            custom_since: today.checked_sub_days(chrono::Days::new(6)),
+            custom_until: Some(today),
             custom_date_rects: None,
             custom_date_focused: None,
             search_query: String::new(),
@@ -1227,6 +1503,9 @@ impl DashboardView {
             scroll_rows: 0,
             max_scroll: 0,
             sessions_vis_rows: 6,
+            scrollbar: None,
+            scrollbar_drag_grab_y: None,
+            scrollbar_hovered: false,
             hit_boxes: Vec::new(),
             session_row_rects: Vec::new(),
             plot_rects: Vec::new(),
@@ -1240,6 +1519,8 @@ impl DashboardView {
             pinned_out_of_scope: Vec::new(),
             pinned_ids: HashSet::new(),
             cached_agg: AggregatedStats::default(),
+            borrowing_all_scope: false,
+            last_snap_ptr: 0,
             all_total: TokenCounts::default(),
             all_sessions_count: 0,
             all_root_sessions: 0,
@@ -1249,14 +1530,13 @@ impl DashboardView {
             has_non_antigravity: false,
             redactor: RefCell::new(Redactor::default()),
             redactor_built: Cell::new(false),
-            cached_date: Local::now().date_naive(),
+            cached_date: today,
             dirty_filter: true,
             data_gen: 0,
             session_rows_cache: RefCell::new(None),
             overview_rows_cache: RefCell::new(None),
             call_rows_cache: RefCell::new(None),
             session_detail_cache: RefCell::new(None),
-            cached_alert_level: None,
             last_hero_telemetry_sig: None,
             hero_block4_layout: None,
             last_full_paint: None,
@@ -1264,12 +1544,32 @@ impl DashboardView {
         }
     }
 
-    fn with_redactor<R>(&self, f: impl FnOnce(&Redactor) -> R) -> R {
+    #[inline]
+    fn active_sessions<'a>(&'a self, snapshot: Option<&'a ScanSnapshot>) -> &'a [SessionInfo] {
+        if self.borrowing_all_scope {
+            if let Some(snap) = snapshot {
+                return &snap.sessions;
+            }
+        }
+        &self.cached_sessions
+    }
+
+    #[inline]
+    fn active_agg<'a>(&'a self, snapshot: Option<&'a ScanSnapshot>) -> &'a AggregatedStats {
+        if self.borrowing_all_scope {
+            if let Some(snap) = snapshot {
+                return &snap.agg;
+            }
+        }
+        &self.cached_agg
+    }
+
+    fn with_redactor<R>(&self, snapshot: Option<&ScanSnapshot>, f: impl FnOnce(&Redactor) -> R) -> R {
         if !self.redactor_built.get() {
             let built = Redactor::build_slices(
-                &self.cached_sessions,
+                self.active_sessions(snapshot),
                 &self.pinned_out_of_scope,
-                &self.cached_agg,
+                self.active_agg(snapshot),
             );
             *self.redactor.borrow_mut() = built;
             self.redactor_built.set(true);
@@ -1290,55 +1590,60 @@ impl DashboardView {
         *self.session_detail_cache.borrow_mut() = None;
     }
 
-    fn format_session_id(&self, cid: &str) -> String {
+    fn format_session_id<'a>(&self, snapshot: Option<&ScanSnapshot>, cid: &'a str) -> Cow<'a, str> {
         if self.privacy_mode {
-            self.with_redactor(|r| r.session_id(cid))
+            Cow::Owned(self.with_redactor(snapshot, |r| r.session_id(cid)))
         } else {
-            cid.chars().take(8).collect()
+            Cow::Borrowed(str_prefix_chars(cid, 8))
         }
     }
 
-    fn format_session_title(&self, s: &SessionInfo) -> String {
+    fn format_session_title<'a>(&self, snapshot: Option<&ScanSnapshot>, s: &'a SessionInfo) -> Cow<'a, str> {
         if self.privacy_mode {
-            self.with_redactor(|r| r.session_title(s))
+            Cow::Owned(self.with_redactor(snapshot, |r| r.session_title(s)))
         } else {
-            s.title.clone()
+            Cow::Borrowed(&s.title)
         }
     }
 
-    fn format_parent_title(&self, pid: &str, raw_title: &str) -> String {
+    fn format_parent_title<'a>(
+        &self,
+        snapshot: Option<&ScanSnapshot>,
+        pid: &str,
+        raw_title: &'a str,
+    ) -> Cow<'a, str> {
         if self.privacy_mode {
-            self.with_redactor(|r| r.parent_title(pid))
+            Cow::Owned(self.with_redactor(snapshot, |r| r.parent_title(pid)))
         } else {
-            raw_title.to_string()
+            Cow::Borrowed(raw_title)
         }
     }
 
-    fn format_workspace_label(&self, ws: &str) -> String {
+    fn format_workspace_label<'a>(&self, snapshot: Option<&ScanSnapshot>, ws: &'a str) -> Cow<'a, str> {
         if self.privacy_mode {
-            self.with_redactor(|r| r.workspace_label(ws))
+            Cow::Owned(self.with_redactor(snapshot, |r| r.workspace_label(ws)))
         } else {
-            let short = workspace_short_name(ws);
+            let short = workspace_short_slice(ws);
             if short.is_empty() {
-                "(未知工作区)".to_string()
+                Cow::Borrowed("(未知工作区)")
             } else {
-                short
+                Cow::Borrowed(short)
             }
         }
     }
 
-    fn format_workspace_short(&self, ws: &str) -> String {
+    fn format_workspace_short<'a>(&self, snapshot: Option<&ScanSnapshot>, ws: &'a str) -> Cow<'a, str> {
         if self.privacy_mode {
-            self.with_redactor(|r| r.workspace_short(ws))
+            Cow::Owned(self.with_redactor(snapshot, |r| r.workspace_short(ws)))
         } else {
-            workspace_short_name(ws)
+            Cow::Borrowed(workspace_short_slice(ws))
         }
     }
 
-    fn format_session_detail_clipboard(&self, s: &SessionInfo) -> String {
-        let ws = self.format_workspace_short(&s.workspace);
-        let title = self.format_session_title(s);
-        let sid = self.format_session_id(&s.conversation_id);
+    fn format_session_detail_clipboard(&self, snapshot: Option<&ScanSnapshot>, s: &SessionInfo) -> String {
+        let ws = self.format_workspace_short(snapshot, &s.workspace);
+        let title = self.format_session_title(snapshot, s);
+        let sid = self.format_session_id(snapshot, &s.conversation_id);
         let cp = s.compaction_count as usize;
         let (misses, miss_tok) = s.cache_miss_stats();
         let range = match (s.first_time, s.last_time) {
@@ -1416,45 +1721,46 @@ impl DashboardView {
     fn make_turn_bar(&self, label: impl Into<Cow<'static, str>>, t: &TurnRecord) -> BarItem {
         let label = label.into();
         if self.cost_mode {
+            let cost = t.cost_breakdown();
             BarItem {
                 label,
-                cache: t.cost.cache_read_usd,
-                input: t.cost.input_plus_write_usd(),
-                output: t.cost.output_usd,
-                marker: t.is_checkpoint,
+                cache: cost.cache_read_usd,
+                input: cost.input_plus_write_usd(),
+                output: cost.output_usd,
+                marker: t.is_checkpoint(),
             }
         } else {
             BarItem {
                 label,
-                cache: t.cache_read_tokens as f64,
-                input: (t.input_tokens + t.cache_write_tokens) as f64,
-                output: t.output_tokens as f64,
-                marker: t.is_checkpoint,
+                cache: t.cache_read_tokens() as f64,
+                input: (t.input_tokens() + t.cache_write_tokens()) as f64,
+                output: t.output_tokens() as f64,
+                marker: t.is_checkpoint(),
             }
         }
     }
 
-    pub fn step_session(&mut self, delta: isize) -> bool {
+    pub fn step_session(&mut self, delta: isize, snapshot: Option<&ScanSnapshot>) -> bool {
         if self.active_tab == Tab::Calls {
-            return self.step_call(delta);
+            return self.step_call(delta, snapshot);
         }
         if self.active_tab != Tab::Sessions {
             return false;
         }
-        let next_sel = self.with_display_sessions_for_tab(|sorted| {
+        let next_sel = self.with_display_sessions_for_tab(snapshot, |sorted| {
             if sorted.is_empty() {
                 return None;
             }
             let cur_idx = self
                 .selected_session
                 .as_deref()
-                .and_then(|id| sorted.iter().position(|r| self.row_session(r).conversation_id == id))
+                .and_then(|id| sorted.iter().position(|r| self.row_session(r, snapshot).conversation_id == id))
                 .unwrap_or(0);
             let next_idx = (cur_idx as isize + delta).clamp(0, (sorted.len() - 1) as isize) as usize;
             if next_idx == cur_idx && self.selected_session.is_some() {
                 return None;
             }
-            Some((next_idx, self.row_session(&sorted[next_idx]).conversation_id.clone()))
+            Some((next_idx, self.row_session(&sorted[next_idx], snapshot).conversation_id.clone()))
         });
         let Some((next_idx, cid)) = next_sel else {
             return false;
@@ -1474,8 +1780,12 @@ impl DashboardView {
         self.session_filter.as_ref().filter(|f| f.slices_turns())
     }
 
-    fn session_ref_for_detail<'a>(&'a self, cid: &str) -> Option<Cow<'a, SessionInfo>> {
-        if let Some(s) = self.cached_sessions.iter().find(|s| s.conversation_id == cid) {
+    fn session_ref_for_detail<'a>(
+        &'a self,
+        cid: &str,
+        snapshot: Option<&'a ScanSnapshot>,
+    ) -> Option<Cow<'a, SessionInfo>> {
+        if let Some(s) = self.active_sessions(snapshot).iter().find(|s| s.conversation_id == cid) {
             return match self.slicing_filter() {
                 Some(f) => Some(
                     slice_session(s, f)
@@ -1494,15 +1804,15 @@ impl DashboardView {
     /// Looks up a session by id (including out-of-scope pinned sessions), sliced to the active
     /// model / day / week filter when applicable so the detail card and clipboard match the row.
     #[allow(dead_code)]
-    pub fn session_for_detail(&self, cid: &str) -> Option<SessionInfo> {
-        self.session_ref_for_detail(cid).map(Cow::into_owned)
+    pub fn session_for_detail(&self, cid: &str, snapshot: Option<&ScanSnapshot>) -> Option<SessionInfo> {
+        self.session_ref_for_detail(cid, snapshot).map(Cow::into_owned)
     }
 
-    pub fn count_subagents_of(&self, parent_id: &str) -> (usize, TokenCounts) {
+    pub fn count_subagents_of(&self, parent_id: &str, snapshot: Option<&ScanSnapshot>) -> (usize, TokenCounts) {
         let mut cnt = 0usize;
         let mut agg = TokenCounts::default();
         let slicer = self.slicing_filter();
-        for s in &self.cached_sessions {
+        for s in self.active_sessions(snapshot) {
             if s.parent_id.as_deref() == Some(parent_id) {
                 match slicer {
                     Some(f) => {
@@ -1526,26 +1836,28 @@ impl DashboardView {
         (sessions.len().saturating_sub(sub), sub)
     }
 
-    fn session_split_counts(&self) -> (usize, usize) {
-        if self.cached_root_sessions + self.cached_sub_sessions == self.cached_sessions.len() {
+    fn session_split_counts(&self, snapshot: Option<&ScanSnapshot>) -> (usize, usize) {
+        let sessions = self.active_sessions(snapshot);
+        if self.cached_root_sessions + self.cached_sub_sessions == sessions.len() {
             (self.cached_root_sessions, self.cached_sub_sessions)
         } else {
-            Self::session_split_counts_of(&self.cached_sessions)
+            Self::session_split_counts_of(sessions)
         }
     }
 
-    fn row_session<'a>(&'a self, r: &'a DisplaySessionRow) -> &'a SessionInfo {
+    fn row_session<'a>(&'a self, r: &'a DisplaySessionRow, snapshot: Option<&'a ScanSnapshot>) -> &'a SessionInfo {
         if let Some(ref s) = r.sliced {
             s.as_ref()
         } else if r.out_of_scope {
             &self.pinned_out_of_scope[r.sess_idx]
         } else {
-            &self.cached_sessions[r.sess_idx]
+            &self.active_sessions(snapshot)[r.sess_idx]
         }
     }
 
     fn sort_display_rows_by(
         &self,
+        snapshot: Option<&ScanSnapshot>,
         rows: &mut [DisplaySessionRow],
         sort: SessionSort,
         keep_parent_first: Option<&str>,
@@ -1581,8 +1893,8 @@ impl DashboardView {
         };
         if let Some(pid) = keep_parent_first {
             rows.sort_by(|a, b| {
-                let a_root = self.row_session(a).conversation_id == pid;
-                let b_root = self.row_session(b).conversation_id == pid;
+                let a_root = self.row_session(a, snapshot).conversation_id == pid;
+                let b_root = self.row_session(b, snapshot).conversation_id == pid;
                 b_root
                     .cmp(&a_root)
                     .then_with(|| b.is_pinned.cmp(&a.is_pinned))
@@ -1593,19 +1905,19 @@ impl DashboardView {
         }
     }
 
-    fn session_matches_search_lower(&self, s: &SessionInfo, q: &str) -> bool {
+    fn session_matches_search_lower(&self, snapshot: Option<&ScanSnapshot>, s: &SessionInfo, q: &str) -> bool {
         if q.is_empty() {
             return true;
         }
-        let title = self.format_session_title(s);
+        let title = self.format_session_title(snapshot, s);
         if contains_ascii_icase(&title, q) {
             return true;
         }
-        let sid = self.format_session_id(&s.conversation_id);
+        let sid = self.format_session_id(snapshot, &s.conversation_id);
         if contains_ascii_icase(&sid, q) {
             return true;
         }
-        let ws = self.format_workspace_label(&s.workspace);
+        let ws = self.format_workspace_label(snapshot, &s.workspace);
         if contains_ascii_icase(&ws, q) {
             return true;
         }
@@ -1617,23 +1929,51 @@ impl DashboardView {
         }
         if s.turns
             .iter()
-            .any(|t| t.tool_names.iter().any(|tn| contains_ascii_icase(tn, q)))
+            .any(|t| s.turn_tool_names(t).any(|tn| contains_ascii_icase(tn, q)))
         {
             return true;
         }
         false
     }
 
+    #[inline]
+    fn matches_session_rows_key(
+        &self,
+        key: &SessionRowsKey,
+        sessions: &[SessionInfo],
+        apply_filter: bool,
+        include_oos: bool,
+        sort: SessionSort,
+    ) -> bool {
+        key.data_gen == self.data_gen
+            && key.sess_ptr == sessions.as_ptr() as usize
+            && key.sess_len == sessions.len()
+            && key.oos_len == self.pinned_out_of_scope.len()
+            && key.pinned_len == self.pinned_ids.len()
+            && key.apply_filter == apply_filter
+            && key.include_oos == include_oos
+            && key.sort == sort
+            && key.group_subagents == self.group_subagents
+            && key.pinned_only == (apply_filter && include_oos && self.pinned_only)
+            && key.privacy_mode == self.privacy_mode
+            && if apply_filter {
+                key.session_filter == self.session_filter && key.search_query == self.search_query
+            } else {
+                key.session_filter.is_none() && key.search_query.is_empty()
+            }
+    }
+
     fn make_session_rows_key(
         &self,
+        sessions: &[SessionInfo],
         apply_filter: bool,
         include_oos: bool,
         sort: SessionSort,
     ) -> SessionRowsKey {
         SessionRowsKey {
             data_gen: self.data_gen,
-            sess_ptr: self.cached_sessions.as_ptr() as usize,
-            sess_len: self.cached_sessions.len(),
+            sess_ptr: sessions.as_ptr() as usize,
+            sess_len: sessions.len(),
             oos_len: self.pinned_out_of_scope.len(),
             pinned_len: self.pinned_ids.len(),
             apply_filter,
@@ -1655,33 +1995,45 @@ impl DashboardView {
         }
     }
 
-    /// Borrows cached rows for the `会话` tab (zero rebuild/sort on hover, scroll, or 1s ticks).
-    fn with_display_sessions_for_tab<R>(&self, f: impl FnOnce(&[DisplaySessionRow]) -> R) -> R {
-        let key = self.make_session_rows_key(true, true, self.sort);
+    /// Borrows cached rows for the `会话` tab (zero rebuild/sort/key-alloc on hover, scroll, or 1s ticks).
+    fn with_display_sessions_for_tab<R>(
+        &self,
+        snapshot: Option<&ScanSnapshot>,
+        f: impl FnOnce(&[DisplaySessionRow]) -> R,
+    ) -> R {
+        let sessions = self.active_sessions(snapshot);
         let hit = self
             .session_rows_cache
             .borrow()
             .as_ref()
-            .is_some_and(|c| c.key == key);
+            .is_some_and(|c| self.matches_session_rows_key(&c.key, sessions, true, true, self.sort));
         if !hit {
-            let rows = self.display_sessions_inner(true, true, self.sort, true);
+            let key = self.make_session_rows_key(sessions, true, true, self.sort);
+            let rows = self.display_sessions_inner(snapshot, true, true, self.sort, true);
             *self.session_rows_cache.borrow_mut() = Some(SessionRowsCache { key, rows });
         }
         let borrow = self.session_rows_cache.borrow();
         f(&borrow.as_ref().expect("session_rows_cache populated").rows)
     }
 
-    /// Borrows cached recent-sorted rows for the Overview tab (zero rebuild/sort on hover/ticks).
-    fn with_overview_recent_sessions<R>(&self, f: impl FnOnce(&[DisplaySessionRow]) -> R) -> R {
-        let key = self.make_session_rows_key(false, false, SessionSort::Recent);
+    /// Borrows cached recent-sorted rows for the Overview tab (zero rebuild/sort/key-alloc on hover/ticks).
+    fn with_overview_recent_sessions<R>(
+        &self,
+        snapshot: Option<&ScanSnapshot>,
+        f: impl FnOnce(&[DisplaySessionRow]) -> R,
+    ) -> R {
+        let sessions = self.active_sessions(snapshot);
         let hit = self
             .overview_rows_cache
             .borrow()
             .as_ref()
-            .is_some_and(|c| c.key == key);
+            .is_some_and(|c| {
+                self.matches_session_rows_key(&c.key, sessions, false, false, SessionSort::Recent)
+            });
         if !hit {
+            let key = self.make_session_rows_key(sessions, false, false, SessionSort::Recent);
             // Overview sorts strictly by recency (not pin-first) matching original behavior.
-            let rows = self.display_sessions_inner(false, false, SessionSort::Recent, false);
+            let rows = self.display_sessions_inner(snapshot, false, false, SessionSort::Recent, false);
             *self.overview_rows_cache.borrow_mut() = Some(SessionRowsCache { key, rows });
         }
         let borrow = self.overview_rows_cache.borrow();
@@ -1690,24 +2042,26 @@ impl DashboardView {
 
     /// Sessions list for the `会话` tab (includes cross-`DateScope` pinned sessions and honors `pinned_only`).
     #[cfg(test)]
-    fn display_sessions_for_tab(&self) -> Vec<DisplaySessionRow> {
-        self.with_display_sessions_for_tab(|r| r.to_vec())
+    fn display_sessions_for_tab(&self, snapshot: Option<&ScanSnapshot>) -> Vec<DisplaySessionRow> {
+        self.with_display_sessions_for_tab(snapshot, |r| r.to_vec())
     }
 
     /// Sessions list strictly inside the active `DateScope` (for CSV/JSON exports & overview fidelity).
-    fn display_sessions(&self, apply_filter: bool) -> Vec<DisplaySessionRow> {
-        self.display_sessions_inner(apply_filter, false, self.sort, true)
+    fn display_sessions(&self, snapshot: Option<&ScanSnapshot>, apply_filter: bool) -> Vec<DisplaySessionRow> {
+        self.display_sessions_inner(snapshot, apply_filter, false, self.sort, true)
     }
 
     /// Builds session list rows, rolling up subagents into their parent session when `group_subagents`
     /// is enabled (unless drilling into a Parent group or filtering specifically to subagent-only models).
     fn display_sessions_inner(
         &self,
+        snapshot: Option<&ScanSnapshot>,
         apply_filter: bool,
         include_out_of_scope_pins: bool,
         sort: SessionSort,
         pin_first: bool,
     ) -> Vec<DisplaySessionRow> {
+        let sessions = self.active_sessions(snapshot);
         let filter = if apply_filter { self.session_filter.as_ref() } else { None };
         let q = if apply_filter {
             self.search_query.trim().to_ascii_lowercase()
@@ -1719,12 +2073,11 @@ impl DashboardView {
 
         // Parent drill-down always expands parent + all its subagents flat for inspection.
         if let Some(SessionFilter::Parent(pid, _)) = filter {
-            let mut rows: Vec<DisplaySessionRow> = self
-                .cached_sessions
+            let mut rows: Vec<DisplaySessionRow> = sessions
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| s.conversation_id == *pid || s.parent_id.as_deref() == Some(pid.as_str()))
-                .filter(|(_, s)| !apply_search || self.session_matches_search_lower(s, &q))
+                .filter(|(_, s)| !apply_search || self.session_matches_search_lower(snapshot, s, &q))
                 .map(|(idx, s)| DisplaySessionRow {
                     sess_idx: idx,
                     out_of_scope: false,
@@ -1740,10 +2093,10 @@ impl DashboardView {
             if include_out_of_scope_pins && !self.pinned_out_of_scope.is_empty() {
                 for (idx, s) in self.pinned_out_of_scope.iter().enumerate() {
                     if (s.conversation_id == *pid || s.parent_id.as_deref() == Some(pid.as_str()))
-                        && (!apply_search || self.session_matches_search_lower(s, &q))
+                        && (!apply_search || self.session_matches_search_lower(snapshot, s, &q))
                         && !rows
                             .iter()
-                            .any(|r| self.row_session(r).conversation_id == s.conversation_id)
+                            .any(|r| self.row_session(r, snapshot).conversation_id == s.conversation_id)
                     {
                         rows.push(DisplaySessionRow {
                             sess_idx: idx,
@@ -1762,7 +2115,7 @@ impl DashboardView {
             if apply_pinned_only {
                 rows.retain(|r| r.is_pinned);
             }
-            self.sort_display_rows_by(&mut rows, sort, Some(pid.as_str()));
+            self.sort_display_rows_by(snapshot, &mut rows, sort, Some(pid.as_str()));
             return rows;
         }
 
@@ -1776,21 +2129,20 @@ impl DashboardView {
         // Each item is `(storage_or_cached_idx, is_sliced)`
         let matched_indices: Vec<(usize, bool)> = match slicer {
             Some(f) => {
-                for (idx, s) in self.cached_sessions.iter().enumerate() {
+                for (idx, s) in sessions.iter().enumerate() {
                     if let Some(sl) = slice_session(s, f) {
-                        if !apply_search || self.session_matches_search_lower(&sl, &q) {
+                        if !apply_search || self.session_matches_search_lower(snapshot, &sl, &q) {
                             sliced_storage.push((idx, Some(sl)));
                         }
                     }
                 }
                 (0..sliced_storage.len()).map(|i| (i, true)).collect()
             }
-            None => self
-                .cached_sessions
+            None => sessions
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| filter.map(|f| f.matches(s)).unwrap_or(true))
-                .filter(|(_, s)| !apply_search || self.session_matches_search_lower(s, &q))
+                .filter(|(_, s)| !apply_search || self.session_matches_search_lower(snapshot, s, &q))
                 .map(|(idx, _)| (idx, false))
                 .collect(),
         };
@@ -1819,7 +2171,7 @@ impl DashboardView {
                             is_pinned,
                         }
                     } else {
-                        let s = &self.cached_sessions[idx];
+                        let s = &sessions[idx];
                         DisplaySessionRow {
                             sess_idx: idx,
                             out_of_scope: false,
@@ -1835,7 +2187,7 @@ impl DashboardView {
                 })
                 .collect()
         } else {
-            // Borrow `conversation_id` / `parent_id` directly from `self.cached_sessions` (unchanged by slicing)
+            // Borrow `conversation_id` / `parent_id` directly from `sessions` (unchanged by slicing)
             // so grouping allocates ZERO UUID `String` clones.
             let orig_idx_of = |idx: usize, is_sliced: bool| -> usize {
                 if is_sliced {
@@ -1846,12 +2198,12 @@ impl DashboardView {
             };
             let mut present_ids: HashSet<&str> = HashSet::with_capacity(matched_indices.len());
             for &(idx, is_sliced) in &matched_indices {
-                present_ids.insert(self.cached_sessions[orig_idx_of(idx, is_sliced)].conversation_id.as_str());
+                present_ids.insert(sessions[orig_idx_of(idx, is_sliced)].conversation_id.as_str());
             }
             let mut rollup: HashMap<&str, (usize, TokenCounts, Option<DateTime<Local>>)> =
                 HashMap::new();
             for &(idx, is_sliced) in &matched_indices {
-                let base = &self.cached_sessions[orig_idx_of(idx, is_sliced)];
+                let base = &sessions[orig_idx_of(idx, is_sliced)];
                 if let Some(pid) = base.parent_id.as_deref() {
                     if present_ids.contains(pid) {
                         let (counts, last_time) = if is_sliced {
@@ -1877,7 +2229,7 @@ impl DashboardView {
             let mut out = Vec::with_capacity(matched_indices.len());
             for (idx, is_sliced) in matched_indices {
                 let orig_idx = if is_sliced { sliced_storage[idx].0 } else { idx };
-                let base = &self.cached_sessions[orig_idx];
+                let base = &sessions[orig_idx];
                 if base
                     .parent_id
                     .as_deref()
@@ -1958,7 +2310,7 @@ impl DashboardView {
                     } else if r.out_of_scope {
                         self.pinned_out_of_scope[r.sess_idx].conversation_id.as_str()
                     } else {
-                        self.cached_sessions[r.sess_idx].conversation_id.as_str()
+                        sessions[r.sess_idx].conversation_id.as_str()
                     }
                 })
                 .collect();
@@ -1972,7 +2324,7 @@ impl DashboardView {
                         continue;
                     }
                 }
-                if apply_search && !self.session_matches_search_lower(s, &q) {
+                if apply_search && !self.session_matches_search_lower(snapshot, s, &q) {
                     continue;
                 }
                 let sliced = slicer.and_then(|f| slice_session(s, f)).map(Box::new);
@@ -1997,7 +2349,7 @@ impl DashboardView {
             rows.retain(|r| r.is_pinned);
         }
         if pin_first {
-            self.sort_display_rows_by(&mut rows, sort, None);
+            self.sort_display_rows_by(snapshot, &mut rows, sort, None);
         } else {
             rows.sort_by(|a, b| b.last_time.cmp(&a.last_time));
         }
@@ -2006,19 +2358,41 @@ impl DashboardView {
 
     // ---------- Call Log (per-step records derived from already-scanned turns; no extra file access) ----------
 
-    fn call_session(&self, r: &CallRow) -> &SessionInfo {
-        if r.out_of_scope {
-            &self.pinned_out_of_scope[r.sess_idx]
+    fn call_session<'a>(&'a self, r: &CallRow, snapshot: Option<&'a ScanSnapshot>) -> &'a SessionInfo {
+        if r.out_of_scope() {
+            &self.pinned_out_of_scope[r.sess_idx()]
         } else {
-            &self.cached_sessions[r.sess_idx]
+            &self.active_sessions(snapshot)[r.sess_idx()]
         }
     }
 
-    fn make_call_rows_key(&self) -> CallRowsKey {
+    #[inline]
+    fn maybe_release_calls_cache(&self) {
+        if self.active_tab != Tab::Calls {
+            let mut slot = self.call_rows_cache.borrow_mut();
+            if slot.is_some() {
+                *slot = None;
+            }
+        }
+    }
+
+    #[inline]
+    fn matches_call_rows_key(&self, key: &CallRowsKey, sessions: &[SessionInfo]) -> bool {
+        key.data_gen == self.data_gen
+            && key.sess_ptr == sessions.as_ptr() as usize
+            && key.sess_len == sessions.len()
+            && key.oos_len == self.pinned_out_of_scope.len()
+            && key.call_sort == self.call_sort
+            && key.privacy_mode == self.privacy_mode
+            && key.call_session_filter == self.call_session_filter
+            && key.search_query == self.search_query
+    }
+
+    fn make_call_rows_key(&self, sessions: &[SessionInfo]) -> CallRowsKey {
         CallRowsKey {
             data_gen: self.data_gen,
-            sess_ptr: self.cached_sessions.as_ptr() as usize,
-            sess_len: self.cached_sessions.len(),
+            sess_ptr: sessions.as_ptr() as usize,
+            sess_len: sessions.len(),
             oos_len: self.pinned_out_of_scope.len(),
             call_sort: self.call_sort,
             privacy_mode: self.privacy_mode,
@@ -2027,19 +2401,21 @@ impl DashboardView {
         }
     }
 
-    /// Borrows cached sorted call rows + precomputed totals/speed summary.
+    /// Borrows cached sorted call rows + precomputed totals/speed summary (zero key alloc on hit).
     fn with_call_rows<R>(
         &self,
+        snapshot: Option<&ScanSnapshot>,
         f: impl FnOnce(&[CallRow], TokenCounts, u64, u64) -> R,
     ) -> R {
-        let key = self.make_call_rows_key();
+        let sessions = self.active_sessions(snapshot);
         let hit = self
             .call_rows_cache
             .borrow()
             .as_ref()
-            .is_some_and(|c| c.key == key);
+            .is_some_and(|c| self.matches_call_rows_key(&c.key, sessions));
         if !hit {
-            let (rows, sum, speed_out, speed_secs) = self.build_call_rows_and_summary();
+            let key = self.make_call_rows_key(sessions);
+            let (rows, sum, speed_out, speed_secs) = self.build_call_rows_and_summary(snapshot);
             *self.call_rows_cache.borrow_mut() = Some(CallRowsCache {
                 key,
                 rows,
@@ -2057,57 +2433,59 @@ impl DashboardView {
     /// optional single-session drill-down (falling back to `pinned_out_of_scope` when inspecting
     /// an out-of-scope pinned session's calls). Search matches redacted session labels under
     /// privacy mode (same no-oracle rule as the Sessions tab), plus model and tool names.
-    fn build_call_rows_and_summary(&self) -> (Vec<CallRow>, TokenCounts, u64, u64) {
+    fn build_call_rows_and_summary(&self, snapshot: Option<&ScanSnapshot>) -> (Vec<CallRow>, TokenCounts, u64, u64) {
+        let sessions = self.active_sessions(snapshot);
         let q = self.search_query.trim().to_ascii_lowercase();
-        let mut rows = Vec::new();
+        let cap_hint = if q.is_empty() && self.call_session_filter.is_none() {
+            sessions.iter().map(|s| s.turns.len()).sum()
+        } else {
+            0
+        };
+        let mut rows = Vec::with_capacity(cap_hint);
         let mut sum = TokenCounts::default();
         let mut speed_out = 0u64;
         let mut speed_secs = 0u64;
 
         let mut push_session_calls = |out_of_scope: bool, si: usize, s: &SessionInfo| {
             let session_hit = q.is_empty() || {
-                let title = self.format_session_title(s);
+                let title = self.format_session_title(snapshot, s);
                 contains_ascii_icase(&title, &q)
-                    || contains_ascii_icase(&self.format_session_id(&s.conversation_id), &q)
-                    || contains_ascii_icase(&self.format_workspace_label(&s.workspace), &q)
+                    || contains_ascii_icase(&self.format_session_id(snapshot, &s.conversation_id), &q)
+                    || contains_ascii_icase(&self.format_workspace_label(snapshot, &s.workspace), &q)
                     || source_matches_query(s.source, &q)
             };
-            let mut prev_ts: Option<chrono::DateTime<Utc>> = None;
+            let mut prev_ms: Option<i64> = None;
             for (ti, t) in s.turns.iter().enumerate() {
-                let gap_secs = match (prev_ts, t.timestamp_utc) {
-                    (Some(p), Some(cur)) => Some((cur - p).num_seconds()).filter(|g| *g >= 0),
+                let cur_ms = t.timestamp_ms();
+                let gap_secs = match (prev_ms, cur_ms) {
+                    (Some(p), Some(cur)) if cur >= p => Some((cur - p) / 1000),
                     _ => None,
                 };
-                if t.timestamp_utc.is_some() {
-                    prev_ts = t.timestamp_utc;
+                if cur_ms.is_some() {
+                    prev_ms = cur_ms;
                 }
                 let hit = session_hit
-                    || contains_ascii_icase(&t.model, &q)
-                    || t.tool_names.iter().any(|n| contains_ascii_icase(n, &q));
+                    || contains_ascii_icase(t.model_str(), &q)
+                    || s.turn_tool_names(t).any(|n| contains_ascii_icase(n, &q));
                 if hit {
-                    rows.push(CallRow {
-                        out_of_scope,
-                        sess_idx: si,
-                        turn_idx: ti,
-                        gap_secs,
-                    });
+                    rows.push(CallRow::new(out_of_scope, si, ti, gap_secs));
                     sum.add_call_with_cost(
-                        t.input_tokens,
-                        t.cache_read_tokens,
-                        t.cache_write_tokens,
-                        t.output_tokens,
-                        t.cost,
+                        t.input_tokens(),
+                        t.cache_read_tokens(),
+                        t.cache_write_tokens(),
+                        t.output_tokens(),
+                        t.cost_breakdown(),
                     );
                     if t.output_tps().is_some() {
-                        speed_out += t.output_tokens;
-                        speed_secs += t.gen_secs.unwrap_or(0) as u64;
+                        speed_out += t.output_tokens();
+                        speed_secs += t.gen_secs().unwrap_or(0) as u64;
                     }
                 }
             }
         };
 
         let mut matched_filtered_session = false;
-        for (si, s) in self.cached_sessions.iter().enumerate() {
+        for (si, s) in sessions.iter().enumerate() {
             if let Some(cid) = self.call_session_filter.as_deref() {
                 if s.conversation_id != cid {
                     continue;
@@ -2129,20 +2507,19 @@ impl DashboardView {
                 }
             }
         }
-        let turn = |r: &CallRow| &self.call_session(r).turns[r.turn_idx];
+        let turn = |r: &CallRow| &self.call_session(r, snapshot).turns[r.turn_idx()];
         let recent = |a: &CallRow, b: &CallRow| {
             let (ta, tb) = (turn(a), turn(b));
-            tb.timestamp_utc
-                .cmp(&ta.timestamp_utc)
-                .then_with(|| tb.step_index.cmp(&ta.step_index))
+            tb.timestamp_ms()
+                .cmp(&ta.timestamp_ms())
+                .then_with(|| tb.step_index().cmp(&ta.step_index()))
         };
         match self.call_sort {
             CallSort::Recent => rows.sort_by(recent),
             CallSort::Cost => rows.sort_by(|a, b| {
                 turn(b)
-                    .cost
-                    .total_usd()
-                    .partial_cmp(&turn(a).cost.total_usd())
+                    .cost_total_usd()
+                    .partial_cmp(&turn(a).cost_total_usd())
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| recent(a, b))
             }),
@@ -2150,49 +2527,50 @@ impl DashboardView {
                 turn(b).total_tokens().cmp(&turn(a).total_tokens()).then_with(|| recent(a, b))
             }),
             CallSort::Duration => rows.sort_by(|a, b| {
-                turn(b).gen_secs.cmp(&turn(a).gen_secs).then_with(|| recent(a, b))
+                turn(b).gen_secs().cmp(&turn(a).gen_secs()).then_with(|| recent(a, b))
             }),
             CallSort::Input => rows.sort_by(|a, b| {
-                let fresh = |r: &CallRow| turn(r).input_tokens + turn(r).cache_write_tokens;
+                let fresh = |r: &CallRow| turn(r).input_tokens() + turn(r).cache_write_tokens();
                 fresh(b).cmp(&fresh(a)).then_with(|| recent(a, b))
             }),
             CallSort::Output => rows.sort_by(|a, b| {
-                turn(b).output_tokens.cmp(&turn(a).output_tokens).then_with(|| recent(a, b))
+                turn(b).output_tokens().cmp(&turn(a).output_tokens()).then_with(|| recent(a, b))
             }),
         }
+        rows.shrink_to_fit();
         (rows, sum, speed_out, speed_secs)
     }
 
     #[cfg(test)]
-    fn call_rows(&self) -> Vec<CallRow> {
-        self.with_call_rows(|rows, _, _, _| rows.to_vec())
+    fn call_rows(&self, snapshot: Option<&ScanSnapshot>) -> Vec<CallRow> {
+        self.with_call_rows(snapshot, |rows, _, _, _| rows.to_vec())
     }
 
-    fn call_key(&self, r: &CallRow) -> (String, i64) {
-        let s = self.call_session(r);
-        (s.conversation_id.clone(), s.turns[r.turn_idx].step_index)
+    fn call_key(&self, r: &CallRow, snapshot: Option<&ScanSnapshot>) -> (String, i64) {
+        let s = self.call_session(r, snapshot);
+        (s.conversation_id.clone(), s.turns[r.turn_idx()].step_index())
     }
 
-    fn selected_call_index(&self, rows: &[CallRow]) -> Option<usize> {
+    fn selected_call_index(&self, rows: &[CallRow], snapshot: Option<&ScanSnapshot>) -> Option<usize> {
         let (cid, step) = self.selected_call.as_ref()?;
         rows.iter().position(|r| {
-            let s = self.call_session(r);
-            s.conversation_id == *cid && s.turns[r.turn_idx].step_index == *step
+            let s = self.call_session(r, snapshot);
+            s.conversation_id == *cid && s.turns[r.turn_idx()].step_index() == *step
         })
     }
 
-    fn step_call(&mut self, delta: isize) -> bool {
-        let next_sel = self.with_call_rows(|rows, _, _, _| {
+    fn step_call(&mut self, delta: isize, snapshot: Option<&ScanSnapshot>) -> bool {
+        let next_sel = self.with_call_rows(snapshot, |rows, _, _, _| {
             if rows.is_empty() {
                 return None;
             }
-            let cur_idx = self.selected_call_index(rows);
+            let cur_idx = self.selected_call_index(rows, snapshot);
             let cur = cur_idx.unwrap_or(0);
             let next = (cur as isize + delta).clamp(0, (rows.len() - 1) as isize) as usize;
             if next == cur && cur_idx.is_some() {
                 return None;
             }
-            Some((next, self.call_key(&rows[next])))
+            Some((next, self.call_key(&rows[next], snapshot)))
         });
         let Some((next, key)) = next_sel else {
             return false;
@@ -2207,25 +2585,29 @@ impl DashboardView {
         true
     }
 
-    fn call_tools_label(t: &TurnRecord, max_shown: usize) -> String {
-        if t.is_checkpoint {
+    fn call_tools_label(tool_pool: &[StrId], t: &TurnRecord, max_shown: usize) -> String {
+        if t.is_checkpoint() {
             return "上下文压缩".to_string();
         }
-        if t.tool_names.is_empty() {
+        let ids = turn_tool_ids_from_pool(tool_pool, t);
+        if ids.is_empty() {
             return "—".to_string();
         }
         // Collapse repeats (parallel calls of the same tool) into `name×N`, keeping first-seen order.
-        let mut groups: Vec<(&str, usize)> = Vec::new();
-        for name in t.tool_names.iter() {
-            match groups.iter_mut().find(|g| g.0 == name.as_ref()) {
+        let mut groups: Vec<(StrId, usize)> = Vec::new();
+        for &id in ids {
+            match groups.iter_mut().find(|g| g.0 == id) {
                 Some(g) => g.1 += 1,
-                None => groups.push((name.as_ref(), 1)),
+                None => groups.push((id, 1)),
             }
         }
         let shown: Vec<String> = groups
             .iter()
             .take(max_shown)
-            .map(|&(n, c)| if c > 1 { format!("{n}×{c}") } else { n.to_string() })
+            .map(|&(id, c)| {
+                let n = id.as_str();
+                if c > 1 { format!("{n}×{c}") } else { n.to_string() }
+            })
             .collect();
         let more = groups.len().saturating_sub(max_shown);
         if more > 0 {
@@ -2235,29 +2617,36 @@ impl DashboardView {
         }
     }
 
-    fn format_call_detail_clipboard(&self, s: &SessionInfo, t: &TurnRecord, gap_secs: Option<i64>) -> String {
-        let ws = self.format_workspace_short(&s.workspace);
+    fn format_call_detail_clipboard(
+        &self,
+        snapshot: Option<&ScanSnapshot>,
+        s: &SessionInfo,
+        t: &TurnRecord,
+        gap_secs: Option<i64>,
+    ) -> String {
+        let ws = self.format_workspace_short(snapshot, &s.workspace);
         let time = t
-            .timestamp_utc
+            .timestamp_utc()
             .map(|u| u.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
             .unwrap_or_else(|| "-".into());
-        let cost = if t.cost.is_fully_unpriced(1) {
+        let cost_b = t.cost_breakdown();
+        let cost = if cost_b.is_fully_unpriced(1) {
             "- (未定价)".to_string()
         } else {
             format!(
                 "{} (新输入 {} / 缓存读 {} / 输出 {})",
-                fmt_usd_precise(t.cost.total_usd()),
-                fmt_usd_precise(t.cost.input_plus_write_usd()),
-                fmt_usd_precise(t.cost.cache_read_usd),
-                fmt_usd_precise(t.cost.output_usd),
+                fmt_usd_precise(cost_b.total_usd()),
+                fmt_usd_precise(cost_b.input_plus_write_usd()),
+                fmt_usd_precise(cost_b.cache_read_usd),
+                fmt_usd_precise(cost_b.output_usd),
             )
         };
-        let tools = if t.tool_names.is_empty() {
+        let tools = if !t.has_tools() {
             "无".to_string()
         } else {
-            t.tool_names.join(", ")
+            s.join_turn_tools(t, ", ")
         };
-        let speed = match (t.gen_secs, t.output_tps()) {
+        let speed = match (t.gen_secs(), t.output_tps()) {
             (Some(g), Some(v)) => format!(
                 "{} · {:.0} tok/s (含首字延迟与思考，秒级时间戳估算)",
                 fmt_duration_short(g as u64),
@@ -2275,22 +2664,22 @@ impl DashboardView {
         let thinking_disp = format_turn_thinking(t).unwrap_or_else(|| "无".to_string());
         format!(
             "调用明细 · {} · Step #{}\n- 时间: {} | 来源: {} | 会话: {} | 模型: {}{}\n- 估算 API 费用: {}\n- 总 Token: {} | 新输入: {} | 输出: {} | 缓存读: {} (命中 {:.1}%) | 缓存写: {}\n- 总耗时: {}\n- 工具({}): {} | 思考: {} | 距上一步: {}",
-            self.format_session_title(s),
-            t.step_index,
+            self.format_session_title(snapshot, s),
+            t.step_index(),
             time,
             s.source.family_label(),
-            self.format_session_id(&s.conversation_id),
-            t.model,
+            self.format_session_id(snapshot, &s.conversation_id),
+            t.model_str(),
             if ws.is_empty() { String::new() } else { format!(" | 项目: {}", ws) },
             cost,
             fmt_commas(t.total_tokens()),
-            fmt_commas(t.input_tokens),
-            fmt_commas(t.output_tokens),
-            fmt_commas(t.cache_read_tokens),
+            fmt_commas(t.input_tokens()),
+            fmt_commas(t.output_tokens()),
+            fmt_commas(t.cache_read_tokens()),
             t.cache_hit_rate(),
-            fmt_commas(t.cache_write_tokens),
+            fmt_commas(t.cache_write_tokens()),
             speed,
-            t.tool_names.len(),
+            t.tool_count(),
             tools,
             thinking_disp,
             gap_secs.map(fmt_gap).unwrap_or_else(|| "-".into()),
@@ -2299,53 +2688,54 @@ impl DashboardView {
 
     /// Per-call CSV (UTF-8 BOM). Only token metadata and tool *names* are exported — never
     /// prompts, tool arguments, or outputs; session labels follow privacy mode.
-    pub fn export_calls_csv(&self) -> String {
+    pub fn export_calls_csv(&self, snapshot: Option<&ScanSnapshot>) -> String {
         let mut out = String::from("\u{FEFF}time,session_id,source,step,model,kind,tools,tool_count,input_tokens,cache_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens,total_tokens,context_tokens,cache_hit_pct,thinking_chars,gen_secs,output_tps,gap_secs,cost_usd,workspace,session_title\n");
-        self.with_call_rows(|rows, _, _, _| {
+        self.with_call_rows(snapshot, |rows, _, _, _| {
             for r in rows {
-                let s = self.call_session(r);
-                let t = &s.turns[r.turn_idx];
+                let s = self.call_session(r, snapshot);
+                let t = &s.turns[r.turn_idx()];
                 let time = t
-                    .timestamp_utc
+                    .timestamp_utc()
                     .map(|u| u.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
                     .unwrap_or_default();
-                let kind = if t.is_checkpoint {
+                let kind = if t.is_checkpoint() {
                     "compaction"
-                } else if t.tool_names.is_empty() {
+                } else if !t.has_tools() {
                     "reply"
                 } else {
                     "tool_call"
                 };
-                let cost = if t.cost.is_fully_unpriced(1) {
+                let cost_b = t.cost_breakdown();
+                let cost = if cost_b.is_fully_unpriced(1) {
                     String::new()
                 } else {
-                    format!("{:.6}", t.cost.total_usd())
+                    format!("{:.6}", cost_b.total_usd())
                 };
                 out.push_str(&format!(
                     "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.2},{},{},{},{},{},{},{}\n",
                     time,
-                    csv_escape(&self.format_session_id(&s.conversation_id)),
+                    csv_escape(&self.format_session_id(snapshot, &s.conversation_id)),
                     s.source.as_str(),
-                    t.step_index,
-                    csv_escape(&t.model),
+                    t.step_index(),
+                    csv_escape(t.model_str()),
                     kind,
-                    csv_escape(&t.tool_names.join(";")),
-                    t.tool_names.len(),
-                    t.input_tokens,
-                    t.cache_read_tokens,
-                    t.cache_write_tokens,
-                    t.output_tokens,
-                    t.reasoning_tokens,
+                    csv_escape(&s.join_turn_tools(t, ";")),
+                    t.tool_count(),
+                    t.input_tokens(),
+                    t.cache_read_tokens(),
+                    t.cache_write_tokens(),
+                    t.output_tokens(),
+                    t.reasoning_tokens(),
                     t.total_tokens(),
                     t.total_input(),
                     t.cache_hit_rate(),
-                    t.thinking_chars,
-                    t.gen_secs.map(|g| g.to_string()).unwrap_or_default(),
+                    t.thinking_chars(),
+                    t.gen_secs().map(|g| g.to_string()).unwrap_or_default(),
                     t.output_tps().map(|v| format!("{v:.1}")).unwrap_or_default(),
-                    r.gap_secs.map(|g| g.to_string()).unwrap_or_default(),
+                    r.gap_secs().map(|g| g.to_string()).unwrap_or_default(),
                     cost,
-                    csv_escape(&self.format_workspace_label(&s.workspace)),
-                    csv_escape(&self.format_session_title(s)),
+                    csv_escape(&self.format_workspace_label(snapshot, &s.workspace)),
+                    csv_escape(&self.format_session_title(snapshot, s)),
                 ));
             }
         });
@@ -2399,8 +2789,12 @@ impl DashboardView {
         (primary, secondary)
     }
 
-    fn ordered_models(&self, sort: ModelSort) -> (Vec<(&str, TokenCounts)>, Vec<(&str, TokenCounts)>) {
-        Self::ordered_models_of(&self.cached_agg.by_model, sort)
+    fn ordered_models<'a>(
+        &'a self,
+        snapshot: Option<&'a ScanSnapshot>,
+        sort: ModelSort,
+    ) -> (Vec<(&'a str, TokenCounts)>, Vec<(&'a str, TokenCounts)>) {
+        Self::ordered_models_of(&self.active_agg(snapshot).by_model, sort)
     }
 
     pub fn set_pricing_status(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -2510,7 +2904,7 @@ impl DashboardView {
         )
     }
 
-    pub fn export_sessions_csv(&self) -> String {
+    pub fn export_sessions_csv(&self, snapshot: Option<&ScanSnapshot>) -> String {
         let mut out = String::from("\u{FEFF}id,source,archived,last_active,calls,active_secs,thinking_turns,model,cache_hit_pct,input_tokens,cache_read_tokens,cache_write_tokens,output_tokens,total_tokens,cost_usd,peak_context,workspace,title\n");
         let csv_esc = |s: &str| {
             if s.contains([',', '"', '\n', '\r']) {
@@ -2519,11 +2913,11 @@ impl DashboardView {
                 s.to_string()
             }
         };
-        for row in self.display_sessions(true) {
-            let s = self.row_session(&row);
-            let sid = self.format_session_id(&s.conversation_id);
-            let title = self.format_session_title(s);
-            let ws = self.format_workspace_label(&s.workspace);
+        for row in self.display_sessions(snapshot, true) {
+            let s = self.row_session(&row, snapshot);
+            let sid = self.format_session_id(snapshot, &s.conversation_id);
+            let title = self.format_session_title(snapshot, s);
+            let ws = self.format_workspace_label(snapshot, &s.workspace);
             let last = row
                 .last_time
                 .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
@@ -2556,7 +2950,7 @@ impl DashboardView {
 
     pub fn export_daily_csv(&self, snapshot: &ScanSnapshot) -> String {
         let by_day = if self.tab_uses_scope() {
-            &self.cached_agg.by_day
+            &self.active_agg(Some(snapshot)).by_day
         } else {
             &snapshot.agg.by_day
         };
@@ -2603,7 +2997,11 @@ impl DashboardView {
         } else {
             None
         };
-        let agg_ref = if use_full { &snapshot.agg } else { &self.cached_agg };
+        let agg_ref = if use_full {
+            &snapshot.agg
+        } else {
+            self.active_agg(Some(snapshot))
+        };
         let scope_str = if use_full {
             format!("{:?}", DateScope::All)
         } else {
@@ -2621,14 +3019,14 @@ impl DashboardView {
                             red.workspace_label(&s.workspace),
                         )
                     } else {
-                        let short_ws = workspace_short_name(&s.workspace);
+                        let short_ws = workspace_short_slice(&s.workspace);
                         (
-                            s.conversation_id.chars().take(8).collect(),
+                            str_prefix_chars(&s.conversation_id, 8).to_string(),
                             s.title.clone(),
                             if short_ws.is_empty() {
                                 "(未知工作区)".to_string()
                             } else {
-                                short_ws
+                                short_ws.to_string()
                             },
                         )
                     };
@@ -2647,14 +3045,14 @@ impl DashboardView {
                 })
                 .collect()
         } else {
-            self.display_sessions(true)
+            self.display_sessions(Some(snapshot), true)
                 .into_iter()
                 .map(|r| {
-                    let s = self.row_session(&r);
+                    let s = self.row_session(&r, Some(snapshot));
                     json!({
-                        "id": self.format_session_id(&s.conversation_id),
-                        "title": self.format_session_title(s),
-                        "workspace": self.format_workspace_label(&s.workspace),
+                        "id": self.format_session_id(Some(snapshot), &s.conversation_id),
+                        "title": self.format_session_title(Some(snapshot), s),
+                        "workspace": self.format_workspace_label(Some(snapshot), &s.workspace),
                         "source": s.source.as_str(),
                         "is_archived": s.is_archived,
                         "primary_model": r.primary_model.as_ref(),
@@ -2726,19 +3124,28 @@ impl DashboardView {
         self.dirty_filter = true;
     }
 
+    /// Keeps `WindowSurface` alive across `WM_SIZE` / `WM_DPICHANGED` so `WindowSurface::resize()`
+    /// resizes the `ID2D1HwndRenderTarget` and updates DPI in-place without recreating it.
+    pub fn on_resize_or_dpi_change(&mut self) {
+        self.last_hero_telemetry_sig = None;
+        self.hero_block4_layout = None;
+    }
+
+    #[allow(dead_code)]
     pub fn invalidate_surface(&mut self) {
         self.surface = None;
         self.last_hero_telemetry_sig = None;
+        self.hero_block4_layout = None;
     }
 
-    /// Releases ALL heavy rendering & view-state resources when the dashboard hides:
-    ///   - Drops `WindowSurface` (DIB + `ID2D1DCRenderTarget` + brushes) FIRST
-    ///   - Drops isolated `dash_factories` (`ID2D1Factory` + `IDWriteFactory` + D3D10Warp pools + measure cache)
-    ///   - Frees cloned `cached_sessions`, `pinned_out_of_scope`, `cached_agg`, `redactor`,
-    ///     hit-test vectors, and derived row/detail caches
-    /// Preserves user navigation/filter/theme preferences for instant reopen fidelity.
+    /// Releases rendering surface, cloned session/aggregate caches, hit-test vectors, redactor,
+    /// and transient banners while preserving user navigation/filter/theme preferences.
+    #[cfg(test)]
     pub fn on_hide(&mut self) {
         self.mouse_dip = None;
+        self.scrollbar = None;
+        self.scrollbar_drag_grab_y = None;
+        self.scrollbar_hovered = false;
         self.pricing_focused_field = None;
         self.search_focused = false;
         self.custom_date_focused = None;
@@ -2765,9 +3172,7 @@ impl DashboardView {
             self.search_query.shrink_to_fit();
         }
 
-        // Release surface strictly BEFORE dropping the isolated dashboard D2D factory.
         self.surface = None;
-        self.dash_factories = None;
 
         self.cached_sessions.clear();
         self.cached_sessions.shrink_to_fit();
@@ -2776,6 +3181,8 @@ impl DashboardView {
         self.pinned_ids.clear();
         self.pinned_ids.shrink_to_fit();
         self.cached_agg = AggregatedStats::default();
+        self.borrowing_all_scope = false;
+        self.last_snap_ptr = 0;
         *self.redactor.get_mut() = Redactor::default();
         self.redactor_built.set(false);
         self.cached_root_sessions = 0;
@@ -2791,7 +3198,6 @@ impl DashboardView {
         self.discrete_plots.shrink_to_fit();
 
         self.clear_view_caches();
-        self.cached_alert_level = None;
         self.data_gen = self.data_gen.wrapping_add(1);
         self.dirty_filter = true;
     }
@@ -2836,26 +3242,22 @@ impl DashboardView {
         if self.last_hero_telemetry_sig == Some(sig) {
             return TelemetryRepaintMode::Skip;
         }
-        if self.surface.is_some()
-            && self.dash_factories.is_some()
-            && self.hero_block4_layout.is_some()
-        {
+        if self.surface.is_some() && self.hero_block4_layout.is_some() {
             TelemetryRepaintMode::PartialHero
         } else {
             TelemetryRepaintMode::Full
         }
     }
 
-    /// Repaints ONLY Hero Strip Block 4 (CPU/RAM rings + GB text) into the retained surface DIB
-    /// and blits only that dirty rectangle to `target_hdc`. Returns `Err` if the retained surface
-    /// or layout is unavailable/stale so the caller falls back to a full `InvalidateRect`.
+    /// Repaints ONLY Hero Strip Block 4 (CPU/RAM rings + GB text) inside the retained
+    /// `ID2D1HwndRenderTarget` backbuffer. Returns `Err` if the surface or layout is unavailable
+    /// or `D2DERR_RECREATE_TARGET` fires so the caller falls back to a full `InvalidateRect`.
     #[allow(clippy::too_many_arguments)]
     pub fn repaint_hero_telemetry_only(
         &mut self,
-        _shared_factories: &D2DFactories,
+        factories: &D2DFactories,
         fonts: &Fonts,
         hwnd: HWND,
-        target_hdc: HDC,
         dpi: f32,
         telemetry: &SystemTelemetry,
         light_theme: bool,
@@ -2863,9 +3265,6 @@ impl DashboardView {
         let Some(layout) = self.hero_block4_layout else {
             return Err(windows::core::Error::empty());
         };
-        if target_hdc.0.is_null() {
-            return Err(windows::core::Error::empty());
-        }
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(hwnd, &mut rc);
@@ -2876,7 +3275,7 @@ impl DashboardView {
             .surface
             .as_ref()
             .is_some_and(|s| s.matches(px_w, px_h, dpi));
-        if !matches || self.dash_factories.is_none() {
+        if !matches {
             return Err(windows::core::Error::empty());
         }
 
@@ -2893,13 +3292,12 @@ impl DashboardView {
             (layout.h - 2.0).max(1.0),
         );
 
-        let dash_f = self.dash_factories.take().expect("checked dash_factories");
         let surface = self.surface.take().expect("checked surface");
-        let res = fonts.with_dash(&dash_f, |df| {
-            surface.render_clip_and_blit(Some(target_hdc), clip_dip, |rt| {
+        let res = fonts.with_dash(factories, |df| {
+            surface.render_clip(clip_dip, |rt| {
                 fill_rect(rt, clip_dip, theme.surface);
                 Self::draw_hero_block4(
-                    &dash_f,
+                    factories,
                     rt,
                     df,
                     theme,
@@ -2910,7 +3308,6 @@ impl DashboardView {
                 );
             })
         });
-        self.dash_factories = Some(dash_f);
         match res {
             Ok(Ok(())) => {
                 self.surface = Some(surface);
@@ -2918,7 +3315,7 @@ impl DashboardView {
                 Ok(())
             }
             Ok(Err(e)) => {
-                // Surface lost/invalid; drop it so fallback full paint recreates cleanly.
+                // Surface lost/invalid (`D2DERR_RECREATE_TARGET`, etc.); drop it so fallback full paint recreates cleanly.
                 self.last_hero_telemetry_sig = None;
                 Err(e)
             }
@@ -2937,18 +3334,80 @@ impl DashboardView {
         }
     }
 
+    #[cfg(test)]
+    pub fn is_dragging_scrollbar(&self) -> bool {
+        self.scrollbar_drag_grab_y.is_some()
+    }
+
+    /// Handles left-button press on the vertical scrollbar. Returns `true` when the scrollbar
+    /// captured the press (thumb drag preserving grab offset, or track click jumping + dragging).
+    pub fn on_mouse_down(&mut self, x: f32, y: f32) -> bool {
+        let Some(sb) = self.scrollbar else {
+            return false;
+        };
+        if !hit_rect(&sb.hit_rect, x, y) {
+            return false;
+        }
+        self.mouse_dip = Some((x, y));
+        self.scrollbar_hovered = true;
+        if y >= sb.thumb_y && y <= sb.thumb_y + sb.thumb_h {
+            self.scrollbar_drag_grab_y = Some(y - sb.thumb_y);
+        } else {
+            let desired_top = y - sb.thumb_h * 0.5;
+            self.scroll_rows = sb.scroll_for_thumb_top(desired_top).min(self.max_scroll);
+            self.scrollbar_drag_grab_y = Some(sb.thumb_h * 0.5);
+        }
+        true
+    }
+
+    /// Ends an active scrollbar drag on `WM_LBUTTONUP`. Returns `true` if a drag was active so
+    /// the caller suppresses normal click hit-testing underneath.
+    pub fn on_mouse_up_scrollbar(&mut self) -> bool {
+        if self.scrollbar_drag_grab_y.take().is_some() {
+            self.scrollbar_hovered = self
+                .mouse_dip
+                .and_then(|(mx, my)| self.scrollbar.map(|sb| hit_rect(&sb.hit_rect, mx, my)))
+                .unwrap_or(false);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Releases scrollbar drag cleanly if Windows steals mouse capture (`WM_CAPTURECHANGED`).
+    pub fn on_capture_changed(&mut self) -> bool {
+        self.on_mouse_up_scrollbar()
+    }
+
     pub fn is_hovering_interactive(&self) -> bool {
+        if self.scrollbar_drag_grab_y.is_some() || self.scrollbar_hovered {
+            return true;
+        }
         let Some((mx, my)) = self.mouse_dip else {
             return false;
         };
         self.hit_boxes.iter().any(|hb| hit_rect(&hb.rect, mx, my))
     }
 
-    /// Updates cursor position and returns `true` only when hover visuals actually change:
-    /// entering/leaving a hitbox, changing discrete chart slot (bar/cell/row/sample),
-    /// or moving inside/leaving a continuous plot rect.
+    /// Updates cursor position and returns `true` only when hover/drag visuals actually change:
+    /// active scrollbar drag, entering/leaving scrollbar or hitbox, changing discrete chart slot
+    /// (bar/cell/row/sample), or moving inside/leaving a continuous plot rect.
     pub fn on_mouse_move(&mut self, x: f32, y: f32) -> bool {
         self.mouse_dip = Some((x, y));
+        if let Some(grab_y) = self.scrollbar_drag_grab_y {
+            if let Some(sb) = self.scrollbar {
+                let next = sb.scroll_for_thumb_top(y - grab_y).min(self.max_scroll);
+                let changed = next != self.scroll_rows;
+                self.scroll_rows = next;
+                self.scrollbar_hovered = true;
+                return changed;
+            }
+            self.scrollbar_drag_grab_y = None;
+        }
+        let sb_hov = self.scrollbar.is_some_and(|sb| hit_rect(&sb.hit_rect, x, y));
+        let sb_changed = sb_hov != self.scrollbar_hovered;
+        self.scrollbar_hovered = sb_hov;
+
         let hb_idx = self.hit_boxes.iter().rposition(|hb| hit_rect(&hb.rect, x, y));
         let continuous_plot = self.plot_rects.iter().any(|r| hit_rect(r, x, y));
         let discrete_slot = self
@@ -2961,7 +3420,8 @@ impl DashboardView {
             continuous_plot,
             discrete_slot,
         };
-        let changed = continuous_plot
+        let changed = sb_changed
+            || continuous_plot
             || self.last_hover_sig.continuous_plot
             || sig != self.last_hover_sig;
         self.last_hover_sig = sig;
@@ -2969,18 +3429,27 @@ impl DashboardView {
     }
 
     pub fn on_mouse_leave(&mut self) -> bool {
+        // Keep active scrollbar drag alive while mouse capture routes events outside the client rect.
+        if self.scrollbar_drag_grab_y.is_some() {
+            return false;
+        }
         self.mouse_dip = None;
+        let had_sb = self.scrollbar_hovered;
+        self.scrollbar_hovered = false;
         let had_hover = self.last_hover_sig.hit_box.is_some()
             || self.last_hover_sig.continuous_plot
             || self.last_hover_sig.discrete_slot.is_some();
         self.last_hover_sig = HoverSig::default();
-        had_hover
+        had_hover || had_sb
     }
 
     pub fn open_sessions_tab(&mut self) {
         self.active_tab = Tab::Sessions;
         self.prev_token_tab = Tab::Sessions;
         self.scroll_rows = 0;
+        self.scrollbar_drag_grab_y = None;
+        self.scrollbar_hovered = false;
+        self.maybe_release_calls_cache();
     }
 
     pub fn hit_test_click(&self, x: f32, y: f32) -> Option<ClickAction> {
@@ -3008,10 +3477,12 @@ impl DashboardView {
         &mut self,
         hwnd: HWND,
         action: ClickAction,
+        snapshot: Option<&ScanSnapshot>,
         human: &mut bool,
         light_theme: &mut bool,
     ) -> (bool, bool) {
-        match action {
+        self.scrollbar_drag_grab_y = None;
+        let out = match action {
             ClickAction::SelectTab(t) => {
                 if t != Tab::System {
                     self.prev_token_tab = t;
@@ -3159,8 +3630,10 @@ impl DashboardView {
             }
             ClickAction::CopySummary => {
                 let use_full = !self.tab_uses_scope();
-                let t = if use_full { self.all_total } else { self.cached_agg.total };
-                let sess_cnt = if use_full { self.all_sessions_count } else { self.cached_sessions.len() };
+                let active_agg = self.active_agg(snapshot);
+                let active_sess = self.active_sessions(snapshot);
+                let t = if use_full { self.all_total } else { active_agg.total };
+                let sess_cnt = if use_full { self.all_sessions_count } else { active_sess.len() };
                 let scope_lbl = if use_full {
                     "全量历史"
                 } else {
@@ -3174,7 +3647,7 @@ impl DashboardView {
                 };
                 let brand_hdr = "Gauge ";
                 let text = if self.active_tab == Tab::Models {
-                    let (primary, secondary) = self.ordered_models(self.model_sort);
+                    let (primary, secondary) = self.ordered_models(snapshot, self.model_sort);
                     let mut lines = vec![
                         format!("{brand_hdr}按模型用量与估算费用 ({})", scope_lbl),
                         "| 模型 | 调用 | 命中率 | 稳定命中(第2轮起) | 未命中 | 输出速度(tok/s) | 新增输入 | 缓存读取 | 缓存写入 | 输出 | 总 Token | 估算费用(USD) | 峰值Ctx |".to_string(),
@@ -3212,10 +3685,10 @@ impl DashboardView {
                         )
                     };
                     for &(name, ref c) in &primary {
-                        lines.push(fmt_row(name, c, self.cached_agg.by_model_cache.get(name), ""));
+                        lines.push(fmt_row(name, c, active_agg.by_model_cache.get(name), ""));
                     }
                     for &(name, ref c) in &secondary {
-                        lines.push(fmt_row(name, c, self.cached_agg.by_model_cache.get(name), " [次要]"));
+                        lines.push(fmt_row(name, c, active_agg.by_model_cache.get(name), " [次要]"));
                     }
                     lines.push(format!(
                         "\n总计: {} 次调用 · 总 Token {} · 估算费用 {} (缓存已省 {}) · 综合缓存命中 {:.1}% · 峰值Ctx {}",
@@ -3257,8 +3730,8 @@ impl DashboardView {
                 let text = self
                     .selected_session
                     .as_deref()
-                    .and_then(|id| self.session_ref_for_detail(id))
-                    .map(|s| self.format_session_detail_clipboard(s.as_ref()));
+                    .and_then(|id| self.session_ref_for_detail(id, snapshot))
+                    .map(|s| self.format_session_detail_clipboard(snapshot, s.as_ref()));
                 if let Some(text) = text {
                     if copy_text_to_clipboard(hwnd, &text) {
                         self.session_copied_until =
@@ -3310,16 +3783,16 @@ impl DashboardView {
                 self.prev_token_tab = Tab::Sessions;
                 self.scroll_rows = 0;
                 if !expanded_scope {
-                    let replacement = self.with_display_sessions_for_tab(|matches| {
+                    let replacement = self.with_display_sessions_for_tab(snapshot, |matches| {
                         let keep = self
                             .selected_session
                             .as_deref()
-                            .map(|id| matches.iter().any(|r| self.row_session(r).conversation_id == id))
+                            .map(|id| matches.iter().any(|r| self.row_session(r, snapshot).conversation_id == id))
                             .unwrap_or(false);
                         if keep {
                             None
                         } else {
-                            Some(matches.first().map(|r| self.row_session(r).conversation_id.clone()))
+                            Some(matches.first().map(|r| self.row_session(r, snapshot).conversation_id.clone()))
                         }
                     });
                     if let Some(new_sel) = replacement {
@@ -3362,11 +3835,16 @@ impl DashboardView {
                 (false, false)
             }
             ClickAction::CopyCallDetail => {
-                let text = self.with_call_rows(|rows, _, _, _| {
-                    self.selected_call_index(rows).map(|i| {
+                let text = self.with_call_rows(snapshot, |rows, _, _, _| {
+                    self.selected_call_index(rows, snapshot).map(|i| {
                         let r = rows[i];
-                        let s = self.call_session(&r);
-                        self.format_call_detail_clipboard(s, &s.turns[r.turn_idx], r.gap_secs)
+                        let s = self.call_session(&r, snapshot);
+                        self.format_call_detail_clipboard(
+                            snapshot,
+                            s,
+                            &s.turns[r.turn_idx()],
+                            r.gap_secs(),
+                        )
                     })
                 });
                 if let Some(text) = text {
@@ -3376,51 +3854,104 @@ impl DashboardView {
                 }
                 (false, false)
             }
-        }
+        };
+        self.maybe_release_calls_cache();
+        out
     }
 
+    #[cfg(test)]
     fn ensure_filtered(&mut self, snapshot: &ScanSnapshot) {
-        let today = Local::now().date_naive();
-        if !self.dirty_filter && self.cached_date == today {
+        self.ensure_filtered_at(snapshot, Local::now().date_naive());
+    }
+
+    fn ensure_filtered_at(&mut self, snapshot: &ScanSnapshot, today: NaiveDate) {
+        let snap_ptr = snapshot.sessions.as_ptr() as usize;
+        let same_borrowed = !self.borrowing_all_scope
+            || (self.last_snap_ptr == snap_ptr && self.all_sessions_count == snapshot.sessions.len());
+        if !self.dirty_filter && self.cached_date == today && same_borrowed {
             return;
         }
         self.cached_date = today;
-        let (sessions, agg) =
-            filter_snapshot_range(snapshot, self.scope, self.custom_since, self.custom_until);
         let has_any_pinned = snapshot.session_meta.values().any(|m| m.pinned);
-        let pinned_out_of_scope: Vec<SessionInfo> = if has_any_pinned {
-            let all_ids: HashSet<&str> = snapshot
-                .sessions
-                .iter()
-                .map(|s| s.conversation_id.as_str())
-                .collect();
-            self.pinned_ids = snapshot
-                .session_meta
-                .iter()
-                .filter(|(k, m)| m.pinned && all_ids.contains(k.as_str()))
-                .map(|(k, _)| k.clone())
-                .collect();
-            if self.pinned_ids.is_empty() {
-                Vec::new()
-            } else {
-                let in_scope_ids: HashSet<&str> = sessions
+        let (all_root, all_sub) = Self::session_split_counts_of(&snapshot.sessions);
+
+        let effective_all = self.scope == DateScope::All
+            || (self.scope == DateScope::Custom
+                && self.custom_since.is_none()
+                && self.custom_until.is_none());
+        if effective_all {
+            // Zero-clone DateScope::All and unbounded DateScope::Custom(None, None):
+            // borrow `snapshot.sessions` and `snapshot.agg` directly instead of deep-cloning
+            // 234+ sessions and all BTreeMaps (~4.5 MB saved!).
+            self.borrowing_all_scope = true;
+            self.last_snap_ptr = snap_ptr;
+            self.cached_sessions.clear();
+            self.cached_sessions.shrink_to_fit();
+            self.cached_agg = AggregatedStats::default();
+            self.pinned_out_of_scope.clear();
+            self.pinned_out_of_scope.shrink_to_fit();
+            if has_any_pinned {
+                let all_ids: HashSet<&str> = snapshot
+                    .sessions
                     .iter()
                     .map(|s| s.conversation_id.as_str())
                     .collect();
-                snapshot
+                self.pinned_ids = snapshot
+                    .session_meta
+                    .iter()
+                    .filter(|(k, m)| m.pinned && all_ids.contains(k.as_str()))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+            } else {
+                self.pinned_ids.clear();
+            }
+            self.cached_root_sessions = all_root;
+            self.cached_sub_sessions = all_sub;
+        } else {
+            self.borrowing_all_scope = false;
+            self.last_snap_ptr = 0;
+            let (sessions, agg) =
+                filter_snapshot_range(snapshot, self.scope, self.custom_since, self.custom_until);
+            let pinned_out_of_scope: Vec<SessionInfo> = if has_any_pinned {
+                let all_ids: HashSet<&str> = snapshot
                     .sessions
                     .iter()
-                    .filter(|s| {
-                        self.pinned_ids.contains(&s.conversation_id)
-                            && !in_scope_ids.contains(s.conversation_id.as_str())
-                    })
-                    .cloned()
-                    .collect()
-            }
-        } else {
-            self.pinned_ids.clear();
-            Vec::new()
-        };
+                    .map(|s| s.conversation_id.as_str())
+                    .collect();
+                self.pinned_ids = snapshot
+                    .session_meta
+                    .iter()
+                    .filter(|(k, m)| m.pinned && all_ids.contains(k.as_str()))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                if self.pinned_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    let in_scope_ids: HashSet<&str> = sessions
+                        .iter()
+                        .map(|s| s.conversation_id.as_str())
+                        .collect();
+                    snapshot
+                        .sessions
+                        .iter()
+                        .filter(|s| {
+                            self.pinned_ids.contains(&s.conversation_id)
+                                && !in_scope_ids.contains(s.conversation_id.as_str())
+                        })
+                        .cloned()
+                        .collect()
+                }
+            } else {
+                self.pinned_ids.clear();
+                Vec::new()
+            };
+            let (cached_root, cached_sub) = Self::session_split_counts_of(&sessions);
+            self.cached_sessions = sessions;
+            self.pinned_out_of_scope = pinned_out_of_scope;
+            self.cached_agg = agg;
+            self.cached_root_sessions = cached_root;
+            self.cached_sub_sessions = cached_sub;
+        }
 
         // Invalidate Redactor lazily (zero allocation when privacy_mode == false!).
         *self.redactor.get_mut() = Redactor::default();
@@ -3441,36 +3972,28 @@ impl DashboardView {
                 OverviewTopMode::WeeklyCompare
             };
         }
-        let (all_root, all_sub) = Self::session_split_counts_of(&snapshot.sessions);
-        let (cached_root, cached_sub) = Self::session_split_counts_of(&sessions);
-        self.cached_sessions = sessions;
-        self.pinned_out_of_scope = pinned_out_of_scope;
-        self.cached_agg = agg;
         self.all_total = snapshot.agg.total;
         self.all_sessions_count = snapshot.sessions.len();
         self.all_root_sessions = all_root;
         self.all_sub_sessions = all_sub;
-        self.cached_root_sessions = cached_root;
-        self.cached_sub_sessions = cached_sub;
         self.has_non_antigravity = snapshot.has_non_antigravity();
         self.dirty_filter = false;
         self.data_gen = self.data_gen.wrapping_add(1);
-        self.cached_alert_level = None;
         self.clear_view_caches();
 
         // Only eagerly build `session_rows_cache` when already on `Tab::Sessions`; on all other
         // tabs validate `selected_session` via a zero-alloc scan and defer row-cache building.
         if self.active_tab == Tab::Sessions {
-            let replacement = self.with_display_sessions_for_tab(|visible| {
+            let replacement = self.with_display_sessions_for_tab(Some(snapshot), |visible| {
                 let keep = self
                     .selected_session
                     .as_ref()
-                    .map(|id| visible.iter().any(|r| &self.row_session(r).conversation_id == id))
+                    .map(|id| visible.iter().any(|r| &self.row_session(r, Some(snapshot)).conversation_id == id))
                     .unwrap_or(false);
                 if keep {
                     None
                 } else {
-                    Some(visible.first().map(|r| self.row_session(r).conversation_id.clone()))
+                    Some(visible.first().map(|r| self.row_session(r, Some(snapshot)).conversation_id.clone()))
                 }
             });
             if let Some(new_sel) = replacement {
@@ -3478,7 +4001,7 @@ impl DashboardView {
             }
         } else if let Some(ref sel_id) = self.selected_session {
             let exists = self
-                .cached_sessions
+                .active_sessions(Some(snapshot))
                 .iter()
                 .chain(self.pinned_out_of_scope.iter())
                 .any(|s| &s.conversation_id == sel_id);
@@ -3488,72 +4011,22 @@ impl DashboardView {
         }
     }
 
-    fn compute_alert_level(&mut self, snapshot: &ScanSnapshot) -> u8 {
-        let now_utc = Utc::now();
-        let minute_bucket = now_utc.timestamp() / 60;
-        if let Some((gen, bucket, lvl)) = self.cached_alert_level {
-            if gen == self.data_gen && bucket == minute_bucket {
-                return lvl;
-            }
-        }
-        let today_date = Local::now().date_naive();
-        let today_key = today_date.format("%Y-%m-%d").to_string();
-        let week_key = iso_week_key(today_date);
-        let today_usd = snapshot
-            .agg
-            .by_day
-            .get(&today_key)
-            .map(|c| c.cost.total_usd())
-            .unwrap_or(0.0);
-        let week_usd = snapshot
-            .agg
-            .by_week
-            .get(&week_key)
-            .map(|c| c.cost.total_usd())
-            .unwrap_or(0.0);
-        let alerts = evaluate_alerts(
-            &snapshot.budget,
-            &today_key,
-            today_usd,
-            &week_key,
-            week_usd,
-            snapshot.statusline.as_ref(),
-            now_utc,
-        );
-        let lvl = match alerts
-            .iter()
-            .map(|a| a.severity)
-            .max()
-            .unwrap_or(AlertSeverity::Normal)
-        {
-            AlertSeverity::Critical => 2u8,
-            AlertSeverity::Warn => 1u8,
-            AlertSeverity::Normal => 0u8,
-        };
-        self.cached_alert_level = Some((self.data_gen, minute_bucket, lvl));
-        lvl
-    }
-
     #[allow(clippy::too_many_arguments)]
-    pub fn render_to_hdc(
+    pub fn render_to_hwnd(
         &mut self,
-        _shared_factories: &D2DFactories,
+        factories: &D2DFactories,
         fonts: &Fonts,
         hwnd: HWND,
-        target_hdc: Option<HDC>,
         dpi: f32,
         snapshot: &ScanSnapshot,
         telemetry: &SystemTelemetry,
         human: bool,
         light_theme: bool,
+        alert_level: u8,
     ) -> Result<()> {
-        self.ensure_filtered(snapshot);
-
-        // Lazily create an isolated dashboard-only Direct2D + DirectWrite factory so D3D10Warp
-        // software rasterizer pools are genuinely torn down when `on_hide()` drops it.
-        if self.dash_factories.is_none() {
-            self.dash_factories = Some(D2DFactories::new()?);
-        }
+        let now_local = Local::now();
+        self.ensure_filtered_at(snapshot, now_local.date_naive());
+        self.maybe_release_calls_cache();
 
         let mut rc = RECT::default();
         unsafe {
@@ -3565,105 +4038,104 @@ impl DashboardView {
         let w = px_w as f32 / scale;
         let h = px_h as f32 / scale;
 
-        let dash_f = self.dash_factories.take().expect("dash_factories initialized");
-        let surface_res: Result<WindowSurface> = match self.surface.take() {
+        let mut surface = match self.surface.take() {
             Some(mut existing) => {
                 if !existing.matches(px_w, px_h, dpi) {
-                    match existing.resize(px_w, px_h, dpi) {
-                        Ok(()) => Ok(existing),
-                        Err(e) => Err(e),
+                    if existing.resize(px_w, px_h, dpi).is_ok() {
+                        existing
+                    } else {
+                        WindowSurface::new(factories, hwnd, px_w, px_h, dpi)?
                     }
                 } else {
-                    Ok(existing)
+                    existing
                 }
             }
-            None => WindowSurface::new(&dash_f, px_w, px_h, dpi),
-        };
-        let surface = match surface_res {
-            Ok(s) => s,
-            Err(e) => {
-                self.dash_factories = Some(dash_f);
-                return Err(e);
-            }
+            None => WindowSurface::new(factories, hwnd, px_w, px_h, dpi)?,
         };
 
-        self.hit_boxes.clear();
-        self.session_row_rects.clear();
-        self.plot_rects.clear();
-        self.discrete_plots.clear();
-        self.pricing_field_rects = None;
-        self.budget_field_rects = None;
-        self.search_field_rect = None;
-        self.custom_date_rects = None;
-        self.export_btn_rect = None;
-        self.detail_more_btn_rect = None;
-        self.hero_block4_layout = None;
         let theme = theme_for(light_theme);
-        let alert_level = self.compute_alert_level(snapshot);
 
-        let res = fonts.with_dash(&dash_f, |df| {
-            surface.render_and_blit(target_hdc, |rt| {
-                unsafe {
-                    rt.Clear(Some(&theme.bg));
-                }
-                self.draw_header(&dash_f, rt, df, theme, w, human, light_theme, alert_level);
-                let y_off = if self.is_custom_date_active() {
-                    self.draw_custom_date_bar(rt, df, theme, w);
-                    32.0
-                } else {
-                    0.0
-                };
-                self.draw_hero_strip(&dash_f, rt, df, theme, w, 58.0 + y_off, snapshot, telemetry, human);
+        // Retry once if `EndDraw` returns `D2DERR_RECREATE_TARGET` (device/surface reset).
+        let mut last_err = None;
+        for attempt in 0..2 {
+            self.hit_boxes.clear();
+            self.session_row_rects.clear();
+            self.plot_rects.clear();
+            self.discrete_plots.clear();
+            self.scrollbar = None;
+            self.pricing_field_rects = None;
+            self.budget_field_rects = None;
+            self.search_field_rect = None;
+            self.custom_date_rects = None;
+            self.export_btn_rect = None;
+            self.detail_more_btn_rect = None;
+            self.hero_block4_layout = None;
 
-                let body = rect_f(
-                    20.0,
-                    148.0 + y_off,
-                    (w - 40.0).max(200.0),
-                    (h - 166.0 - y_off).max(180.0),
-                );
-                match self.active_tab {
-                    Tab::Overview => self.draw_overview_tab(&dash_f, rt, df, theme, body, snapshot, human),
-                    Tab::Daily => self.draw_daily_tab(rt, df, theme, body, snapshot, human),
-                    Tab::Weekly => self.draw_weekly_tab(rt, df, theme, body, snapshot, human),
-                    Tab::Models => self.draw_models_tab(&dash_f, rt, df, theme, body, snapshot, human),
-                    Tab::Sessions => self.draw_sessions_tab(&dash_f, rt, df, theme, body, snapshot, human),
-                    Tab::Calls => self.draw_calls_tab(&dash_f, rt, df, theme, body, human),
-                    Tab::System => self.draw_system_tab(&dash_f, rt, df, theme, body, snapshot, telemetry),
-                }
-
-                // Quiet bottom-center ephemeral confirmation toast (export / statusline copy)
-                if let Some((ref msg, is_err, until)) = self.banner_status {
-                    if Instant::now() < until {
-                        let tw = (dash_f.measure_text_width(msg, &df.ui_small) + 28.0).clamp(180.0, w - 60.0);
-                        let th = 28.0;
-                        let tr = rect_f((w - tw) * 0.5, h - th - 14.0, tw, th);
-                        fill_round_rect(rt, tr, 7.0, theme.tooltip_bg);
-                        stroke_round_rect(rt, tr, 7.0, if is_err { theme.danger } else { theme.sage }, 1.0);
-                        draw_text(rt, msg, &df.ui_small_center, tr, if is_err { theme.danger } else { theme.text });
+            let res = fonts.with_dash(factories, |df| {
+                surface.render(|rt| {
+                    unsafe {
+                        rt.Clear(Some(&theme.bg));
                     }
-                }
-            })
-        });
+                    self.draw_header(factories, rt, df, theme, w, human, light_theme, alert_level);
+                    let y_off = if self.is_custom_date_active() {
+                        self.draw_custom_date_bar(rt, df, theme, w);
+                        32.0
+                    } else {
+                        0.0
+                    };
+                    self.draw_hero_strip(factories, rt, df, theme, w, 58.0 + y_off, snapshot, telemetry, human);
 
-        self.dash_factories = Some(dash_f);
-        match res {
-            Ok(Ok(())) => {
-                self.surface = Some(surface);
-                let now = Instant::now();
-                self.last_full_paint = Some(now);
-                self.had_active_toast = self.has_active_toast(now);
-                self.last_hero_telemetry_sig = Some(HeroTelemetrySig::from_telemetry(telemetry));
-                Ok(())
-            }
-            Ok(Err(e)) => {
-                self.last_hero_telemetry_sig = None;
-                Err(e)
-            }
-            Err(e) => {
-                self.last_hero_telemetry_sig = None;
-                Err(e)
+                    let body = rect_f(
+                        20.0,
+                        148.0 + y_off,
+                        (w - 40.0).max(200.0),
+                        (h - 166.0 - y_off).max(180.0),
+                    );
+                    match self.active_tab {
+                        Tab::Overview => self.draw_overview_tab(factories, rt, df, theme, body, snapshot, human, now_local),
+                        Tab::Daily => self.draw_daily_tab(rt, df, theme, body, snapshot, human, now_local),
+                        Tab::Weekly => self.draw_weekly_tab(rt, df, theme, body, snapshot, human),
+                        Tab::Models => self.draw_models_tab(factories, rt, df, theme, body, snapshot, human, now_local),
+                        Tab::Sessions => self.draw_sessions_tab(factories, rt, df, theme, body, snapshot, human, now_local),
+                        Tab::Calls => self.draw_calls_tab(factories, rt, df, theme, body, snapshot, human),
+                        Tab::System => self.draw_system_tab(factories, rt, df, theme, body, snapshot, telemetry),
+                    }
+
+                    // Quiet bottom-center ephemeral confirmation toast (export / statusline copy)
+                    if let Some((ref msg, is_err, until)) = self.banner_status {
+                        if Instant::now() < until {
+                            let tw = (factories.measure_text_width_uncached(msg, &df.ui_small) + 28.0).clamp(180.0, w - 60.0);
+                            let th = 28.0;
+                            let tr = rect_f((w - tw) * 0.5, h - th - 14.0, tw, th);
+                            fill_round_rect(rt, tr, 7.0, theme.tooltip_bg);
+                            stroke_round_rect(rt, tr, 7.0, if is_err { theme.danger } else { theme.sage }, 1.0);
+                            draw_text(rt, msg, &df.ui_small_center, tr, if is_err { theme.danger } else { theme.text });
+                        }
+                    }
+                })
+            });
+
+            match res {
+                Ok(Ok(())) => {
+                    self.surface = Some(surface);
+                    let now = Instant::now();
+                    self.last_full_paint = Some(now);
+                    self.had_active_toast = self.has_active_toast(now);
+                    self.last_hero_telemetry_sig = Some(HeroTelemetrySig::from_telemetry(telemetry));
+                    return Ok(());
+                }
+                Ok(Err(e)) if attempt == 0 && is_recreate_target_err(&e) => {
+                    drop(surface);
+                    surface = WindowSurface::new(factories, hwnd, px_w, px_h, dpi)?;
+                }
+                Ok(Err(e)) | Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
             }
         }
+        self.last_hero_telemetry_sig = None;
+        Err(last_err.unwrap_or_else(windows::core::Error::empty))
     }
 
     fn draw_custom_date_bar(
@@ -4052,8 +4524,15 @@ impl DashboardView {
                 snapshot.sessions.len(),
             )
         } else {
-            let (r, s) = self.session_split_counts();
-            (self.cached_agg.total, self.cached_agg.by_day.len(), r, s, self.cached_sessions.len())
+            let active_agg = self.active_agg(Some(snapshot));
+            let (r, s) = self.session_split_counts(Some(snapshot));
+            (
+                active_agg.total,
+                active_agg.by_day.len(),
+                r,
+                s,
+                self.active_sessions(Some(snapshot)).len(),
+            )
         };
 
         // Block 1: Hero Total (Token or USD) + subtle ratio ribbon
@@ -4227,6 +4706,7 @@ impl DashboardView {
         body: D2D_RECT_F,
         snapshot: &ScanSnapshot,
         human: bool,
+        now_local: DateTime<Local>,
     ) {
         enum OverviewBarMeta {
             Hour(usize, TokenCounts),
@@ -4240,7 +4720,8 @@ impl DashboardView {
         let right_w = bw - gap - left_w;
         let top_h = ((bh - gap) * 0.50).round();
         let bot_h = bh - gap - top_h;
-        let today = Local::now().date_naive();
+        let today = now_local.date_naive();
+        let active_agg = self.active_agg(Some(snapshot));
 
         // 1) Top-Left: Smart Trend Chart (Hourly on Today scope, smart 7..14 day window otherwise)
         let tl = rect_f(body.left, body.top, left_w, top_h);
@@ -4248,8 +4729,7 @@ impl DashboardView {
         stroke_round_rect(rt, tl, 10.0, theme.border, 1.0);
 
         let (chart_title, bars, bar_meta, bar_days, empty_msg) = if self.scope == DateScope::Today {
-            let active_hours: Vec<usize> = self
-                .cached_agg
+            let active_hours: Vec<usize> = active_agg
                 .by_hour
                 .iter()
                 .enumerate()
@@ -4259,7 +4739,7 @@ impl DashboardView {
             let items: Vec<BarItem> = if let (Some(&first_h), Some(&last_h)) =
                 (active_hours.first(), active_hours.last())
             {
-                let now_h = (Local::now().hour() as usize).min(23);
+                let now_h = (now_local.hour() as usize).min(23);
                 let end_h = last_h.max(now_h).min(23);
                 let mut start_h = first_h.min(end_h.saturating_sub(7));
                 if end_h.saturating_sub(start_h) < 7 {
@@ -4272,7 +4752,7 @@ impl DashboardView {
                 ];
                 (start_h..=end_h)
                     .map(|h| {
-                        let c = self.cached_agg.by_hour[h];
+                        let c = active_agg.by_hour[h];
                         meta.push(OverviewBarMeta::Hour(h, c));
                         self.make_bar(HOUR_LABELS[h], &c, false)
                     })
@@ -4289,7 +4769,7 @@ impl DashboardView {
                     let end = self
                         .custom_until
                         .or_else(|| {
-                            self.cached_agg
+                            active_agg
                                 .by_day
                                 .keys()
                                 .next_back()
@@ -4299,7 +4779,7 @@ impl DashboardView {
                     let start = self
                         .custom_since
                         .or_else(|| {
-                            self.cached_agg
+                            active_agg
                                 .by_day
                                 .keys()
                                 .next()
@@ -4310,8 +4790,7 @@ impl DashboardView {
                     (end, span)
                 }
                 _ => {
-                    let earliest = self
-                        .cached_agg
+                    let earliest = active_agg
                         .by_day
                         .keys()
                         .next()
@@ -4330,7 +4809,7 @@ impl DashboardView {
                 .filter_map(|off| end_day.checked_sub_days(chrono::Days::new(off)))
                 .map(|d| {
                     let k = d.format("%Y-%m-%d").to_string();
-                    let c = self.cached_agg.by_day.get(&k).copied().unwrap_or_default();
+                    let c = active_agg.by_day.get(&k).copied().unwrap_or_default();
                     days_keys.push(if c.calls > 0 { Some(k.clone()) } else { None });
                     meta.push(OverviewBarMeta::Day(d, k, c));
                     self.make_bar(d.format("%m/%d").to_string(), &c, false)
@@ -4350,6 +4829,7 @@ impl DashboardView {
         self.draw_chart_legend_and_toggle(rt, fonts, theme, tl);
         let tl_plot = rect_f(tl.left + 10.0, tl.top + 38.0, left_w - 20.0, top_h - 46.0);
         let cost_mode = self.cost_mode;
+        let collect_tl_slots = !bar_days.is_empty();
         let (tl_slots, tl_inner) = draw_editorial_bars(
             rt,
             fonts,
@@ -4360,6 +4840,7 @@ impl DashboardView {
             self.bar_unit(),
             self.mouse_dip,
             empty_msg,
+            collect_tl_slots,
             |idx| match &bar_meta[idx] {
                 OverviewBarMeta::Hour(h, c) => {
                     if cost_mode {
@@ -4817,10 +5298,10 @@ impl DashboardView {
         }
         let bd_bounds = rect_f(tr.left + 16.0, split_y + 31.0, right_w - 32.0, (tr.bottom - split_y - 37.0).max(24.0));
         match self.breakdown_mode {
-            BreakdownMode::Model => self.draw_compact_models(factories, rt, fonts, theme, bd_bounds, human),
-            BreakdownMode::Workspace => self.draw_compact_workspaces(rt, fonts, theme, bd_bounds, human),
-            BreakdownMode::Tools => self.draw_compact_tools(rt, fonts, theme, bd_bounds),
-            BreakdownMode::Source => self.draw_compact_sources(rt, fonts, theme, bd_bounds, human),
+            BreakdownMode::Model => self.draw_compact_models(factories, rt, fonts, theme, bd_bounds, snapshot, human),
+            BreakdownMode::Workspace => self.draw_compact_workspaces(rt, fonts, theme, bd_bounds, snapshot, human),
+            BreakdownMode::Tools => self.draw_compact_tools(rt, fonts, theme, bd_bounds, snapshot),
+            BreakdownMode::Source => self.draw_compact_sources(rt, fonts, theme, bd_bounds, snapshot, human),
         }
 
         // 3) Bottom Full-Width: Recent Active Sessions (grouped by parent session when enabled)
@@ -4828,21 +5309,22 @@ impl DashboardView {
         fill_round_rect(rt, bot, 10.0, theme.surface);
         stroke_round_rect(rt, bot, 10.0, theme.border, 1.0);
 
-        let (_, sub_total) = self.session_split_counts();
+        let (_, sub_total) = self.session_split_counts(Some(snapshot));
         let show_multi = self.has_non_antigravity;
-        let (new_row_rects, new_hits) = self.with_overview_recent_sessions(|recent_rows| {
+        let (new_row_rects, new_hits) = self.with_overview_recent_sessions(Some(snapshot), |recent_rows| {
             let mut row_rects_out = Vec::with_capacity(6);
             let mut hits_out = Vec::with_capacity(6);
 
             draw_text(rt, "最近活跃会话", &fonts.ui_section, rect_f(bot.left + 16.0, bot.top + 9.0, 96.0, 20.0), theme.text);
-            let cnt_txt = if self.group_subagents && sub_total > 0 {
-                format!("{} 个主会话 · 含 {} 子会话", recent_rows.len(), sub_total)
+            let mut cnt_buf = FmtBuf::new();
+            if self.group_subagents && sub_total > 0 {
+                let _ = write!(cnt_buf, "{} 个主会话 · 含 {} 子会话", recent_rows.len(), sub_total);
             } else {
-                format!("共 {} 个", recent_rows.len())
-            };
+                let _ = write!(cnt_buf, "共 {} 个", recent_rows.len());
+            }
             draw_text(
                 rt,
-                &cnt_txt,
+                cnt_buf.as_str(),
                 &fonts.ui_micro,
                 rect_f(bot.left + 108.0, bot.top + 11.0, 200.0, 16.0),
                 theme.muted,
@@ -4898,10 +5380,9 @@ impl DashboardView {
                     theme.muted,
                 );
             } else {
-                let now_local = Local::now();
                 let row_h = (avail_h / max_vis as f32).clamp(26.0, 32.0);
                 for (i, row) in recent_rows.iter().take(show_n).enumerate() {
-                    let s = self.row_session(row);
+                    let s = self.row_session(row, Some(snapshot));
                     let ry = list_y + i as f32 * row_h;
                     let cell_h = row_h - 2.0;
                     let rr = rect_f(rr_l, ry, rr_w, cell_h);
@@ -4928,19 +5409,26 @@ impl DashboardView {
                     let mut hit_buf = FmtBuf::new();
                     let _ = write!(hit_buf, "{:.1}%", row.counts.cache_hit_rate());
                     let hit_col = cache_hit_color(theme, &row.counts);
-                    let cost_str = fmt_cost(&row.counts.cost, row.counts.calls, human);
-                    let base_title = self.format_session_title(s);
-                    let mut prefix = String::new();
-                    if row.is_child_row {
-                        prefix.push_str("↳ ");
-                    }
-                    if let Some(tag) = format_source_tag(s.source, show_multi) {
-                        prefix.push_str(&format!("[{tag}] "));
-                    }
-                    if s.is_archived {
-                        prefix.push_str("[归档] ");
-                    }
-                    let title_disp = format!("{prefix}{base_title}");
+                    let mut cost_buf = FmtBuf::new();
+                    fmt_cost_buf(&mut cost_buf, &row.counts.cost, row.counts.calls, human);
+                    let base_title = self.format_session_title(Some(snapshot), s);
+                    let src_tag = format_source_tag(s.source, show_multi);
+                    let title_disp: Cow<'_, str> = if !row.is_child_row && src_tag.is_none() && !s.is_archived {
+                        base_title
+                    } else {
+                        let mut full = String::with_capacity(base_title.len() + 20);
+                        if row.is_child_row {
+                            full.push_str("↳ ");
+                        }
+                        if let Some(tag) = src_tag {
+                            let _ = write!(full, "[{tag}] ");
+                        }
+                        if s.is_archived {
+                            full.push_str("[归档] ");
+                        }
+                        full.push_str(&base_title);
+                        Cow::Owned(full)
+                    };
                     let mut sub_buf = FmtBuf::new();
                     let has_sub_badge = !row.is_child_row && row.subagent_count > 0;
                     if has_sub_badge {
@@ -4984,7 +5472,7 @@ impl DashboardView {
                         &row.counts,
                         hit_buf.as_str(),
                         hit_col,
-                        &cost_str,
+                        cost_buf.as_str(),
                         self.cost_mode,
                         human,
                     );
@@ -5011,6 +5499,7 @@ impl DashboardView {
         fonts: &DashFonts,
         theme: &Theme,
         bounds: D2D_RECT_F,
+        snapshot: &ScanSnapshot,
         human: bool,
     ) {
         let sort = match self.model_card_metric {
@@ -5019,7 +5508,12 @@ impl DashboardView {
             }
             ModelCardMetric::CacheHit => ModelSort::HitRateDesc,
         };
-        let (primary, secondary) = Self::ordered_models_of(&self.cached_agg.by_model, sort);
+        let active_agg = if self.borrowing_all_scope {
+            &snapshot.agg
+        } else {
+            &self.cached_agg
+        };
+        let (primary, secondary) = Self::ordered_models_of(&active_agg.by_model, sort);
         if primary.is_empty() && secondary.is_empty() {
             draw_text(rt, "当前范围暂无模型数据", &fonts.ui_small, bounds, theme.muted);
             return;
@@ -5042,40 +5536,48 @@ impl DashboardView {
         }
 
         let show_n = rows.len().max(1);
-        let total_all_tok = self.cached_agg.total.total_tokens().max(1);
-        let total_all_usd = self.cached_agg.total.cost.total_usd();
+        let total_all_tok = active_agg.total.total_tokens().max(1);
+        let total_all_usd = active_agg.total.cost.total_usd();
         let row_h = (avail_h / show_n as f32).clamp(21.5, 34.0);
         let w = bounds.right - bounds.left;
         let palette = [theme.accent, theme.output, theme.ram];
 
-        let formatted: Vec<(&str, TokenCounts, bool, f32, String, String)> = rows
+        let formatted: Vec<(&str, TokenCounts, bool, f32, FmtBuf, FmtBuf)> = rows
             .into_iter()
             .map(|(name, c, is_sec)| {
-                let (share, stat) = if self.cost_mode {
+                let mut stat = FmtBuf::new();
+                let share = if self.cost_mode {
                     let sh = if total_all_usd > 0.0 {
                         (c.cost.total_usd() / total_all_usd) as f32
                     } else {
                         0.0
                     };
-                    (sh, format!("{} ({:.0}%)", fmt_cost(&c.cost, c.calls, human), sh * 100.0))
+                    fmt_cost_buf(&mut stat, &c.cost, c.calls, human);
+                    let _ = write!(stat, " ({:.0}%)", sh * 100.0);
+                    sh
                 } else {
                     let sh = (c.total_tokens() as f64 / total_all_tok as f64) as f32;
-                    (sh, format!("{} ({:.0}%)", fmt_num(c.total_tokens(), human), sh * 100.0))
+                    fmt_num_buf(&mut stat, c.total_tokens(), human);
+                    let _ = write!(stat, " ({:.0}%)", sh * 100.0);
+                    sh
                 };
-                let hit_s = format!("{:.1}%", c.cache_hit_rate());
+                let mut hit_s = FmtBuf::new();
+                let _ = write!(hit_s, "{:.1}%", c.cache_hit_rate());
                 (name, c, is_sec, share, stat, hit_s)
             })
             .collect();
 
+        // Ephemeral dynamic numeric labels use uncached width measurement so recurring model/workspace
+        // strings never get evicted from the 512-entry MeasureCache.
         let hit_w = formatted
             .iter()
-            .map(|(_, _, _, _, _, h)| factories.measure_text_width(h, &fonts.mono_med_right))
+            .map(|(_, _, _, _, _, h)| factories.measure_text_width_uncached(h.as_str(), &fonts.mono_med_right))
             .fold(40.0_f32, f32::max)
             .min(w * 0.22)
             + 4.0;
         let stat_w = formatted
             .iter()
-            .map(|(_, _, _, _, s, _)| factories.measure_text_width(s, &fonts.mono_small_right))
+            .map(|(_, _, _, _, s, _)| factories.measure_text_width_uncached(s.as_str(), &fonts.mono_small_right))
             .fold(74.0_f32, f32::max)
             .min(w * 0.36)
             + 6.0;
@@ -5100,7 +5602,7 @@ impl DashboardView {
                     c.calls,
                     fmt_compact(c.total_tokens()),
                     fmt_cost_compact(&c.cost, c.calls),
-                    hit_s
+                    hit_s.as_str()
                 );
                 hover_tip = Some((y, name, detail));
             }
@@ -5116,10 +5618,10 @@ impl DashboardView {
             let stat_col = if is_sec { theme.muted } else { theme.sub };
 
             draw_text(rt, name, &fonts.mono_small, rect_f(bounds.left, y, name_w, 15.0), name_col);
-            draw_text(rt, &stat, &fonts.mono_small_right, rect_f(stat_l, y, stat_w, 15.0), stat_col);
+            draw_text(rt, stat.as_str(), &fonts.mono_small_right, rect_f(stat_l, y, stat_w, 15.0), stat_col);
             draw_text(
                 rt,
-                &hit_s,
+                hit_s.as_str(),
                 if is_sec { &fonts.mono_small_right } else { &fonts.mono_med_right },
                 rect_f(bounds.right - hit_w, y, hit_w, 15.0),
                 hit_col,
@@ -5153,7 +5655,7 @@ impl DashboardView {
         if let Some((ry, full_name, detail)) = hover_tip {
             let full_w = factories.measure_text_width(full_name, &fonts.mono_small);
             if full_w > name_w - 2.0 {
-                let tw = full_w.max(factories.measure_text_width(&detail, &fonts.mono_small)) + 20.0;
+                let tw = full_w.max(factories.measure_text_width_uncached(&detail, &fonts.mono_small)) + 20.0;
                 let tw = tw.clamp(180.0, (w + 16.0).max(180.0));
                 let th = 40.0;
                 let tx = (bounds.right - tw).max(bounds.left - 4.0);
@@ -5171,9 +5673,17 @@ impl DashboardView {
         }
     }
 
-    fn draw_compact_workspaces(&mut self, rt: &ID2D1RenderTarget, fonts: &DashFonts, theme: &Theme, bounds: D2D_RECT_F, human: bool) {
-        let mut refs: Vec<(&str, usize, TokenCounts)> = self
-            .cached_agg
+    fn draw_compact_workspaces(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        fonts: &DashFonts,
+        theme: &Theme,
+        bounds: D2D_RECT_F,
+        snapshot: &ScanSnapshot,
+        human: bool,
+    ) {
+        let active_agg = self.active_agg(Some(snapshot));
+        let mut refs: Vec<(&str, usize, TokenCounts)> = active_agg
             .by_workspace
             .iter()
             .map(|(ws, &(cnt, c))| (ws.as_str(), cnt, c))
@@ -5196,16 +5706,17 @@ impl DashboardView {
         let avail_h = (bounds.bottom - bounds.top).max(24.0);
         let max_show = if avail_h >= 82.0 { 3 } else { 2 };
         let show_n = refs.len().min(max_show);
+        let total_all_tok = active_agg.total.total_tokens().max(1);
+        let total_all_usd = active_agg.total.cost.total_usd();
         let items: Vec<(String, String, usize, TokenCounts)> = refs
             .into_iter()
             .take(show_n)
-            .map(|(ws, cnt, c)| (ws.to_string(), self.format_workspace_label(ws), cnt, c))
+            .map(|(ws, cnt, c)| (ws.to_string(), self.format_workspace_label(Some(snapshot), ws).into_owned(), cnt, c))
             .collect();
-        let total_all_tok = self.cached_agg.total.total_tokens().max(1);
-        let total_all_usd = self.cached_agg.total.cost.total_usd();
         let row_h = (avail_h / show_n as f32).clamp(24.0, 34.0);
         let w = bounds.right - bounds.left;
         let palette = [theme.accent, theme.output, theme.ram];
+        let mut stat = FmtBuf::new();
 
         for (i, (full_ws, name, sess_cnt, c)) in items.into_iter().enumerate() {
             let y = bounds.top + i as f32 * row_h;
@@ -5214,25 +5725,24 @@ impl DashboardView {
             if hov {
                 fill_round_rect(rt, row_r, 5.0, with_alpha(theme.text, 0.04));
             }
-            let (share, stat) = if self.cost_mode {
+            stat.clear();
+            let share = if self.cost_mode {
                 let sh = if total_all_usd > 0.0 {
                     (c.cost.total_usd() / total_all_usd) as f32
                 } else {
                     0.0
                 };
-                (
-                    sh,
-                    format!("{} ({:.0}%) · {}会话", fmt_cost(&c.cost, c.calls, human), sh * 100.0, sess_cnt),
-                )
+                fmt_cost_buf(&mut stat, &c.cost, c.calls, human);
+                let _ = write!(stat, " ({:.0}%) · {}会话", sh * 100.0, sess_cnt);
+                sh
             } else {
                 let sh = (c.total_tokens() as f64 / total_all_tok as f64) as f32;
-                (
-                    sh,
-                    format!("{} ({:.0}%) · {}会话", fmt_num(c.total_tokens(), human), sh * 100.0, sess_cnt),
-                )
+                fmt_num_buf(&mut stat, c.total_tokens(), human);
+                let _ = write!(stat, " ({:.0}%) · {}会话", sh * 100.0, sess_cnt);
+                sh
             };
             draw_text(rt, &name, &fonts.mono_small, rect_f(bounds.left, y, w * 0.48, 16.0), if hov { theme.accent } else { theme.text });
-            draw_text(rt, &stat, &fonts.mono_small_right, rect_f(bounds.left + w * 0.46, y, w * 0.54, 16.0), theme.sub);
+            draw_text(rt, stat.as_str(), &fonts.mono_small_right, rect_f(bounds.left + w * 0.46, y, w * 0.54, 16.0), theme.sub);
             fill_round_rect(rt, rect_f(bounds.left, y + 18.0, w, 3.5), 1.75, theme.grid);
             if share > 0.0 {
                 fill_round_rect(rt, rect_f(bounds.left, y + 18.0, (w * share).max(3.0), 3.5), 1.75, palette[i % palette.len()]);
@@ -5244,9 +5754,16 @@ impl DashboardView {
         }
     }
 
-    fn draw_compact_tools(&mut self, rt: &ID2D1RenderTarget, fonts: &DashFonts, theme: &Theme, bounds: D2D_RECT_F) {
-        let mut items: Vec<(&str, u64)> = self
-            .cached_agg
+    fn draw_compact_tools(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        fonts: &DashFonts,
+        theme: &Theme,
+        bounds: D2D_RECT_F,
+        snapshot: &ScanSnapshot,
+    ) {
+        let active_agg = self.active_agg(Some(snapshot));
+        let mut items: Vec<(&str, u64)> = active_agg
             .by_tool
             .iter()
             .map(|(k, &v)| (k.as_str(), v))
@@ -5263,14 +5780,17 @@ impl DashboardView {
         let row_h = (avail_h / show_n as f32).clamp(21.5, 32.0);
         let w = bounds.right - bounds.left;
         let palette = [theme.accent, theme.output, theme.ram, theme.sage];
+        let mut fbuf = FmtBuf::new();
 
         for (i, (name, cnt)) in items.into_iter().take(show_n).enumerate() {
             let y = bounds.top + i as f32 * row_h;
             let share = (cnt as f64 / total as f64) as f32;
             draw_text(rt, name, &fonts.mono_small, rect_f(bounds.left, y, w * 0.60, 15.0), theme.text);
+            fbuf.clear();
+            let _ = write!(fbuf, "{} 次 ({:.0}%)", cnt, share * 100.0);
             draw_text(
                 rt,
-                &format!("{} 次 ({:.0}%)", cnt, share * 100.0),
+                fbuf.as_str(),
                 &fonts.mono_small_right,
                 rect_f(bounds.left + w * 0.56, y, w * 0.44, 15.0),
                 theme.sub,
@@ -5288,10 +5808,11 @@ impl DashboardView {
         fonts: &DashFonts,
         theme: &Theme,
         bounds: D2D_RECT_F,
+        snapshot: &ScanSnapshot,
         human: bool,
     ) {
-        let mut items: Vec<(AgentFamily, usize, TokenCounts)> = self
-            .cached_agg
+        let active_agg = self.active_agg(Some(snapshot));
+        let mut items: Vec<(AgentFamily, usize, TokenCounts)> = active_agg
             .by_agent
             .iter()
             .map(|(&fam, &(cnt, c))| (fam, cnt, c))
@@ -5319,11 +5840,12 @@ impl DashboardView {
         let avail_h = (bounds.bottom - bounds.top).max(24.0);
         let max_show = if avail_h >= 94.0 { 4 } else if avail_h >= 66.0 { 3 } else { 2 };
         let show_n = items.len().min(max_show);
-        let total_all_tok = self.cached_agg.total.total_tokens().max(1);
-        let total_all_usd = self.cached_agg.total.cost.total_usd();
+        let total_all_tok = active_agg.total.total_tokens().max(1);
+        let total_all_usd = active_agg.total.cost.total_usd();
         let row_h = (avail_h / show_n as f32).clamp(21.5, 34.0);
         let w = bounds.right - bounds.left;
         let palette = [theme.accent, theme.output, theme.ram, theme.sage];
+        let mut stat = FmtBuf::new();
 
         for (i, (fam, sess_cnt, c)) in items.into_iter().take(show_n).enumerate() {
             let y = bounds.top + i as f32 * row_h;
@@ -5332,32 +5854,21 @@ impl DashboardView {
             if hov {
                 fill_round_rect(rt, row_r, 5.0, with_alpha(theme.text, 0.04));
             }
-            let (share, stat) = if self.cost_mode {
+            stat.clear();
+            let share = if self.cost_mode {
                 let sh = if total_all_usd > 0.0 {
                     (c.cost.total_usd() / total_all_usd) as f32
                 } else {
                     0.0
                 };
-                (
-                    sh,
-                    format!(
-                        "{} ({:.0}%) · {}会话",
-                        fmt_cost(&c.cost, c.calls, human),
-                        sh * 100.0,
-                        sess_cnt
-                    ),
-                )
+                fmt_cost_buf(&mut stat, &c.cost, c.calls, human);
+                let _ = write!(stat, " ({:.0}%) · {}会话", sh * 100.0, sess_cnt);
+                sh
             } else {
                 let sh = (c.total_tokens() as f64 / total_all_tok as f64) as f32;
-                (
-                    sh,
-                    format!(
-                        "{} ({:.0}%) · {}会话",
-                        fmt_num(c.total_tokens(), human),
-                        sh * 100.0,
-                        sess_cnt
-                    ),
-                )
+                fmt_num_buf(&mut stat, c.total_tokens(), human);
+                let _ = write!(stat, " ({:.0}%) · {}会话", sh * 100.0, sess_cnt);
+                sh
             };
             draw_text(
                 rt,
@@ -5368,7 +5879,7 @@ impl DashboardView {
             );
             draw_text(
                 rt,
-                &stat,
+                stat.as_str(),
                 &fonts.mono_small_right,
                 rect_f(bounds.left + w * 0.42, y, w * 0.58, 15.0),
                 theme.sub,
@@ -5452,6 +5963,7 @@ impl DashboardView {
 
     // ---------- Tab 2: Direct Daily Analytics ----------
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_daily_tab(
         &mut self,
         rt: &ID2D1RenderTarget,
@@ -5460,6 +5972,7 @@ impl DashboardView {
         body: D2D_RECT_F,
         snapshot: &ScanSnapshot,
         human: bool,
+        now_local: DateTime<Local>,
     ) {
         let bw = body.right - body.left;
         let bh = body.bottom - body.top;
@@ -5501,9 +6014,9 @@ impl DashboardView {
         let tbl_r = rect_f(body.left, chart_c.bottom + 12.0, bw, (body.bottom - chart_c.bottom - 12.0).max(110.0));
 
         let days_asc: Vec<(&String, &TokenCounts)> = snapshot.agg.by_day.iter().collect();
+        let today = now_local.date_naive();
 
         if self.daily_view == DailyViewMode::Heatmap {
-            let today = Local::now().date_naive();
             let n_weeks: usize = 20;
             let wd_today = today.weekday().num_days_from_monday() as i64;
             let end_sun = today + chrono::Duration::days(6 - wd_today);
@@ -5590,7 +6103,6 @@ impl DashboardView {
             }
         } else {
             let chart_days: Vec<(String, TokenCounts)> = if days_asc.len() < 7 && !days_asc.is_empty() {
-                let today = Local::now().date_naive();
                 (0..7u64)
                     .rev()
                     .filter_map(|off| today.checked_sub_days(chrono::Days::new(off)))
@@ -5621,6 +6133,7 @@ impl DashboardView {
                 self.bar_unit(),
                 self.mouse_dip,
                 "暂无按天数据",
+                true,
                 |idx| {
                     let (day, c) = &chart_days[idx];
                     if cost_mode {
@@ -5796,6 +6309,7 @@ impl DashboardView {
                     self.bar_unit(),
                     self.mouse_dip,
                     "暂无按周数据",
+                    true,
                     |rel_idx| {
                         let asc_idx = start + rel_idx;
                         let (wk, c) = weeks_asc[asc_idx];
@@ -5926,6 +6440,7 @@ impl DashboardView {
                     self.bar_unit(),
                     self.mouse_dip,
                     "暂无按月数据",
+                    false,
                     |idx| {
                         let (m, c) = m_asc[idx];
                         if cost_mode {
@@ -6064,13 +6579,14 @@ impl DashboardView {
         body: D2D_RECT_F,
         snapshot: &ScanSnapshot,
         human: bool,
+        now_local: DateTime<Local>,
     ) {
         if self.model_view == ModelViewMode::Pricing {
             self.draw_pricing_subview(rt, fonts, theme, body, snapshot);
             return;
         }
         if self.model_view == ModelViewMode::Budget {
-            self.draw_budget_subview(rt, fonts, theme, body, snapshot, human);
+            self.draw_budget_subview(rt, fonts, theme, body, snapshot, human, now_local);
             return;
         }
 
@@ -6126,7 +6642,12 @@ impl DashboardView {
             sx += sw + 3.0;
         }
 
-        let (primary, secondary) = Self::ordered_models_of(&self.cached_agg.by_model, self.model_sort);
+        let active_agg = if self.borrowing_all_scope {
+            &snapshot.agg
+        } else {
+            &self.cached_agg
+        };
+        let (primary, secondary) = Self::ordered_models_of(&active_agg.by_model, self.model_sort);
         let plot = rect_f(chart_c.left + 14.0, chart_c.top + 38.0, bw - 28.0, chart_h - 46.0);
 
         if primary.is_empty() && secondary.is_empty() {
@@ -6232,13 +6753,6 @@ impl DashboardView {
 
                 fbuf.clear();
                 let _ = write!(fbuf, "{:.1}%", hit);
-                let meta_txt = if is_sec {
-                    format!("{}次 · {}", c.calls, fmt_cost(&c.cost, c.calls, true))
-                } else if self.cost_mode {
-                    format!("{}次 · {}", c.calls, fmt_cost(&c.cost, c.calls, human))
-                } else {
-                    format!("{}次 · {}", c.calls, fmt_num(c.total_tokens(), human))
-                };
                 draw_text(
                     rt,
                     fbuf.as_str(),
@@ -6246,9 +6760,18 @@ impl DashboardView {
                     rect_f(track_r + 8.0, ry, 50.0, row_h),
                     if is_sec { theme.muted } else { col },
                 );
+                fbuf.clear();
+                let _ = write!(fbuf, "{}次 · ", c.calls);
+                if is_sec {
+                    fmt_cost_buf(&mut fbuf, &c.cost, c.calls, true);
+                } else if self.cost_mode {
+                    fmt_cost_buf(&mut fbuf, &c.cost, c.calls, human);
+                } else {
+                    fmt_num_buf(&mut fbuf, c.total_tokens(), human);
+                }
                 draw_text(
                     rt,
-                    &meta_txt,
+                    fbuf.as_str(),
                     &fonts.mono_small_right,
                     rect_f(track_r + 62.0, ry, (plot.right - (track_r + 62.0)).max(50.0), row_h),
                     if self.cost_mode && !is_sec { theme.output } else { theme.muted },
@@ -6260,7 +6783,7 @@ impl DashboardView {
                 });
 
                 if hov {
-                    let mcs = self.cached_agg.by_model_cache.get(name);
+                    let mcs = active_agg.by_model_cache.get(name);
                     let mt_str = mcs
                         .and_then(ModelCacheStats::multi_turn_hit_rate)
                         .map(|r| format!("{r:.1}% (第2轮起 {} 次)", mcs.map(|m| m.multi_turn_calls).unwrap_or(0)))
@@ -6371,7 +6894,8 @@ impl DashboardView {
             ]
         };
         let cost_mode = self.cost_mode;
-        let by_model_cache = &self.cached_agg.by_model_cache;
+        let sb_dragging = self.scrollbar_drag_grab_y.is_some();
+        let by_model_cache = &active_agg.by_model_cache;
         Self::draw_table_virtual_state(
             rt,
             fonts,
@@ -6383,6 +6907,8 @@ impl DashboardView {
             None,
             &mut self.scroll_rows,
             &mut self.max_scroll,
+            &mut self.scrollbar,
+            sb_dragging,
             &mut self.hit_boxes,
             self.mouse_dip,
             cost_mode,
@@ -6660,6 +7186,7 @@ impl DashboardView {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_budget_subview(
         &mut self,
         rt: &ID2D1RenderTarget,
@@ -6668,6 +7195,7 @@ impl DashboardView {
         body: D2D_RECT_F,
         snapshot: &ScanSnapshot,
         human: bool,
+        now_local: DateTime<Local>,
     ) {
         let bw = body.right - body.left;
         let edit_h = 136.0;
@@ -6836,7 +7364,7 @@ impl DashboardView {
         }
 
         // 2) Daily & Weekly USD budget utilization (always visible so user can benchmark caps against real spend)
-        let today_date = Local::now().date_naive();
+        let today_date = now_local.date_naive();
         let today_key = today_date.format("%Y-%m-%d").to_string();
         let week_key = iso_week_key(today_date);
         let today_c = snapshot.agg.by_day.get(&today_key).copied().unwrap_or_default();
@@ -6909,6 +7437,7 @@ impl DashboardView {
         body: D2D_RECT_F,
         snapshot: &ScanSnapshot,
         human: bool,
+        now_local: DateTime<Local>,
     ) {
         let bw = body.right - body.left;
         let bh = body.bottom - body.top;
@@ -6917,39 +7446,39 @@ impl DashboardView {
         fill_round_rect(rt, top_c, 10.0, theme.surface);
         stroke_round_rect(rt, top_c, 10.0, theme.border, 1.0);
 
-        let (sorted_len, auto_sel) = self.with_display_sessions_for_tab(|sorted| {
+        let (sorted_len, auto_sel) = self.with_display_sessions_for_tab(Some(snapshot), |sorted| {
             let keep = self
                 .selected_session
                 .as_deref()
-                .is_some_and(|id| sorted.iter().any(|r| self.row_session(r).conversation_id == id));
+                .is_some_and(|id| sorted.iter().any(|r| self.row_session(r, Some(snapshot)).conversation_id == id));
             let next = if keep {
                 None
             } else {
-                Some(sorted.first().map(|r| self.row_session(r).conversation_id.clone()))
+                Some(sorted.first().map(|r| self.row_session(r, Some(snapshot)).conversation_id.clone()))
             };
             (sorted.len(), next)
         });
         if let Some(new_sel) = auto_sel {
             self.selected_session = new_sel;
         }
-        let (root_total, sub_total) = self.session_split_counts();
+        let (root_total, sub_total) = self.session_split_counts(Some(snapshot));
         let pinned_total = self.pinned_ids.len();
-        let now_local = Local::now();
 
         draw_text(rt, "会话记录", &fonts.ui_section, rect_f(top_c.left + 16.0, top_c.top + 9.0, 66.0, 20.0), theme.text);
-        let cnt_str = if self.session_filter.is_some() || self.pinned_only {
-            format!("{} 条", sorted_len)
+        let mut cnt_buf = FmtBuf::new();
+        if self.session_filter.is_some() || self.pinned_only {
+            let _ = write!(cnt_buf, "{} 条", sorted_len);
         } else if self.group_subagents && sub_total > 0 {
-            format!("{} 主 (+{}子)", root_total, sub_total)
+            let _ = write!(cnt_buf, "{} 主 (+{}子)", root_total, sub_total);
         } else if sub_total > 0 {
-            format!("{} 个 ({}子)", sorted_len, sub_total)
+            let _ = write!(cnt_buf, "{} 个 ({}子)", sorted_len, sub_total);
         } else {
-            format!("{} 个", sorted_len)
-        };
-        let cnt_w = (factories.measure_text_width(&cnt_str, &fonts.ui_micro) + 6.0).clamp(42.0, 102.0);
+            let _ = write!(cnt_buf, "{} 个", sorted_len);
+        }
+        let cnt_w = (factories.measure_text_width_uncached(cnt_buf.as_str(), &fonts.ui_micro) + 6.0).clamp(42.0, 102.0);
         draw_text(
             rt,
-            &cnt_str,
+            cnt_buf.as_str(),
             &fonts.ui_micro,
             rect_f(top_c.left + 80.0, top_c.top + 11.0, cnt_w, 16.0),
             theme.muted,
@@ -6982,8 +7511,9 @@ impl DashboardView {
 
         // Pinned-only quick filter chip (shown whenever at least 1 pinned session exists)
         if pinned_total > 0 {
-            let pin_lbl = format!("★置顶 {}", pinned_total);
-            let pin_w = (factories.measure_text_width(&pin_lbl, &fonts.ui_small_center) + 14.0).clamp(56.0, 78.0);
+            let mut pin_buf = FmtBuf::new();
+            let _ = write!(pin_buf, "★置顶 {}", pinned_total);
+            let pin_w = (factories.measure_text_width_uncached(pin_buf.as_str(), &fonts.ui_small_center) + 14.0).clamp(56.0, 78.0);
             if left_cursor + pin_w + 8.0 < sx {
                 let pin_r = rect_f(left_cursor, top_c.top + 8.0, pin_w, 22.0);
                 self.draw_ghost_btn(
@@ -6991,7 +7521,7 @@ impl DashboardView {
                     fonts,
                     theme,
                     pin_r,
-                    &pin_lbl,
+                    pin_buf.as_str(),
                     self.pinned_only,
                     ClickAction::TogglePinnedOnly,
                 );
@@ -7025,13 +7555,13 @@ impl DashboardView {
         // Dismissible drill-down filter chip (precisely measured so long model names don't clip!)
         if let Some(f) = self.session_filter.clone() {
             let chip_lbl = if self.privacy_mode {
-                self.with_redactor(|r| f.label(Some(r)))
+                self.with_redactor(Some(snapshot), |r| f.label(Some(r)))
             } else {
                 f.label(None)
             };
             let max_w = (sx - 8.0 - left_cursor).max(0.0);
             if max_w >= 72.0 {
-                let measured = factories.measure_text_width(&chip_lbl, &fonts.ui_small_center) + 18.0;
+                let measured = factories.measure_text_width_uncached(&chip_lbl, &fonts.ui_small_center) + 18.0;
                 let est_w = measured.clamp(84.0, max_w.min(168.0));
                 let chip_r = rect_f(left_cursor, top_c.top + 8.0, est_w, 22.0);
                 self.draw_ghost_btn(rt, fonts, theme, chip_r, &chip_lbl, true, ClickAction::ClearSessionFilter);
@@ -7079,10 +7609,12 @@ impl DashboardView {
         let scroll_rows = self.scroll_rows;
         let max_scroll = self.max_scroll;
         let show_multi = self.has_non_antigravity;
+        let sb_dragging = self.scrollbar_drag_grab_y.is_some();
 
-        let (new_row_rects, new_hits) = self.with_display_sessions_for_tab(|sorted| {
+        let (new_row_rects, new_hits, new_sb) = self.with_display_sessions_for_tab(Some(snapshot), |sorted| {
             let mut row_rects_out = Vec::with_capacity(vis);
             let mut hits_out = Vec::with_capacity(vis * 2);
+            let mut sb_out: Option<ScrollbarGeom> = None;
 
             // Dynamically size model column to fit long model names cleanly
             let max_model_px = sorted
@@ -7129,7 +7661,7 @@ impl DashboardView {
             } else {
                 let mut prev_was_pinned = false;
                 for (vi, row) in sorted.iter().skip(scroll_rows).take(vis).enumerate() {
-                    let s = self.row_session(row);
+                    let s = self.row_session(row, Some(snapshot));
                     let ry = list_y + vi as f32 * row_h;
                     let cell_h = row_h - 2.0;
                     let rr = rect_f(rr_l, ry, rr_w, cell_h);
@@ -7180,26 +7712,33 @@ impl DashboardView {
                     let mut hit_buf = FmtBuf::new();
                     let _ = write!(hit_buf, "{:.1}%", row.counts.cache_hit_rate());
                     let hit_col = cache_hit_color(theme, &row.counts);
-                    let cost_str = fmt_cost(&row.counts.cost, row.counts.calls, human);
-                    let base_title = self.format_session_title(s);
-                    let mut prefix = String::new();
-                    if row.is_child_row {
-                        prefix.push_str("↳ ");
-                    }
-                    if let Some(tag) = format_source_tag(s.source, show_multi) {
-                        prefix.push_str(&format!("[{tag}] "));
-                    }
-                    if s.is_archived {
-                        prefix.push_str("[归档] ");
-                    }
-                    let title_disp = format!("{prefix}{base_title}");
+                    let mut cost_buf = FmtBuf::new();
+                    fmt_cost_buf(&mut cost_buf, &row.counts.cost, row.counts.calls, human);
+                    let base_title = self.format_session_title(Some(snapshot), s);
+                    let src_tag = format_source_tag(s.source, show_multi);
+                    let title_disp: Cow<'_, str> = if !row.is_child_row && src_tag.is_none() && !s.is_archived {
+                        base_title
+                    } else {
+                        let mut full = String::with_capacity(base_title.len() + 20);
+                        if row.is_child_row {
+                            full.push_str("↳ ");
+                        }
+                        if let Some(tag) = src_tag {
+                            let _ = write!(full, "[{tag}] ");
+                        }
+                        if s.is_archived {
+                            full.push_str("[归档] ");
+                        }
+                        full.push_str(&base_title);
+                        Cow::Owned(full)
+                    };
                     let mut sub_buf = FmtBuf::new();
                     let has_sub_badge = !row.is_child_row && row.subagent_count > 0;
                     if has_sub_badge {
                         let _ = write!(sub_buf, "+{}子", row.subagent_count);
                     }
                     let ws_badge = {
-                        let ws = self.format_workspace_short(&s.workspace);
+                        let ws = self.format_workspace_short(Some(snapshot), &s.workspace);
                         if ws.is_empty() { None } else { Some(ws) }
                     };
 
@@ -7244,21 +7783,23 @@ impl DashboardView {
                         if row.is_child_row { theme.sub } else { theme.text },
                     );
 
-                    let nat_title = factories.measure_text_width(&title_disp, &fonts.ui_reg);
-                    let mut pill_x = title_x + nat_title.min(actual_title_w) + 6.0;
-                    let pill_y = ry + (cell_h - 16.0) * 0.5;
-                    if let (Some(ws), Some(ww)) = (ws_badge.as_deref(), ws_w) {
-                        let wr = rect_f(pill_x, pill_y, ww, 16.0);
-                        fill_round_rect(rt, wr, 5.0, theme.surface_subtle);
-                        stroke_round_rect(rt, wr, 5.0, theme.border, 0.7);
-                        draw_text(rt, ws, &fonts.ui_micro, rect_f(wr.left + 5.0, wr.top, ww - 10.0, 16.0), theme.sub);
-                        pill_x += ww + 5.0;
-                    }
-                    if let Some(sw) = sub_w {
-                        if pill_x + sw <= title_x + title_w + 2.0 {
-                            let br = rect_f(pill_x, pill_y, sw, 16.0);
-                            fill_round_rect(rt, br, 8.0, with_alpha(theme.accent, 0.14));
-                            draw_text(rt, sub_buf.as_str(), &fonts.ui_small_center, br, theme.accent);
+                    if ws_w.is_some() || sub_w.is_some() {
+                        let nat_title = factories.measure_text_width(&title_disp, &fonts.ui_reg);
+                        let mut pill_x = title_x + nat_title.min(actual_title_w) + 6.0;
+                        let pill_y = ry + (cell_h - 16.0) * 0.5;
+                        if let (Some(ws), Some(ww)) = (ws_badge.as_deref(), ws_w) {
+                            let wr = rect_f(pill_x, pill_y, ww, 16.0);
+                            fill_round_rect(rt, wr, 5.0, theme.surface_subtle);
+                            stroke_round_rect(rt, wr, 5.0, theme.border, 0.7);
+                            draw_text(rt, ws, &fonts.ui_micro, rect_f(wr.left + 5.0, wr.top, ww - 10.0, 16.0), theme.sub);
+                            pill_x += ww + 5.0;
+                        }
+                        if let Some(sw) = sub_w {
+                            if pill_x + sw <= title_x + title_w + 2.0 {
+                                let br = rect_f(pill_x, pill_y, sw, 16.0);
+                                fill_round_rect(rt, br, 8.0, with_alpha(theme.accent, 0.14));
+                                draw_text(rt, sub_buf.as_str(), &fonts.ui_small_center, br, theme.accent);
+                            }
                         }
                     }
 
@@ -7274,7 +7815,7 @@ impl DashboardView {
                         &row.counts,
                         hit_buf.as_str(),
                         hit_col,
-                        &cost_str,
+                        cost_buf.as_str(),
                         self.cost_mode,
                         human,
                     );
@@ -7292,27 +7833,34 @@ impl DashboardView {
                     });
                 }
 
-                if max_scroll > 0 {
-                    let track_h = (top_c.bottom - 10.0 - list_y).max(20.0);
-                    let thumb_h = ((vis as f32 / sorted.len() as f32) * track_h).clamp(24.0, track_h);
-                    let ratio = scroll_rows as f32 / max_scroll as f32;
-                    let thumb_y = list_y + ratio * (track_h - thumb_h);
-                    fill_round_rect(rt, rect_f(top_c.right - 7.0, thumb_y, 3.0, thumb_h), 1.5, theme.muted);
-                }
+                sb_out = draw_vertical_scrollbar(
+                    rt,
+                    theme,
+                    top_c.right,
+                    list_y,
+                    top_c.bottom - 10.0,
+                    vis,
+                    sorted.len(),
+                    scroll_rows,
+                    max_scroll,
+                    self.mouse_dip,
+                    sb_dragging,
+                );
             }
-            (row_rects_out, hits_out)
+            (row_rects_out, hits_out, sb_out)
         });
         self.session_row_rects.extend(new_row_rects);
         self.hit_boxes.extend(new_hits);
+        self.scrollbar = new_sb;
 
         // Bottom: Session Action Header + Meta/Legend + Turn-by-Turn Context Anatomy
         let bot_c = rect_f(body.left, top_c.bottom + 12.0, bw, (body.bottom - top_c.bottom - 12.0).max(140.0));
         fill_round_rect(rt, bot_c, 10.0, theme.surface);
         stroke_round_rect(rt, bot_c, 10.0, theme.border, 1.0);
 
-        let sel_cid = self.selected_session.clone();
-        let found_loc = sel_cid.as_deref().and_then(|id| {
-            if let Some(idx) = self.cached_sessions.iter().position(|s| s.conversation_id == id) {
+        let active_sessions = self.active_sessions(Some(snapshot));
+        let found_loc = self.selected_session.as_deref().and_then(|id| {
+            if let Some(idx) = active_sessions.iter().position(|s| s.conversation_id == id) {
                 Some((false, idx))
             } else {
                 self.pinned_out_of_scope
@@ -7322,25 +7870,35 @@ impl DashboardView {
             }
         });
 
-        if let (Some(sel_id), Some((is_oos, sess_idx))) = (sel_cid, found_loc) {
-            let detail_key = SessionDetailKey {
-                data_gen: self.data_gen,
-                sess_ptr: self.cached_sessions.as_ptr() as usize,
-                sess_len: self.cached_sessions.len(),
-                snap_sess_len: snapshot.sessions.len(),
-                selected_cid: sel_id,
-                session_filter: self.session_filter.clone(),
-            };
+        if let (Some(sel_id), Some((is_oos, sess_idx))) = (self.selected_session.as_deref(), found_loc) {
+            let sess_ptr = active_sessions.as_ptr() as usize;
+            let sess_len = active_sessions.len();
+            let snap_sess_len = snapshot.sessions.len();
             let need_rebuild = self
                 .session_detail_cache
                 .borrow()
                 .as_ref()
-                .is_none_or(|c| c.key != detail_key);
+                .is_none_or(|c| {
+                    c.key.data_gen != self.data_gen
+                        || c.key.sess_ptr != sess_ptr
+                        || c.key.sess_len != sess_len
+                        || c.key.snap_sess_len != snap_sess_len
+                        || c.key.selected_cid != sel_id
+                        || c.key.session_filter != self.session_filter
+                });
             if need_rebuild {
+                let detail_key = SessionDetailKey {
+                    data_gen: self.data_gen,
+                    sess_ptr,
+                    sess_len,
+                    snap_sess_len,
+                    selected_cid: sel_id.to_string(),
+                    session_filter: self.session_filter.clone(),
+                };
                 let raw_s = if is_oos {
                     &self.pinned_out_of_scope[sess_idx]
                 } else {
-                    &self.cached_sessions[sess_idx]
+                    &active_sessions[sess_idx]
                 };
                 let sliced_override = if !is_oos {
                     self.slicing_filter().and_then(|f| slice_session(raw_s, f))
@@ -7348,7 +7906,7 @@ impl DashboardView {
                     None
                 };
                 let eff = sliced_override.as_ref().unwrap_or(raw_s);
-                let (sub_cnt, sub_agg) = self.count_subagents_of(&eff.conversation_id);
+                let (sub_cnt, sub_agg) = self.count_subagents_of(&eff.conversation_id, Some(snapshot));
                 let cap = classify_resume_capability(eff, &snapshot.sessions);
                 let valid_id = validate_conversation_id(&eff.conversation_id);
                 let direct_ok = cap.is_direct_resumable() && valid_id;
@@ -7401,7 +7959,7 @@ impl DashboardView {
                 if is_oos {
                     &self.pinned_out_of_scope[sess_idx]
                 } else {
-                    &self.cached_sessions[sess_idx]
+                    &active_sessions[sess_idx]
                 }
             });
 
@@ -7428,9 +7986,9 @@ impl DashboardView {
             if s.is_subagent {
                 title_prefix.push_str("[子会话] ");
             }
-            let title_str = format!("{}{}{}", title_prefix, self.format_session_title(s), slice_note);
-            let sid_short = self.format_session_id(&cid);
-            let ws_short = self.format_workspace_short(&s.workspace);
+            let title_str = format!("{}{}{}", title_prefix, self.format_session_title(Some(snapshot), s), slice_note);
+            let sid_short = self.format_session_id(Some(snapshot), &cid);
+            let ws_short = self.format_workspace_short(Some(snapshot), &s.workspace);
             let id_ws_suffix = if ws_short.is_empty() {
                 format!("#{sid_short}")
             } else {
@@ -7471,10 +8029,10 @@ impl DashboardView {
                     fmt_cost_compact(&sub_agg.cost, sub_agg.calls)
                 ));
             } else if s.is_subagent && (!s.parent_title.is_empty() || s.parent_id.is_some()) {
-                let p_disp = match s.parent_id.as_deref() {
-                    Some(pid) => self.format_parent_title(pid, &s.parent_title),
-                    None if self.privacy_mode => "父任务".to_string(),
-                    None => s.parent_title.clone(),
+                let p_disp: Cow<'_, str> = match s.parent_id.as_deref() {
+                    Some(pid) => self.format_parent_title(Some(snapshot), pid, &s.parent_title),
+                    None if self.privacy_mode => Cow::Borrowed("父任务"),
+                    None => Cow::Borrowed(&s.parent_title),
                 };
                 if !p_disp.is_empty() {
                     meta.push_str(&format!(" · 所属: {}", p_disp));
@@ -7506,8 +8064,9 @@ impl DashboardView {
                 Some(SessionFilter::Parent(pid, _))
                     if *pid == cid || s.parent_id.as_deref() == Some(pid.as_str())
             );
-            // Cheap O(1) Arc refcount clone of turns slice so we can drop `detail_cache` borrow before `&mut self` draws!
+            // Cheap O(1) Arc refcount clones of turns + tool pool so we can drop `detail_cache` borrow before `&mut self` draws!
             let turns_arc: Arc<[TurnRecord]> = Arc::clone(&s.turns);
+            let tool_pool_arc: Arc<[StrId]> = Arc::clone(&s.tool_pool);
             drop(detail_cache);
 
             // ---- Row 1 (bot_c.top + 8, h = 22): Pin + Title + #id · workspace  |  [▶ 继续] [复制命令] [目录] [···] ----
@@ -7638,7 +8197,7 @@ impl DashboardView {
 
             if sub_cnt > 0 && !already_in_parent_group {
                 let lbl = format!("+{}子 ›", sub_cnt);
-                let sub_w = (factories.measure_text_width(&lbl, &fonts.ui_small_center) + 12.0).clamp(48.0, 74.0);
+                let sub_w = (factories.measure_text_width_uncached(&lbl, &fonts.ui_small_center) + 12.0).clamp(48.0, 74.0);
                 if act_rx - sub_w > bot_c.left + 200.0 {
                     let sub_r = rect_f(act_rx - sub_w, r1_y + 1.0, sub_w, r1_h - 2.0);
                     self.draw_ghost_btn(
@@ -7667,7 +8226,7 @@ impl DashboardView {
 
             let id_left = bot_c.left + 38.0;
             let id_avail = (act_rx - id_left).max(100.0);
-            let suffix_w = (factories.measure_text_width(&id_ws_suffix, &fonts.mono_small) + 6.0).min(210.0);
+            let suffix_w = (factories.measure_text_width_uncached(&id_ws_suffix, &fonts.mono_small) + 6.0).min(210.0);
             let show_suffix = id_avail > suffix_w + 110.0;
             let title_max_w = if show_suffix {
                 (id_avail - suffix_w - 8.0).max(80.0)
@@ -7682,7 +8241,7 @@ impl DashboardView {
                 theme.text,
             );
             if show_suffix {
-                let nat_t = factories.measure_text_width(&title_str, &fonts.ui_section);
+                let nat_t = factories.measure_text_width_uncached(&title_str, &fonts.ui_section);
                 let sx_pos = id_left + nat_t.min(title_max_w) + 8.0;
                 let rem_w = (act_rx - sx_pos).max(0.0);
                 if rem_w >= 48.0 {
@@ -7719,8 +8278,8 @@ impl DashboardView {
                     let need_lbl = idx + 1 == n_turns || idx % stride == 0;
                     let lbl: Cow<'static, str> = if !need_lbl {
                         Cow::Borrowed("")
-                    } else if t.step_index >= 0 {
-                        Cow::Owned(format!("#{}", t.step_index))
+                    } else if t.step_index() >= 0 {
+                        Cow::Owned(format!("#{}", t.step_index()))
                     } else {
                         Cow::Borrowed("-")
                     };
@@ -7737,58 +8296,61 @@ impl DashboardView {
                 self.bar_unit(),
                 self.mouse_dip,
                 "无逐轮记录",
+                false,
                 |idx| {
                     let t = &turns_arc[idx];
-                    let lbl = if t.step_index >= 0 { format!("#{}", t.step_index) } else { "-".into() };
-                    let ts = t.timestamp_utc.map(|u| u.with_timezone(&Local).format("%H:%M:%S").to_string()).unwrap_or_else(|| "-".into());
-                    let prev_ts = turns_arc[..idx].iter().rev().find_map(|p| p.timestamp_utc);
-                    let gap_s = match (prev_ts, t.timestamp_utc) {
+                    let lbl = if t.step_index() >= 0 { format!("#{}", t.step_index()) } else { "-".into() };
+                    let ts = t.timestamp_utc().map(|u| u.with_timezone(&Local).format("%H:%M:%S").to_string()).unwrap_or_else(|| "-".into());
+                    let prev_ms = turns_arc[..idx].iter().rev().find_map(TurnRecord::timestamp_ms);
+                    let gap_s = match (prev_ms, t.timestamp_ms()) {
                         (Some(p), Some(cur)) => {
-                            let g = fmt_gap((cur - p).num_seconds());
+                            let g = fmt_gap((cur - p) / 1000);
                             if g.is_empty() { String::new() } else { format!(" · 隔 {}", g) }
                         }
                         _ => String::new(),
                     };
                     let is_miss = idx > 0
-                        && !t.is_checkpoint
+                        && !t.is_checkpoint()
                         && t.total_input() >= 30_000
                         && t.cache_hit_rate() < 50.0;
-                    let step_hdr = if t.is_checkpoint {
+                    let step_hdr = if t.is_checkpoint() {
                         format!("Step {} · 上下文压缩 ({}{})", lbl, ts, gap_s)
                     } else if is_miss {
                         format!("Step {} · 缓存未命中 ({}{})", lbl, ts, gap_s)
                     } else {
                         format!("Step {} ({}{})", lbl, ts, gap_s)
                     };
-                    let cost_line = if t.cost.is_fully_unpriced(1) {
+                    let cost_b = t.cost_breakdown();
+                    let cost_line = if cost_b.is_fully_unpriced(1) {
                         "费用   : - (未定价)".to_string()
                     } else {
                         format!(
                             "费用   : {} (入{} / 缓{} / 出{})",
-                            fmt_usd_precise(t.cost.total_usd()),
-                            fmt_usd_compact(t.cost.input_plus_write_usd()),
-                            fmt_usd_compact(t.cost.cache_read_usd),
-                            fmt_usd_compact(t.cost.output_usd),
+                            fmt_usd_precise(cost_b.total_usd()),
+                            fmt_usd_compact(cost_b.input_plus_write_usd()),
+                            fmt_usd_compact(cost_b.cache_read_usd),
+                            fmt_usd_compact(cost_b.output_usd),
                         )
                     };
                     let mut tip = vec![
                         step_hdr,
-                        format!("模型   : {}", t.model),
+                        format!("模型   : {}", t.model_str()),
                         cost_line,
                         format!("总Token: {}", fmt_commas(t.total_tokens())),
-                        format!("新输入 : {}", fmt_commas(t.input_tokens + t.cache_write_tokens)),
-                        format!("输出   : {}", fmt_commas(t.output_tokens)),
-                        format!("缓存读 : {} ({:.1}%)", fmt_commas(t.cache_read_tokens), t.cache_hit_rate()),
+                        format!("新输入 : {}", fmt_commas(t.input_tokens() + t.cache_write_tokens())),
+                        format!("输出   : {}", fmt_commas(t.output_tokens())),
+                        format!("缓存读 : {} ({:.1}%)", fmt_commas(t.cache_read_tokens()), t.cache_hit_rate()),
                     ];
-                    match (t.gen_secs, t.output_tps()) {
+                    match (t.gen_secs(), t.output_tps()) {
                         (Some(g), Some(v)) => tip.push(format!("总耗时 : {} ({:.0} tok/s)", fmt_duration_short(g as u64), v)),
                         (Some(g), None) => tip.push(format!("总耗时 : {}", fmt_duration_short(g as u64))),
                         (None, _) => {}
                     }
-                    if !t.tool_names.is_empty() {
-                        let shown_t: Vec<&str> = t.tool_names.iter().take(4).map(Arc::as_ref).collect();
-                        let more = if t.tool_names.len() > 4 {
-                            format!(" +{}", t.tool_names.len() - 4)
+                    let tids = turn_tool_ids_from_pool(&tool_pool_arc, t);
+                    if !tids.is_empty() {
+                        let shown_t: Vec<&str> = tids.iter().take(4).map(|id| id.as_str()).collect();
+                        let more = if tids.len() > 4 {
+                            format!(" +{}", tids.len() - 4)
                         } else {
                             String::new()
                         };
@@ -7813,6 +8375,7 @@ impl DashboardView {
 
     // ---------- Call Log Tab (one row per model call, newest first) ----------
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_calls_tab(
         &mut self,
         factories: &D2DFactories,
@@ -7820,24 +8383,25 @@ impl DashboardView {
         fonts: &DashFonts,
         theme: &Theme,
         body: D2D_RECT_F,
+        snapshot: &ScanSnapshot,
         human: bool,
     ) {
         struct CallDisp {
             key: (String, i64),
-            time: String,
+            time: FmtBuf,
             title: String,
             is_child: bool,
-            model: Arc<str>,
+            model: &'static str,
             tools: String,
             tools_col: D2D1_COLOR_F,
-            gen: String,
-            tps: String,
+            gen: FmtBuf,
+            tps: FmtBuf,
             total_tok: u64,
             fresh_in: u64,
             out: u64,
-            hit: String,
+            hit: FmtBuf,
             hit_col: D2D1_COLOR_F,
-            cost: String,
+            cost: FmtBuf,
         }
 
         let bw = body.right - body.left;
@@ -7848,10 +8412,10 @@ impl DashboardView {
         stroke_round_rect(rt, top_c, 10.0, theme.border, 1.0);
 
         let (total_rows, init_sel_idx, first_key, sum, speed_out, speed_secs) =
-            self.with_call_rows(|rows, sum, speed_out, speed_secs| {
-                let sel_idx = self.selected_call_index(rows);
+            self.with_call_rows(Some(snapshot), |rows, sum, speed_out, speed_secs| {
+                let sel_idx = self.selected_call_index(rows, Some(snapshot));
                 let first_k = if sel_idx.is_none() && !rows.is_empty() {
-                    Some(self.call_key(&rows[0]))
+                    Some(self.call_key(&rows[0], Some(snapshot)))
                 } else {
                     None
                 };
@@ -7871,26 +8435,20 @@ impl DashboardView {
 
         // ---- Header: title, count/cost summary, session chip, search, sort toggles ----
         draw_text(rt, "调用记录", &fonts.ui_section, rect_f(top_c.left + 16.0, top_c.top + 9.0, 66.0, 20.0), theme.text);
-        let cnt_str = if total_rows == 0 {
-            "0 次".to_string()
-        } else if speed_secs > 0 {
-            format!(
-                "{} 次 · 总 {} · {} · 均速 {:.0} tok/s",
-                total_rows,
-                fmt_compact(sum.total_tokens()),
-                fmt_cost(&sum.cost, sum.calls, true),
-                speed_out as f64 / speed_secs as f64
-            )
+        let mut cnt_buf = FmtBuf::new();
+        if total_rows == 0 {
+            let _ = cnt_buf.write_str("0 次");
         } else {
-            format!(
-                "{} 次 · 总 {} · {}",
-                total_rows,
-                fmt_compact(sum.total_tokens()),
-                fmt_cost(&sum.cost, sum.calls, true)
-            )
-        };
-        let cnt_w = (factories.measure_text_width(&cnt_str, &fonts.ui_micro) + 6.0).clamp(44.0, 290.0);
-        draw_text(rt, &cnt_str, &fonts.ui_micro, rect_f(top_c.left + 80.0, top_c.top + 11.0, cnt_w, 16.0), theme.muted);
+            let _ = write!(cnt_buf, "{} 次 · 总 ", total_rows);
+            fmt_compact_buf(&mut cnt_buf, sum.total_tokens());
+            let _ = cnt_buf.write_str(" · ");
+            fmt_cost_buf(&mut cnt_buf, &sum.cost, sum.calls, true);
+            if speed_secs > 0 {
+                let _ = write!(cnt_buf, " · 均速 {:.0} tok/s", speed_out as f64 / speed_secs as f64);
+            }
+        }
+        let cnt_w = (factories.measure_text_width_uncached(cnt_buf.as_str(), &fonts.ui_micro) + 6.0).clamp(44.0, 290.0);
+        draw_text(rt, cnt_buf.as_str(), &fonts.ui_micro, rect_f(top_c.left + 80.0, top_c.top + 11.0, cnt_w, 16.0), theme.muted);
 
         let sorts = [
             (CallSort::Recent, "最新", 38.0),
@@ -7918,18 +8476,18 @@ impl DashboardView {
         let mut left_cursor = top_c.left + 84.0 + cnt_w;
         if let Some(cid) = self.call_session_filter.clone() {
             let disp = self
-                .cached_sessions
+                .active_sessions(Some(snapshot))
                 .iter()
                 .chain(self.pinned_out_of_scope.iter())
                 .find(|s| s.conversation_id == cid)
-                .map(|s| self.format_session_title(s))
-                .unwrap_or_else(|| self.format_session_id(&cid));
-            let short: String = disp.chars().take(16).collect();
-            let ell = if disp.chars().count() > 16 { "…" } else { "" };
+                .map(|s| self.format_session_title(Some(snapshot), s))
+                .unwrap_or_else(|| self.format_session_id(Some(snapshot), &cid));
+            let short = str_prefix_chars(&disp, 16);
+            let ell = if short.len() < disp.len() { "…" } else { "" };
             let chip_lbl = format!("会话: {short}{ell}  ×");
             let max_w = (sx - 8.0 - left_cursor).max(0.0);
             if max_w >= 72.0 {
-                let measured = factories.measure_text_width(&chip_lbl, &fonts.ui_small_center) + 18.0;
+                let measured = factories.measure_text_width_uncached(&chip_lbl, &fonts.ui_small_center) + 18.0;
                 let chip_w = measured.clamp(84.0, max_w.min(190.0));
                 let chip_r = rect_f(left_cursor, top_c.top + 8.0, chip_w, 22.0);
                 self.draw_ghost_btn(rt, fonts, theme, chip_r, &chip_lbl, true, ClickAction::ClearCallSessionFilter);
@@ -8001,13 +8559,16 @@ impl DashboardView {
         let avail = (rx - metrics_w - title_x - 12.0).max(160.0);
         let show_multi = self.has_non_antigravity;
 
-        let (max_model_px, disp, sel_detail) = self.with_call_rows(|rows, _, _, _| {
+        let (max_model_px, disp, sel_detail) = self.with_call_rows(Some(snapshot), |rows, _, _, _| {
             let max_model_px = rows
                 .iter()
                 .skip(scroll_rows)
                 .take(vis)
                 .map(|r| {
-                    factories.measure_text_width(&self.call_session(r).turns[r.turn_idx].model, &fonts.mono_small)
+                    factories.measure_text_width(
+                        self.call_session(r, Some(snapshot)).turns[r.turn_idx()].model_str(),
+                        &fonts.mono_small,
+                    )
                 })
                 .fold(96.0_f32, f32::max);
 
@@ -8016,19 +8577,28 @@ impl DashboardView {
                 .skip(scroll_rows)
                 .take(vis)
                 .map(|r| {
-                    let s = self.call_session(r);
-                    let t = &s.turns[r.turn_idx];
-                    let mut prefix = String::new();
-                    if s.is_subagent {
-                        prefix.push_str("↳ ");
-                    }
-                    if let Some(tag) = format_source_tag(s.source, show_multi) {
-                        prefix.push_str(&format!("[{tag}] "));
-                    }
+                    let s = self.call_session(r, Some(snapshot));
+                    let ti = r.turn_idx();
+                    let t = &s.turns[ti];
+                    let base_title = self.format_session_title(Some(snapshot), s);
+                    let src_tag = format_source_tag(s.source, show_multi);
+                    let title = if !s.is_subagent && src_tag.is_none() {
+                        base_title.into_owned()
+                    } else {
+                        let mut full = String::with_capacity(base_title.len() + 16);
+                        if s.is_subagent {
+                            full.push_str("↳ ");
+                        }
+                        if let Some(tag) = src_tag {
+                            let _ = write!(full, "[{tag}] ");
+                        }
+                        full.push_str(&base_title);
+                        full
+                    };
                     let ctx = t.total_input();
                     let rate = t.cache_hit_rate();
-                    let is_miss = r.turn_idx > 0 && !t.is_checkpoint && ctx >= 30_000 && rate < 50.0;
-                    let hit_col = if t.is_checkpoint || r.turn_idx == 0 {
+                    let is_miss = ti > 0 && !t.is_checkpoint() && ctx >= 30_000 && rate < 50.0;
+                    let hit_col = if t.is_checkpoint() || ti == 0 {
                         theme.muted
                     } else if is_miss {
                         theme.danger
@@ -8037,68 +8607,127 @@ impl DashboardView {
                     } else {
                         theme.sub
                     };
-                    let tools_col = if t.is_checkpoint {
+                    let tools_col = if t.is_checkpoint() {
                         theme.warn
-                    } else if t.tool_names.is_empty() {
+                    } else if !t.has_tools() {
                         theme.muted
                     } else {
                         theme.sub
                     };
+                    let mut time_buf = FmtBuf::new();
+                    if let Some(u) = t.timestamp_utc() {
+                        let lt = u.with_timezone(&Local);
+                        let _ = write!(
+                            time_buf,
+                            "{:02}/{:02} {:02}:{:02}:{:02}",
+                            lt.month(),
+                            lt.day(),
+                            lt.hour(),
+                            lt.minute(),
+                            lt.second()
+                        );
+                    } else {
+                        let _ = time_buf.write_str("-");
+                    }
+                    let mut gen_buf = FmtBuf::new();
+                    match t.gen_secs() {
+                        Some(g) => {
+                            let secs = g as u64;
+                            if secs < 60 {
+                                let _ = write!(gen_buf, "{secs}s");
+                            } else if secs < 3600 {
+                                let m = secs / 60;
+                                let rem = secs % 60;
+                                if rem == 0 {
+                                    let _ = write!(gen_buf, "{m}m");
+                                } else {
+                                    let _ = write!(gen_buf, "{m}m{rem}s");
+                                }
+                            } else {
+                                let h = secs / 3600;
+                                let m = (secs % 3600) / 60;
+                                if m == 0 {
+                                    let _ = write!(gen_buf, "{h}h");
+                                } else {
+                                    let _ = write!(gen_buf, "{h}h{m}m");
+                                }
+                            }
+                        }
+                        None => {
+                            let _ = gen_buf.write_str("-");
+                        }
+                    }
+                    let mut tps_buf = FmtBuf::new();
+                    match t.output_tps() {
+                        Some(v) => {
+                            let _ = write!(tps_buf, "{v:.0}");
+                        }
+                        None => {
+                            let _ = tps_buf.write_str("-");
+                        }
+                    }
+                    let mut hit_buf = FmtBuf::new();
+                    if t.is_checkpoint() {
+                        let _ = hit_buf.write_str("-");
+                    } else {
+                        let _ = write!(hit_buf, "{rate:.1}%");
+                    }
+                    let mut cost_buf = FmtBuf::new();
+                    let cost_b = t.cost_breakdown();
+                    fmt_cost_buf(&mut cost_buf, &cost_b, 1, human);
                     CallDisp {
-                        key: (s.conversation_id.clone(), t.step_index),
-                        time: t
-                            .timestamp_utc
-                            .map(|u| u.with_timezone(&Local).format("%m/%d %H:%M:%S").to_string())
-                            .unwrap_or_else(|| "-".into()),
-                        title: format!("{prefix}{}", self.format_session_title(s)),
+                        key: (s.conversation_id.clone(), t.step_index()),
+                        time: time_buf,
+                        title,
                         is_child: s.is_subagent,
-                        model: t.model.clone(),
-                        tools: Self::call_tools_label(t, 3),
+                        model: t.model_str(),
+                        tools: Self::call_tools_label(&s.tool_pool, t, 3),
                         tools_col,
-                        gen: t.gen_secs.map(|g| fmt_duration_short(g as u64)).unwrap_or_else(|| "-".into()),
-                        tps: t.output_tps().map(|v| format!("{v:.0}")).unwrap_or_else(|| "-".into()),
+                        gen: gen_buf,
+                        tps: tps_buf,
                         total_tok: t.total_tokens(),
-                        fresh_in: t.input_tokens + t.cache_write_tokens,
-                        out: t.output_tokens,
-                        hit: if t.is_checkpoint { "-".into() } else { format!("{rate:.1}%") },
+                        fresh_in: t.input_tokens() + t.cache_write_tokens(),
+                        out: t.output_tokens(),
+                        hit: hit_buf,
                         hit_col,
-                        cost: fmt_cost(&t.cost, 1, human),
+                        cost: cost_buf,
                     }
                 })
                 .collect();
 
             let sel_detail = sel_idx.and_then(|i| rows.get(i)).map(|r| {
-                let s = self.call_session(r);
-                let t = &s.turns[r.turn_idx];
+                let s = self.call_session(r, Some(snapshot));
+                let t = &s.turns[r.turn_idx()];
                 let time = t
-                    .timestamp_utc
+                    .timestamp_utc()
                     .map(|u| u.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
                     .unwrap_or_else(|| "-".into());
-                let kind = if t.is_checkpoint { " · 上下文压缩" } else { "" };
+                let kind = if t.is_checkpoint() { " · 上下文压缩" } else { "" };
                 let src_prefix = format_source_tag(s.source, show_multi)
                     .map(|tag| format!("[{tag}] "))
                     .unwrap_or_default();
-                let hdr = format!("调用详情 · {src_prefix}{} · Step #{}{}", self.format_session_title(s), t.step_index, kind);
-                let cost = if t.cost.is_fully_unpriced(1) {
+                let hdr = format!("调用详情 · {src_prefix}{} · Step #{}{}", self.format_session_title(Some(snapshot), s), t.step_index(), kind);
+                let cost_b = t.cost_breakdown();
+                let cost = if cost_b.is_fully_unpriced(1) {
                     "费用 - (未定价)".to_string()
                 } else {
                     format!(
                         "费用 {} (入{} / 缓{} / 出{})",
-                        fmt_usd_precise(t.cost.total_usd()),
-                        fmt_usd_compact(t.cost.input_plus_write_usd()),
-                        fmt_usd_compact(t.cost.cache_read_usd),
-                        fmt_usd_compact(t.cost.output_usd),
+                        fmt_usd_precise(cost_b.total_usd()),
+                        fmt_usd_compact(cost_b.input_plus_write_usd()),
+                        fmt_usd_compact(cost_b.cache_read_usd),
+                        fmt_usd_compact(cost_b.output_usd),
                     )
                 };
-                let mut line_cost = format!("{} · {} · {}", time, t.model, cost);
-                match (t.gen_secs, t.output_tps()) {
+                let mut line_cost = format!("{} · {} · {}", time, t.model_str(), cost);
+                match (t.gen_secs(), t.output_tps()) {
                     (Some(g), Some(v)) => {
                         line_cost.push_str(&format!(" · 总耗时 {} · {:.0} tok/s", fmt_duration_short(g as u64), v))
                     }
                     (Some(g), None) => line_cost.push_str(&format!(" · 总耗时 {}", fmt_duration_short(g as u64))),
                     (None, _) => {}
                 }
-                if let Some(g) = r.gap_secs.map(fmt_gap).filter(|g| !g.is_empty()) {
+                if let Some(g) = r.gap_secs().map(fmt_gap).filter(|g| !g.is_empty()) {
                     line_cost.push_str(&format!(" · 距上一步 {g}"));
                 }
                 if let Some(th) = format_turn_thinking(t) {
@@ -8107,22 +8736,22 @@ impl DashboardView {
                 let mut line_tok = format!(
                     "总 Token {} · 新输入 {} · 输出 {} · 缓存读 {} ({:.1}%)",
                     fmt_commas(t.total_tokens()),
-                    fmt_commas(t.input_tokens),
-                    fmt_commas(t.output_tokens),
-                    fmt_commas(t.cache_read_tokens),
+                    fmt_commas(t.input_tokens()),
+                    fmt_commas(t.output_tokens()),
+                    fmt_commas(t.cache_read_tokens()),
                     t.cache_hit_rate(),
                 );
-                if t.cache_write_tokens > 0 {
-                    line_tok.push_str(&format!(" · 缓存写 {}", fmt_commas(t.cache_write_tokens)));
+                if t.cache_write_tokens() > 0 {
+                    line_tok.push_str(&format!(" · 缓存写 {}", fmt_commas(t.cache_write_tokens())));
                 }
-                let ws = self.format_workspace_short(&s.workspace);
+                let ws = self.format_workspace_short(Some(snapshot), &s.workspace);
                 if !ws.is_empty() {
                     line_tok.push_str(&format!(" · {ws}"));
                 }
-                let line_tools = if t.tool_names.is_empty() {
-                    if t.is_checkpoint { "工具   : 无（上下文压缩步骤）".to_string() } else { "工具   : 无（纯回复 / 思考）".to_string() }
+                let line_tools = if !t.has_tools() {
+                    if t.is_checkpoint() { "工具   : 无（上下文压缩步骤）".to_string() } else { "工具   : 无（纯回复 / 思考）".to_string() }
                 } else {
-                    format!("工具({}): {}", t.tool_names.len(), Self::call_tools_label(t, usize::MAX))
+                    format!("工具({}): {}", t.tool_count(), Self::call_tools_label(&s.tool_pool, t, usize::MAX))
                 };
                 (s.conversation_id.clone(), hdr, line_cost, line_tok, line_tools)
             });
@@ -8162,6 +8791,7 @@ impl DashboardView {
                 theme.muted,
             );
         } else {
+            let mut num_buf = FmtBuf::new();
             for (vi, d) in disp.into_iter().enumerate() {
                 let ry = list_y + vi as f32 * row_h;
                 let rr = rect_f(rr_l, ry, rr_w, row_h - 2.0);
@@ -8174,7 +8804,7 @@ impl DashboardView {
                 } else if hov {
                     fill_round_rect(rt, rr, 6.0, with_alpha(theme.text, 0.04));
                 }
-                draw_text(rt, &d.time, &fonts.mono_small, rect_f(time_x, ry, 100.0, cell_h), theme.sub);
+                draw_text(rt, d.time.as_str(), &fonts.mono_small, rect_f(time_x, ry, 100.0, cell_h), theme.sub);
                 draw_text(
                     rt,
                     &d.title,
@@ -8184,22 +8814,28 @@ impl DashboardView {
                 );
                 draw_text(rt, &d.model, &fonts.mono_small, rect_f(model_x, ry, model_w, cell_h), theme.muted);
                 draw_text(rt, &d.tools, &fonts.mono_small, rect_f(tools_x, ry, tools_w, cell_h), d.tools_col);
-                draw_text(rt, &d.gen, &fonts.mono_small_right, mrect(0, ry, cell_h), theme.muted);
-                draw_text(rt, &d.tps, &fonts.mono_small_right, mrect(1, ry, cell_h), theme.sub);
+                draw_text(rt, d.gen.as_str(), &fonts.mono_small_right, mrect(0, ry, cell_h), theme.muted);
+                draw_text(rt, d.tps.as_str(), &fonts.mono_small_right, mrect(1, ry, cell_h), theme.sub);
+                num_buf.clear();
+                fmt_num_buf(&mut num_buf, d.total_tok, human);
                 draw_text(
                     rt,
-                    &fmt_num(d.total_tok, human),
+                    num_buf.as_str(),
                     if self.cost_mode { &fonts.mono_small_right } else { &fonts.mono_med_right },
                     mrect(2, ry, cell_h),
                     if self.cost_mode { theme.sub } else { theme.text },
                 );
                 let driver_col = if self.cost_mode { theme.sub } else { theme.text };
-                draw_text(rt, &fmt_num(d.fresh_in, human), &fonts.mono_small_right, mrect(3, ry, cell_h), driver_col);
-                draw_text(rt, &fmt_num(d.out, human), &fonts.mono_small_right, mrect(4, ry, cell_h), driver_col);
-                draw_text(rt, &d.hit, &fonts.mono_small_right, mrect(5, ry, cell_h), d.hit_col);
+                num_buf.clear();
+                fmt_num_buf(&mut num_buf, d.fresh_in, human);
+                draw_text(rt, num_buf.as_str(), &fonts.mono_small_right, mrect(3, ry, cell_h), driver_col);
+                num_buf.clear();
+                fmt_num_buf(&mut num_buf, d.out, human);
+                draw_text(rt, num_buf.as_str(), &fonts.mono_small_right, mrect(4, ry, cell_h), driver_col);
+                draw_text(rt, d.hit.as_str(), &fonts.mono_small_right, mrect(5, ry, cell_h), d.hit_col);
                 draw_text(
                     rt,
-                    &d.cost,
+                    d.cost.as_str(),
                     if self.cost_mode { &fonts.mono_med_right } else { &fonts.mono_small_right },
                     mrect(6, ry, cell_h),
                     if self.cost_mode { theme.text } else { theme.output },
@@ -8210,13 +8846,19 @@ impl DashboardView {
                 });
             }
 
-            if self.max_scroll > 0 {
-                let track_h = (top_c.bottom - 10.0 - list_y).max(20.0);
-                let thumb_h = ((vis as f32 / total_rows as f32) * track_h).clamp(24.0, track_h);
-                let ratio = scroll_rows as f32 / self.max_scroll as f32;
-                let thumb_y = list_y + ratio * (track_h - thumb_h);
-                fill_round_rect(rt, rect_f(top_c.right - 7.0, thumb_y, 3.0, thumb_h), 1.5, theme.muted);
-            }
+            self.scrollbar = draw_vertical_scrollbar(
+                rt,
+                theme,
+                top_c.right,
+                list_y,
+                top_c.bottom - 10.0,
+                vis,
+                total_rows,
+                scroll_rows,
+                self.max_scroll,
+                self.mouse_dip,
+                self.scrollbar_drag_grab_y.is_some(),
+            );
         }
 
         // ---- Bottom: selected call detail ----
@@ -8440,6 +9082,7 @@ impl DashboardView {
     ) where
         F: FnMut(usize, &mut Vec<String>) -> Option<ClickAction>,
     {
+        let sb_dragging = self.scrollbar_drag_grab_y.is_some();
         Self::draw_table_virtual_state(
             rt,
             fonts,
@@ -8451,6 +9094,8 @@ impl DashboardView {
             selected_row,
             &mut self.scroll_rows,
             &mut self.max_scroll,
+            &mut self.scrollbar,
+            sb_dragging,
             &mut self.hit_boxes,
             self.mouse_dip,
             self.cost_mode,
@@ -8470,6 +9115,8 @@ impl DashboardView {
         selected_row: Option<usize>,
         scroll_rows: &mut usize,
         max_scroll: &mut usize,
+        scrollbar_out: &mut Option<ScrollbarGeom>,
+        scrollbar_dragging: bool,
         hit_boxes: &mut Vec<HitBox>,
         mouse_dip: Option<(f32, f32)>,
         cost_mode: bool,
@@ -8612,13 +9259,19 @@ impl DashboardView {
             }
         }
 
-        if *max_scroll > 0 {
-            let track_h = (bounds.bottom - 8.0 - body_top).max(20.0);
-            let thumb_h = ((vis_rows as f32 / total_rows as f32) * track_h).clamp(24.0, track_h);
-            let ratio = *scroll_rows as f32 / *max_scroll as f32;
-            let thumb_y = body_top + ratio * (track_h - thumb_h);
-            fill_round_rect(rt, rect_f(bounds.right - 7.0, thumb_y, 3.0, thumb_h), 1.5, theme.muted);
-        }
+        *scrollbar_out = draw_vertical_scrollbar(
+            rt,
+            theme,
+            bounds.right,
+            body_top,
+            bounds.bottom - 8.0,
+            vis_rows,
+            total_rows,
+            *scroll_rows,
+            *max_scroll,
+            mouse_dip,
+            scrollbar_dragging,
+        );
     }
 }
 
@@ -8626,32 +9279,33 @@ impl DashboardView {
 mod tests {
     use super::*;
     use crate::pricing::CostBreakdown;
-    use crate::stats::TurnRecord;
+    use crate::stats::{intern_str_id, push_tools_into_pool, TurnRecord};
     use std::collections::BTreeSet;
 
     fn make_session(id: &str, ws: &str, model: &str, ts_ymd: (i32, u32, u32), calls: u64) -> SessionInfo {
         let ts = Utc.with_ymd_and_hms(ts_ymd.0, ts_ymd.1, ts_ymd.2, 10, 0, 0).single();
         let mut counts = TokenCounts::default();
         let mut turns = Vec::new();
-        let model_arc: Arc<str> = Arc::from(model);
+        let model_id = intern_str_id(model);
         for i in 0..calls {
             counts.add_call(1000, 9000, 0, 500);
-            turns.push(TurnRecord {
-                step_index: i as i64,
-                timestamp_utc: ts,
-                model: Arc::clone(&model_arc),
-                is_checkpoint: false,
-                input_tokens: 1000,
-                cache_read_tokens: 9000,
-                cache_write_tokens: 0,
-                cache_write_1h_tokens: 0,
-                output_tokens: 500,
-                reasoning_tokens: 0,
-                tool_names: Box::new([]),
-                thinking_chars: 0,
-                gen_secs: None,
-                cost: CostBreakdown::default(),
-            });
+            turns.push(TurnRecord::new(
+                i as i64,
+                ts,
+                model_id,
+                false,
+                1000,
+                9000,
+                0,
+                0,
+                500,
+                0,
+                0,
+                0,
+                0,
+                None,
+                CostBreakdown::default(),
+            ));
         }
         let mut models = BTreeSet::new();
         models.insert(model.to_string());
@@ -8667,6 +9321,7 @@ mod tests {
             parent_id: None,
             parent_title: String::new(),
             turns: Arc::from(turns),
+            tool_pool: Arc::from([]),
             counts,
             models,
             first_time: ts.map(|u| u.with_timezone(&Local)),
@@ -8687,8 +9342,14 @@ mod tests {
         s.recompute_summary();
     }
 
-    fn tools_box(names: &[&str]) -> Box<[Arc<str>]> {
-        names.iter().map(|s| Arc::from(*s)).collect::<Vec<_>>().into_boxed_slice()
+    fn set_turn_tools(s: &mut SessionInfo, turn_idx: usize, names: &[&str]) {
+        let mut pool = s.tool_pool.to_vec();
+        let ids: Vec<StrId> = names.iter().map(|n| intern_str_id(n)).collect();
+        let (start, len) = push_tools_into_pool(&mut pool, &ids);
+        s.tool_pool = Arc::from(pool);
+        mutate_turns(s, |turns| {
+            turns[turn_idx].set_tool_span(start, len);
+        });
     }
 
     #[test]
@@ -8705,10 +9366,10 @@ mod tests {
         view.active_tab = Tab::Sessions;
         view.cached_sessions = vec![s1, s2];
         view.selected_session = Some("s1".into());
-        assert!(view.step_session(1));
+        assert!(view.step_session(1, None));
         assert_eq!(view.selected_session.as_deref(), Some("s2"));
-        assert!(!view.step_session(1)); // clamped at end
-        assert!(view.step_session(-1));
+        assert!(!view.step_session(1, None)); // clamped at end
+        assert!(view.step_session(-1, None));
         assert_eq!(view.selected_session.as_deref(), Some("s1"));
     }
 
@@ -8724,26 +9385,26 @@ mod tests {
         view.cached_sessions = vec![parent, child];
 
         // Grouped mode rolls child into parent (1 row, 5 calls total, subagent_count=1)
-        let grouped = view.display_sessions(true);
+        let grouped = view.display_sessions(None, true);
         assert_eq!(grouped.len(), 1);
-        assert_eq!(view.row_session(&grouped[0]).conversation_id, "p1");
+        assert_eq!(view.row_session(&grouped[0], None).conversation_id, "p1");
         assert_eq!(grouped[0].subagent_count, 1);
         assert_eq!(grouped[0].counts.calls, 5);
 
         // Filtering by subagent-only model reveals the matching subagent directly
         view.session_filter = Some(SessionFilter::Model("gemini-4-hydrogen-tiered-xhigh".into()));
-        let by_model = view.display_sessions(true);
+        let by_model = view.display_sessions(None, true);
         assert_eq!(by_model.len(), 1);
-        assert_eq!(view.row_session(&by_model[0]).conversation_id, "c1");
+        assert_eq!(view.row_session(&by_model[0], None).conversation_id, "c1");
         assert!(by_model[0].is_child_row);
 
         // Parent drill-down expands parent first, then its subagent
         view.session_filter = Some(SessionFilter::Parent("p1".into(), "p1".into()));
-        let expanded = view.display_sessions(true);
+        let expanded = view.display_sessions(None, true);
         assert_eq!(expanded.len(), 2);
-        assert_eq!(view.row_session(&expanded[0]).conversation_id, "p1");
+        assert_eq!(view.row_session(&expanded[0], None).conversation_id, "p1");
         assert!(!expanded[0].is_child_row);
-        assert_eq!(view.row_session(&expanded[1]).conversation_id, "c1");
+        assert_eq!(view.row_session(&expanded[1], None).conversation_id, "c1");
         assert!(expanded[1].is_child_row);
     }
 
@@ -8753,9 +9414,9 @@ mod tests {
         let mut s = make_session("mix", "C:/Users/a/agent-home", "gemini-4-neon-xhigh", (2026, 11, 22), 5);
         mutate_turns(&mut s, |turns| {
             for t in turns.iter_mut().skip(3) {
-                t.model = Arc::from("claude-opus-5-5");
-                t.output_tokens = 2_000;
-                t.timestamp_utc = Utc.with_ymd_and_hms(2026, 11, 21, 10, 0, 0).single();
+                t.set_model(intern_str_id("claude-opus-5-5"));
+                t.set_output_tokens(2_000);
+                t.set_timestamp_utc(Utc.with_ymd_and_hms(2026, 11, 21, 10, 0, 0).single());
             }
         });
         s.models.insert("claude-opus-5-5".into());
@@ -8764,24 +9425,24 @@ mod tests {
         view.selected_session = Some("mix".into());
 
         view.session_filter = Some(SessionFilter::Model("claude-opus-5-5".into()));
-        let rows = view.display_sessions(true);
+        let rows = view.display_sessions(None, true);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].counts.calls, 2);
         assert_eq!(rows[0].counts.output_tokens, 4_000);
         assert_eq!(rows[0].primary_model.as_ref(), "claude-opus-5-5");
-        let detail = view.session_for_detail("mix").unwrap();
+        let detail = view.session_for_detail("mix", None).unwrap();
         assert_eq!(detail.turns.len(), 2);
-        assert!(view.export_sessions_csv().contains(",2,"));
+        assert!(view.export_sessions_csv(None).contains(",2,"));
 
         view.session_filter = Some(SessionFilter::Date("2026-11-22".into()));
-        let rows = view.display_sessions(true);
+        let rows = view.display_sessions(None, true);
         assert_eq!(rows[0].counts.calls, 3);
         assert_eq!(rows[0].primary_model.as_ref(), "gemini-4-neon-xhigh");
 
         // Whole-session filters keep every turn
         view.session_filter = Some(SessionFilter::Workspace("C:/Users/a/agent-home".into()));
-        assert_eq!(view.display_sessions(true)[0].counts.calls, 5);
-        assert_eq!(view.session_for_detail("mix").unwrap().turns.len(), 5);
+        assert_eq!(view.display_sessions(None, true)[0].counts.calls, 5);
+        assert_eq!(view.session_for_detail("mix", None).unwrap().turns.len(), 5);
     }
 
     #[test]
@@ -8808,9 +9469,9 @@ mod tests {
             2,
         );
         s1.title = "机密支付网关排查".into();
+        set_turn_tools(&mut s1, 0, &["read_file", "run_command"]);
         mutate_turns(&mut s1, |turns| {
-            turns[0].tool_names = tools_box(&["read_file", "run_command"]);
-            turns[0].thinking_chars = 420;
+            turns[0].set_thinking_chars(420);
         });
 
         let mut s2 = make_session(
@@ -8833,18 +9494,18 @@ mod tests {
 
         // Under privacy_mode, raw secret title/workspace cannot be queried (no oracle leak)
         view.search_query = "机密支付".into();
-        assert_eq!(view.display_sessions(true).len(), 0);
+        assert_eq!(view.display_sessions(None, true).len(), 0);
         view.search_query = "secret-client".into();
-        assert_eq!(view.display_sessions(true).len(), 0);
+        assert_eq!(view.display_sessions(None, true).len(), 0);
         // Redacted label, model name, and tool name still match cleanly
         view.search_query = "run_command".into();
-        assert_eq!(view.display_sessions(true).len(), 1);
+        assert_eq!(view.display_sessions(None, true).len(), 1);
         view.search_query = "项目 A".into();
-        assert_eq!(view.display_sessions(true).len(), 1);
+        assert_eq!(view.display_sessions(None, true).len(), 1);
         view.search_query.clear();
 
         // CSV & JSON exports under privacy_mode must never leak raw title, UUID, or username
-        let csv = view.export_sessions_csv();
+        let csv = view.export_sessions_csv(None);
         assert!(csv.starts_with('\u{FEFF}'));
         assert!(csv.contains("S-001"));
         assert!(csv.contains("项目 A"));
@@ -8894,7 +9555,7 @@ mod tests {
         // Turning off privacy_mode allows searching raw titles again
         view.privacy_mode = false;
         view.search_query = "机密支付".into();
-        assert_eq!(view.display_sessions(true).len(), 1);
+        assert_eq!(view.display_sessions(None, true).len(), 1);
     }
 
     #[test]
@@ -8903,11 +9564,11 @@ mod tests {
         s1.title = "机密支付网关排查".into();
         mutate_turns(&mut s1, |turns| {
             for (i, t) in turns.iter_mut().enumerate() {
-                t.timestamp_utc = Utc.with_ymd_and_hms(2026, 11, 22, 10, 0, (i as u32) * 20).single();
+                t.set_timestamp_utc(Utc.with_ymd_and_hms(2026, 11, 22, 10, 0, (i as u32) * 20).single());
             }
-            turns[1].tool_names = tools_box(&["run_command", "read_file"]);
-            turns[2].output_tokens = 9_000;
+            turns[2].set_output_tokens(9_000);
         });
+        set_turn_tools(&mut s1, 1, &["run_command", "read_file"]);
         let mut s2 = make_session("public-uuid-2222", "C:/Users/alice/notes", "claude-opus-5-5", (2026, 11, 21), 1);
         s2.title = "普通周报整理".into();
 
@@ -8920,39 +9581,39 @@ mod tests {
         view.active_tab = Tab::Calls;
 
         // Newest first across sessions; gap measured within the same session only
-        let rows = view.call_rows();
+        let rows = view.call_rows(None);
         assert_eq!(rows.len(), 4);
-        assert_eq!(view.call_key(&rows[0]), ("secret-uuid-1111".to_string(), 2));
-        assert_eq!(rows[0].gap_secs, Some(20));
-        assert_eq!(view.call_key(&rows[3]).0, "public-uuid-2222");
-        assert_eq!(rows[3].gap_secs, None);
+        assert_eq!(view.call_key(&rows[0], None), ("secret-uuid-1111".to_string(), 2));
+        assert_eq!(rows[0].gap_secs(), Some(20));
+        assert_eq!(view.call_key(&rows[3], None).0, "public-uuid-2222");
+        assert_eq!(rows[3].gap_secs(), None);
 
         // Total & Output sorts surface the heavy step; search matches per-call tool names
         view.call_sort = CallSort::Total;
-        assert_eq!(view.call_key(&view.call_rows()[0]), ("secret-uuid-1111".to_string(), 2));
+        assert_eq!(view.call_key(&view.call_rows(None)[0], None), ("secret-uuid-1111".to_string(), 2));
         view.call_sort = CallSort::Output;
-        assert_eq!(view.call_key(&view.call_rows()[0]), ("secret-uuid-1111".to_string(), 2));
+        assert_eq!(view.call_key(&view.call_rows(None)[0], None), ("secret-uuid-1111".to_string(), 2));
         view.call_sort = CallSort::Recent;
         view.search_query = "run_command".into();
-        let hits = view.call_rows();
+        let hits = view.call_rows(None);
         assert_eq!(hits.len(), 1);
-        assert_eq!(view.call_key(&hits[0]), ("secret-uuid-1111".to_string(), 1));
+        assert_eq!(view.call_key(&hits[0], None), ("secret-uuid-1111".to_string(), 1));
         view.search_query.clear();
 
         // Keyboard stepping and single-session drill-down
         view.selected_call = None;
-        assert!(view.step_call(1));
+        assert!(view.step_call(1, None));
         assert_eq!(view.selected_call, Some(("secret-uuid-1111".to_string(), 1)));
         view.call_session_filter = Some("public-uuid-2222".into());
-        assert_eq!(view.call_rows().len(), 1);
+        assert_eq!(view.call_rows(None).len(), 1);
         view.call_session_filter = None;
 
         // Privacy mode: raw titles are not searchable and never exported
         view.privacy_mode = true;
         view.search_query = "机密支付".into();
-        assert!(view.call_rows().is_empty());
+        assert!(view.call_rows(None).is_empty());
         view.search_query.clear();
-        let csv = view.export_calls_csv();
+        let csv = view.export_calls_csv(None);
         assert!(csv.starts_with("\u{FEFF}time,session_id"));
         assert!(csv.lines().next().unwrap().contains(",total_tokens,context_tokens,"));
         assert_eq!(csv.lines().count(), 5);
@@ -8963,16 +9624,22 @@ mod tests {
         assert!(!csv.contains("alice"));
 
         let s = &view.cached_sessions[0];
-        let clip = view.format_call_detail_clipboard(s, &s.turns[1], Some(20));
+        let clip = view.format_call_detail_clipboard(None, s, &s.turns[1], Some(20));
         assert!(clip.contains("Step #1"));
         assert!(clip.contains("总 Token: 10,500"));
         assert!(clip.contains("run_command, read_file"));
         assert!(!clip.contains("机密支付"));
 
-        let mut t = view.cached_sessions[0].turns[1].clone();
-        t.tool_names = tools_box(&["edit_file", "edit_file", "read_file", "edit_file"]);
-        assert_eq!(DashboardView::call_tools_label(&t, 3), "edit_file×3, read_file");
-        assert_eq!(DashboardView::call_tools_label(&t, 1), "edit_file×3 +1");
+        let mut t = view.cached_sessions[0].turns[1];
+        let mut pool = Vec::new();
+        let ids: Vec<StrId> = ["edit_file", "edit_file", "read_file", "edit_file"]
+            .iter()
+            .map(|n| intern_str_id(n))
+            .collect();
+        let (st, ln) = push_tools_into_pool(&mut pool, &ids);
+        t.set_tool_span(st, ln);
+        assert_eq!(DashboardView::call_tools_label(&pool, &t, 3), "edit_file×3, read_file");
+        assert_eq!(DashboardView::call_tools_label(&pool, &t, 1), "edit_file×3 +1");
     }
 
     #[test]
@@ -9046,7 +9713,7 @@ mod tests {
         view.cached_agg.by_model.insert("(上下文压缩)".into(), cp);
 
         for sort in [ModelSort::TotalDesc, ModelSort::CostDesc, ModelSort::HitRateAsc, ModelSort::HitRateDesc] {
-            let (pri, sec) = view.ordered_models(sort);
+            let (pri, sec) = view.ordered_models(None, sort);
             assert_eq!(pri.len(), 2);
             assert_eq!(sec.len(), 1);
             assert_eq!(sec[0].0, "(上下文压缩)");
@@ -9147,7 +9814,7 @@ mod tests {
         // Clipboard output under privacy mode strips title, UUID, workspace, username while preserving model/tokens/cost
         let mut view = DashboardView::new(false, DateScope::All, false, true, true);
         view.set_redactor_for_test(redactor);
-        let clip_redacted = view.format_session_detail_clipboard(&parent);
+        let clip_redacted = view.format_session_detail_clipboard(None, &parent);
         assert!(clip_redacted.contains("会话 #1"));
         assert!(clip_redacted.contains("S-001"));
         assert!(clip_redacted.contains("项目: 项目 A"));
@@ -9160,10 +9827,10 @@ mod tests {
         // Toggling privacy mode off restores real details and marks prefs dirty
         let mut human = true;
         let mut light = false;
-        let (_, prefs_changed) = view.apply_action(HWND::default(), ClickAction::TogglePrivacyMode, &mut human, &mut light);
+        let (_, prefs_changed) = view.apply_action(HWND::default(), ClickAction::TogglePrivacyMode, None, &mut human, &mut light);
         assert!(prefs_changed);
         assert!(!view.privacy_mode);
-        let clip_raw = view.format_session_detail_clipboard(&parent);
+        let clip_raw = view.format_session_detail_clipboard(None, &parent);
         assert!(clip_raw.contains("SecretProject"));
         assert!(clip_raw.contains("a1b2c3d4"));
         assert!(clip_raw.contains("secret-client"));
@@ -9266,17 +9933,17 @@ mod tests {
         assert_eq!(view.pinned_out_of_scope.len(), 1);
 
         // 2) Sessions tab list shows pinned session FIRST, followed by in-scope session; unpinned old stays excluded
-        let tab_rows = view.display_sessions_for_tab();
+        let tab_rows = view.display_sessions_for_tab(Some(&snap));
         assert_eq!(tab_rows.len(), 2);
-        assert_eq!(view.row_session(&tab_rows[0]).conversation_id, "old-pinned-0002");
+        assert_eq!(view.row_session(&tab_rows[0], Some(&snap)).conversation_id, "old-pinned-0002");
         assert!(tab_rows[0].is_pinned);
         assert!(tab_rows[0].out_of_scope);
-        assert_eq!(view.row_session(&tab_rows[1]).conversation_id, "today-sess-0001");
+        assert_eq!(view.row_session(&tab_rows[1], Some(&snap)).conversation_id, "today-sess-0001");
         assert!(!tab_rows[1].is_pinned);
         assert!(!tab_rows[1].out_of_scope);
 
         // 3) Exports exclude out-of-scope pinned rows so totals match overview exactly
-        let csv = view.export_sessions_csv();
+        let csv = view.export_sessions_csv(Some(&snap));
         assert!(csv.contains("today-se"));
         assert!(!csv.contains("old-pinn"));
         let json_out = view.export_snapshot_json(&snap);
@@ -9285,10 +9952,10 @@ mod tests {
 
         // 4) Redactor covers out-of-scope pinned session (never `S-???` / `项目 ?`)
         view.privacy_mode = true;
-        let red_id = view.format_session_id("old-pinned-0002");
-        let red_title = view.format_session_title(&s_old_pinned);
-        let red_ws = view.format_workspace_label(&s_old_pinned.workspace);
-        assert_ne!(red_id, "S-???");
+        let red_id = view.format_session_id(Some(&snap), "old-pinned-0002");
+        let red_title = view.format_session_title(Some(&snap), &s_old_pinned);
+        let red_ws = view.format_workspace_label(Some(&snap), &s_old_pinned.workspace);
+        assert_ne!(red_id.as_ref(), "S-???");
         assert!(red_id.starts_with("S-"));
         assert!(red_title.starts_with("会话 #"));
         assert!(!red_ws.contains('?'));
@@ -9296,18 +9963,18 @@ mod tests {
         view.privacy_mode = false;
 
         // 5) session_for_detail, step_session, and ShowSessionCalls / call_rows all work on out-of-scope pin
-        assert!(view.session_for_detail("old-pinned-0002").is_some());
+        assert!(view.session_for_detail("old-pinned-0002", Some(&snap)).is_some());
         view.selected_session = Some("old-pinned-0002".into());
-        assert!(view.step_session(1));
+        assert!(view.step_session(1, Some(&snap)));
         assert_eq!(view.selected_session.as_deref(), Some("today-sess-0001"));
-        assert!(view.step_session(-1));
+        assert!(view.step_session(-1, Some(&snap)));
         assert_eq!(view.selected_session.as_deref(), Some("old-pinned-0002"));
 
         // Default unfiltered call_rows only includes in-scope calls (2)
-        assert_eq!(view.call_rows().len(), 2);
+        assert_eq!(view.call_rows(Some(&snap)).len(), 2);
         // Drilling into the out-of-scope pinned session's calls reveals its 4 turns
         view.call_session_filter = Some("old-pinned-0002".into());
-        assert_eq!(view.call_rows().len(), 4);
+        assert_eq!(view.call_rows(Some(&snap)).len(), 4);
 
         // 6) Dangling/pruned pinned ID in session_meta must NOT inflate pinned_ids count
         let mut snap_dangling = snap.clone();
@@ -9328,6 +9995,7 @@ mod tests {
         let _ = view.apply_action(
             HWND::default(),
             ClickAction::InspectSession("today-sess-0001".into()),
+            Some(&snap_dangling),
             &mut human,
             &mut light,
         );
@@ -9338,6 +10006,7 @@ mod tests {
         let _ = view.apply_action(
             HWND::default(),
             ClickAction::FilterSessions(SessionFilter::Model("gemini-4-neon-xhigh".into())),
+            Some(&snap_dangling),
             &mut human,
             &mut light,
         );
@@ -9346,10 +10015,10 @@ mod tests {
 
         // First ClearSessionFilter clears session_filter; second clears pinned_only
         view.pinned_only = true;
-        let _ = view.apply_action(HWND::default(), ClickAction::ClearSessionFilter, &mut human, &mut light);
+        let _ = view.apply_action(HWND::default(), ClickAction::ClearSessionFilter, Some(&snap_dangling), &mut human, &mut light);
         assert!(view.session_filter.is_none());
         assert!(view.pinned_only);
-        let _ = view.apply_action(HWND::default(), ClickAction::ClearSessionFilter, &mut human, &mut light);
+        let _ = view.apply_action(HWND::default(), ClickAction::ClearSessionFilter, Some(&snap_dangling), &mut human, &mut light);
         assert!(!view.pinned_only);
     }
 
@@ -9541,6 +10210,7 @@ mod tests {
         let (_, prefs_changed_today) = view.apply_action(
             HWND::default(),
             ClickAction::FilterSessions(SessionFilter::Date(today_str.clone())),
+            Some(&snap),
             &mut human,
             &mut light,
         );
@@ -9552,6 +10222,7 @@ mod tests {
         let (_, prefs_changed_old) = view.apply_action(
             HWND::default(),
             ClickAction::FilterSessions(SessionFilter::Date(old_day_str.clone())),
+            Some(&snap),
             &mut human,
             &mut light,
         );
@@ -9559,9 +10230,11 @@ mod tests {
         assert_eq!(view.scope, DateScope::All);
         assert!(view.dirty_filter);
         view.ensure_filtered(&snap);
-        let rows = view.display_sessions_for_tab();
+        assert!(view.borrowing_all_scope);
+        assert!(view.cached_sessions.is_empty());
+        let rows = view.display_sessions_for_tab(Some(&snap));
         assert_eq!(rows.len(), 1);
-        assert_eq!(view.row_session(&rows[0]).conversation_id, "secret-hist-0002");
+        assert_eq!(view.row_session(&rows[0], Some(&snap)).conversation_id, "secret-hist-0002");
         assert_eq!(view.selected_session.as_deref(), Some("secret-hist-0002"));
 
         // Drilling into an older ISO week from Today also expands to All and returns full week sessions
@@ -9572,15 +10245,16 @@ mod tests {
         let (_, prefs_changed_wk) = view.apply_action(
             HWND::default(),
             ClickAction::FilterSessions(SessionFilter::Week(old_week_str)),
+            Some(&snap),
             &mut human,
             &mut light,
         );
         assert!(!prefs_changed_wk);
         assert_eq!(view.scope, DateScope::All);
         view.ensure_filtered(&snap);
-        let wk_rows = view.display_sessions_for_tab();
+        let wk_rows = view.display_sessions_for_tab(Some(&snap));
         assert_eq!(wk_rows.len(), 1);
-        assert_eq!(view.row_session(&wk_rows[0]).conversation_id, "secret-hist-0002");
+        assert_eq!(view.row_session(&wk_rows[0], Some(&snap)).conversation_id, "secret-hist-0002");
     }
 
     #[test]
@@ -9624,9 +10298,9 @@ mod tests {
 
         // SessionFilter::Agent filters display_sessions cleanly
         view.session_filter = Some(SessionFilter::Agent(AgentFamily::Codex));
-        let codex_rows = view.display_sessions(true);
+        let codex_rows = view.display_sessions(None, true);
         assert_eq!(codex_rows.len(), 1);
-        assert_eq!(view.row_session(&codex_rows[0]).conversation_id, "codex-uuid-0003");
+        assert_eq!(view.row_session(&codex_rows[0], None).conversation_id, "codex-uuid-0003");
         view.session_filter = None;
 
         // 2) Under privacy_mode, agent aliases & SourceKind::label_short() still match in Sessions & Calls
@@ -9638,21 +10312,21 @@ mod tests {
             ("antigravity", "agy-uuid-0001", 2usize),
         ] {
             view.search_query = q.into();
-            let s_hits = view.display_sessions(true);
+            let s_hits = view.display_sessions(None, true);
             assert_eq!(s_hits.len(), 1, "sessions query={q}");
-            assert_eq!(view.row_session(&s_hits[0]).conversation_id, expected_cid);
-            let c_hits = view.call_rows();
+            assert_eq!(view.row_session(&s_hits[0], None).conversation_id, expected_cid);
+            let c_hits = view.call_rows(None);
             assert_eq!(c_hits.len(), expected_calls, "calls query={q}");
-            assert!(c_hits.iter().all(|r| view.call_session(r).conversation_id == expected_cid));
+            assert!(c_hits.iter().all(|r| view.call_session(r, None).conversation_id == expected_cid));
         }
 
         // Private raw title/workspace remains completely unsearchable under privacy_mode
         view.search_query = "secret-cc".into();
-        assert!(view.display_sessions(true).is_empty());
-        assert!(view.call_rows().is_empty());
+        assert!(view.display_sessions(None, true).is_empty());
+        assert!(view.call_rows(None).is_empty());
         view.search_query = "机密".into();
-        assert!(view.display_sessions(true).is_empty());
-        assert!(view.call_rows().is_empty());
+        assert!(view.display_sessions(None, true).is_empty());
+        assert!(view.call_rows(None).is_empty());
 
         // 3) Multi-agent prefix tags preserve legacy AGY-only mode vs multi-agent mode
         assert_eq!(format_source_tag(SourceKind::Cli, false), None);
@@ -9707,16 +10381,16 @@ mod tests {
         let mut s_codex = make_session("codex-1", "C:/Users/alice/app", "gpt-5.3-codex", (2026, 11, 24), 1);
         s_codex.source = SourceKind::Codex;
         mutate_turns(&mut s_codex, |turns| {
-            turns[0].reasoning_tokens = 1_250;
-            turns[0].thinking_chars = 0;
-            turns[0].gen_secs = None;
+            turns[0].set_reasoning_tokens(1_250);
+            turns[0].set_thinking_chars(0);
+            turns[0].set_gen_secs(None);
         });
         assert!(s_codex.turns[0].has_thinking());
         assert_eq!(format_turn_thinking(&s_codex.turns[0]).as_deref(), Some("1,250 tok"));
 
         // Even when both reasoning_tokens and thinking_chars are set (e.g. Gemini CLI), prefer `X tok`
-        let mut t_gem = s_codex.turns[0].clone();
-        t_gem.thinking_chars = 88;
+        let mut t_gem = s_codex.turns[0];
+        t_gem.set_thinking_chars(88);
         assert!(t_gem.has_thinking());
         assert_eq!(format_turn_thinking(&t_gem).as_deref(), Some("1,250 tok"));
 
@@ -9724,27 +10398,27 @@ mod tests {
         let mut s_agy = make_session("agy-1", "C:/Users/alice/app", "gemini-4-neon-xhigh", (2026, 11, 24), 1);
         s_agy.source = SourceKind::Cli;
         mutate_turns(&mut s_agy, |turns| {
-            turns[0].reasoning_tokens = 0;
-            turns[0].thinking_chars = 420;
-            turns[0].gen_secs = None;
+            turns[0].set_reasoning_tokens(0);
+            turns[0].set_thinking_chars(420);
+            turns[0].set_gen_secs(None);
         });
         assert!(s_agy.turns[0].has_thinking());
         assert_eq!(format_turn_thinking(&s_agy.turns[0]).as_deref(), Some("420 字"));
 
         // No thinking -> None
-        let mut t_plain = s_agy.turns[0].clone();
-        t_plain.thinking_chars = 0;
+        let mut t_plain = s_agy.turns[0];
+        t_plain.set_thinking_chars(0);
         assert!(!t_plain.has_thinking());
         assert_eq!(format_turn_thinking(&t_plain), None);
 
         // Clipboard notes: non-AGY turn with gen_secs=None uses "当前日志无总耗时记录" & reasoning tokens
         let view = DashboardView::new(false, DateScope::All, false, true, false);
-        let codex_clip = view.format_call_detail_clipboard(&s_codex, &s_codex.turns[0], None);
+        let codex_clip = view.format_call_detail_clipboard(None, &s_codex, &s_codex.turns[0], None);
         assert!(codex_clip.contains("- 总耗时: - (当前日志无总耗时记录)"));
         assert!(codex_clip.contains("思考: 1,250 tok"));
         assert!(!codex_clip.contains("1,250 字"));
 
-        let agy_clip = view.format_call_detail_clipboard(&s_agy, &s_agy.turns[0], None);
+        let agy_clip = view.format_call_detail_clipboard(None, &s_agy, &s_agy.turns[0], None);
         assert!(agy_clip.contains("- 总耗时: - (纯回复 / 压缩步骤无结束时间)"));
         assert!(agy_clip.contains("思考: 420 字"));
     }
@@ -9766,8 +10440,8 @@ mod tests {
             plot: rect_f(0.0, 0.0, 100.0, 50.0),
             n: 5,
         });
-        let _ = view.display_sessions(true);
-        let _ = view.format_session_id("s1"); // lazily builds redactor
+        let _ = view.display_sessions(None, true);
+        let _ = view.format_session_id(None, "s1"); // lazily builds redactor
         assert!(view.redactor_built.get());
 
         // Populate transient banners, toast timers, and an empty-but-overallocated search_query
@@ -9793,7 +10467,6 @@ mod tests {
         assert!(view.discrete_plots.is_empty());
         assert!(!view.redactor_built.get());
         assert!(view.surface.is_none());
-        assert!(view.dash_factories.is_none());
         assert!(view.dirty_filter);
         assert!(view.banner_status.is_none());
         assert!(view.pricing_status.is_none());
@@ -9851,23 +10524,25 @@ mod tests {
         let compiled_bad = bad_date.compile();
         assert!(matches!(compiled_bad, CompiledTurnFilter::Never));
 
+        let m_id = intern_str_id("m");
         for ts in probe_times {
-            let turn = TurnRecord {
-                step_index: 0,
-                timestamp_utc: Some(ts),
-                model: Arc::from("m"),
-                is_checkpoint: false,
-                input_tokens: 1,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                cache_write_1h_tokens: 0,
-                output_tokens: 1,
-                reasoning_tokens: 0,
-                tool_names: Box::new([]),
-                thinking_chars: 0,
-                gen_secs: None,
-                cost: CostBreakdown::default(),
-            };
+            let turn = TurnRecord::new(
+                0,
+                Some(ts),
+                m_id,
+                false,
+                1,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                0,
+                0,
+                None,
+                CostBreakdown::default(),
+            );
             let local_d = ts.with_timezone(&Local).date_naive();
             assert_eq!(compiled_date.matches_turn(&turn), local_d == day, "date mismatch at {ts}");
             assert_eq!(
@@ -9879,22 +10554,23 @@ mod tests {
         }
 
         // Turn with timestamp_utc == None never matches Date/Week filters
-        let none_turn = TurnRecord {
-            step_index: 0,
-            timestamp_utc: None,
-            model: Arc::from("m"),
-            is_checkpoint: false,
-            input_tokens: 1,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            cache_write_1h_tokens: 0,
-            output_tokens: 1,
-            reasoning_tokens: 0,
-            tool_names: Box::new([]),
-            thinking_chars: 0,
-            gen_secs: None,
-            cost: CostBreakdown::default(),
-        };
+        let none_turn = TurnRecord::new(
+            0,
+            None,
+            m_id,
+            false,
+            1,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            None,
+            CostBreakdown::default(),
+        );
         assert!(!compiled_date.matches_turn(&none_turn));
         assert!(!compiled_week.matches_turn(&none_turn));
     }
@@ -9939,6 +10615,9 @@ mod tests {
         view.active_tab = Tab::Overview;
         view.selected_session = Some("stale-deleted-id".into());
         view.ensure_filtered(&snap);
+        assert!(view.borrowing_all_scope);
+        assert!(view.cached_sessions.is_empty());
+        assert_eq!(view.cached_sessions.capacity(), 0);
         assert!(view.session_rows_cache.borrow().is_none());
         assert!(view.selected_session.is_none());
 
@@ -9946,6 +10625,8 @@ mod tests {
         view.active_tab = Tab::Sessions;
         view.mark_data_dirty();
         view.ensure_filtered(&snap);
+        assert!(view.borrowing_all_scope);
+        assert!(view.cached_sessions.is_empty());
         assert!(view.session_rows_cache.borrow().is_some());
         assert!(view.selected_session.is_some());
     }
@@ -9970,19 +10651,19 @@ mod tests {
         view.cached_agg = agg;
 
         // Non-privacy mode never builds redactor tables
-        assert_eq!(view.format_session_id("uuid-1"), "uuid-1");
+        assert_eq!(view.format_session_id(None, "uuid-1").as_ref(), "uuid-1");
         assert!(!view.redactor_built.get());
 
         // Flipping privacy_mode lazily builds on first access
         view.privacy_mode = true;
-        let rid = view.format_session_id("uuid-1");
+        let rid = view.format_session_id(None, "uuid-1");
         assert!(view.redactor_built.get());
         assert!(rid.starts_with("S-"));
 
         // Toggling privacy_mode off clears the redactor immediately
         let mut human = true;
         let mut light = false;
-        let _ = view.apply_action(HWND::default(), ClickAction::TogglePrivacyMode, &mut human, &mut light);
+        let _ = view.apply_action(HWND::default(), ClickAction::TogglePrivacyMode, None, &mut human, &mut light);
         assert!(!view.privacy_mode);
         assert!(!view.redactor_built.get());
     }
@@ -10082,5 +10763,354 @@ mod tests {
         // Visible CPU% change with no retained surface returns Full (caller falls back)
         tel.latest.cpu_pct = 37.0;
         assert_eq!(view.on_telemetry_tick(&tel), TelemetryRepaintMode::Full);
+    }
+
+    #[test]
+    fn test_zero_clone_all_scope_parity_and_cow_formatting() {
+        let mut parent = make_session(
+            "p-all-0001",
+            "C:/Users/alice/my-repo",
+            "gemini-4-neon-xhigh",
+            (2026, 11, 24),
+            3,
+        );
+        parent.title = "主会话标题".into();
+        let mut child = make_session(
+            "c-all-0002",
+            "C:/Users/alice/my-repo",
+            "claude-opus-4-6",
+            (2026, 11, 24),
+            2,
+        );
+        child.title = "子任务".into();
+        child.is_subagent = true;
+        child.parent_id = Some(parent.conversation_id.clone());
+        child.parent_title = parent.title.clone();
+
+        let sessions = vec![parent.clone(), child.clone()];
+        let agg = crate::stats::aggregate_sessions(&sessions);
+        let snap = ScanSnapshot {
+            data_dir: std::path::PathBuf::from("."),
+            data_dirs: Vec::new(),
+            sessions,
+            agg,
+            statusline: None,
+            statusline_changed: false,
+            budget: BudgetConfig::default(),
+            budget_changed: false,
+            budget_path: None,
+            session_meta: HashMap::new(),
+            session_meta_changed: false,
+            session_meta_path: None,
+            archived_sessions_count: 0,
+            archive_enabled: false,
+            archive_path: None,
+            model_rate_labels: HashMap::new(),
+            pricing_rows: Vec::new(),
+            pricing_path: None,
+            custom_pricing_count: 0,
+            pricing_changed: false,
+            skipped_empty: 0,
+            skipped_lines: 0,
+            files_cached: 0,
+            files_reparsed: 0,
+            scan_ms: 0.0,
+            warning: None,
+        };
+
+        let mut view = DashboardView::new(false, DateScope::All, false, true, false);
+        view.active_tab = Tab::Sessions;
+        view.ensure_filtered(&snap);
+
+        // DateScope::All borrows directly from &snap without cloning sessions/agg
+        assert!(view.borrowing_all_scope);
+        assert!(view.cached_sessions.is_empty());
+        assert_eq!(view.cached_sessions.capacity(), 0);
+        assert_eq!(view.active_sessions(Some(&snap)).len(), 2);
+        assert_eq!(view.active_agg(Some(&snap)).total.calls, 5);
+
+        // Non-privacy Cow<'_, str> formatters borrow directly without heap allocation
+        assert!(matches!(
+            view.format_session_id(Some(&snap), &parent.conversation_id),
+            Cow::Borrowed("p-all-00")
+        ));
+        assert!(matches!(
+            view.format_session_title(Some(&snap), &parent),
+            Cow::Borrowed("主会话标题")
+        ));
+        assert!(matches!(
+            view.format_workspace_short(Some(&snap), &parent.workspace),
+            Cow::Borrowed("my-repo")
+        ));
+
+        // Grouped sessions, subagent count, detail, calls, and exports all resolve against &snap
+        let rows = view.display_sessions_for_tab(Some(&snap));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(view.row_session(&rows[0], Some(&snap)).conversation_id, "p-all-0001");
+        assert_eq!(view.count_subagents_of("p-all-0001", Some(&snap)).0, 1);
+        assert!(view.session_for_detail("p-all-0001", Some(&snap)).is_some());
+        assert_eq!(view.call_rows(Some(&snap)).len(), 5);
+        assert!(view.export_sessions_csv(Some(&snap)).contains("p-all-00"));
+        assert!(view.export_calls_csv(Some(&snap)).contains("p-all-00"));
+        assert!(view.export_daily_csv(&snap).contains("2026-11-24"));
+        let js = view.export_snapshot_json(&snap);
+        assert!(js.contains("p-all-00"));
+
+        // Privacy redactor still builds cleanly from borrowed &snap
+        view.privacy_mode = true;
+        let red_id = view.format_session_id(Some(&snap), "p-all-0001");
+        assert_eq!(red_id.as_ref(), "S-001");
+        let red_ws = view.format_workspace_short(Some(&snap), "C:/Users/alice/my-repo");
+        assert_eq!(red_ws.as_ref(), "项目 A");
+    }
+
+    #[test]
+    fn test_fmt_buf_and_workspace_slice_parity() {
+        let mut b = FmtBuf::new();
+        for n in [
+            0u64,
+            1,
+            42,
+            999,
+            1_000,
+            1_234,
+            12_345,
+            999_999,
+            1_000_000,
+            1_540_000,
+            999_999_999,
+            2_500_000_000,
+        ] {
+            b.clear();
+            fmt_commas_buf(&mut b, n);
+            assert_eq!(b.as_str(), fmt_commas(n), "commas({n})");
+            b.clear();
+            fmt_compact_buf(&mut b, n);
+            assert_eq!(b.as_str(), fmt_compact(n), "compact({n})");
+            b.clear();
+            fmt_num_buf(&mut b, n, true);
+            assert_eq!(b.as_str(), fmt_num(n, true), "num_h({n})");
+            b.clear();
+            fmt_num_buf(&mut b, n, false);
+            assert_eq!(b.as_str(), fmt_num(n, false), "num_exact({n})");
+        }
+
+        for usd in [0.0, 0.0001, 0.0009, 0.001, 0.005, 0.1234, 1.25, 12.34, 999.99, 1_234.56, 12_345.0] {
+            b.clear();
+            fmt_usd_compact_buf(&mut b, usd);
+            assert_eq!(b.as_str(), fmt_usd_compact(usd), "usd_compact({usd})");
+            b.clear();
+            fmt_usd_precise_buf(&mut b, usd);
+            assert_eq!(b.as_str(), fmt_usd_precise(usd), "usd_precise({usd})");
+            b.clear();
+            fmt_usd_buf(&mut b, usd, true);
+            assert_eq!(b.as_str(), fmt_usd_compact(usd), "usd_h({usd})");
+            b.clear();
+            fmt_usd_buf(&mut b, usd, false);
+            assert_eq!(b.as_str(), fmt_usd_precise(usd), "usd_exact({usd})");
+        }
+
+        let unpriced = CostBreakdown {
+            unpriced_calls: 2,
+            ..Default::default()
+        };
+        b.clear();
+        fmt_cost_buf(&mut b, &unpriced, 2, true);
+        assert_eq!(b.as_str(), fmt_cost_compact(&unpriced, 2));
+        b.clear();
+        fmt_cost_buf(&mut b, &unpriced, 2, false);
+        assert_eq!(b.as_str(), fmt_cost(&unpriced, 2, false));
+
+        let partial = CostBreakdown {
+            input_usd: 1.25,
+            unpriced_calls: 1,
+            ..Default::default()
+        };
+        b.clear();
+        fmt_cost_buf(&mut b, &partial, 3, true);
+        assert_eq!(b.as_str(), fmt_cost_compact(&partial, 3));
+        b.clear();
+        fmt_cost_buf(&mut b, &partial, 3, false);
+        assert_eq!(b.as_str(), fmt_cost(&partial, 3, false));
+
+        for ws in [
+            "",
+            "(未知工作区)",
+            "C:\\Users\\alice\\agent-home\\",
+            "/home/alice/projects/gauge/",
+            "simple-repo",
+            "///",
+        ] {
+            assert_eq!(
+                workspace_short_slice(ws),
+                crate::stats::workspace_short_name(ws),
+                "ws={ws}"
+            );
+        }
+
+        assert_eq!(str_prefix_chars("abcdef123456", 8), "abcdef12");
+        assert_eq!(str_prefix_chars("你好世界测试", 3), "你好世");
+        assert_eq!(str_prefix_chars("short", 8), "short");
+    }
+
+    #[test]
+    fn test_custom_unbounded_scope_zero_clone_and_resize_keeps_surface() {
+        let s1 = make_session("s1", "C:/Users/a/repo", "gemini-4-neon-xhigh", (2026, 11, 24), 2);
+        let sessions = vec![s1];
+        let agg = crate::stats::aggregate_sessions(&sessions);
+        let snap = ScanSnapshot {
+            data_dir: std::path::PathBuf::from("."),
+            data_dirs: Vec::new(),
+            sessions,
+            agg,
+            statusline: None,
+            statusline_changed: false,
+            budget: BudgetConfig::default(),
+            budget_changed: false,
+            budget_path: None,
+            session_meta: HashMap::new(),
+            session_meta_changed: false,
+            session_meta_path: None,
+            archived_sessions_count: 0,
+            archive_enabled: false,
+            archive_path: None,
+            model_rate_labels: HashMap::new(),
+            pricing_rows: Vec::new(),
+            pricing_path: None,
+            custom_pricing_count: 0,
+            pricing_changed: false,
+            skipped_empty: 0,
+            skipped_lines: 0,
+            files_cached: 0,
+            files_reparsed: 0,
+            scan_ms: 0.0,
+            warning: None,
+        };
+
+        let mut view = DashboardView::new(false, DateScope::Custom, false, true, false);
+        view.custom_since = None;
+        view.custom_until = None;
+        view.ensure_filtered(&snap);
+        assert!(
+            view.borrowing_all_scope,
+            "DateScope::Custom(None, None) must borrow snapshot without cloning sessions"
+        );
+        assert!(view.cached_sessions.is_empty());
+        assert_eq!(view.cached_sessions.capacity(), 0);
+        assert_eq!(view.active_sessions(Some(&snap)).len(), 1);
+        assert_eq!(view.active_agg(Some(&snap)).total.calls, 2);
+
+        view.last_hero_telemetry_sig = Some(HeroTelemetrySig {
+            cpu_pct_round: 10,
+            mem_pct_round: 20,
+            mem_used_tenth: 100,
+            mem_total_tenth: 320,
+            cpu_cores: 8,
+        });
+        view.hero_block4_layout = Some(HeroBlock4Layout {
+            band: rect_f(0.0, 0.0, 100.0, 50.0),
+            x3: 0.0,
+            y: 0.0,
+            h: 50.0,
+            b4: rect_f(0.0, 0.0, 100.0, 50.0),
+        });
+        view.on_resize_or_dpi_change();
+        assert!(view.last_hero_telemetry_sig.is_none());
+        assert!(view.hero_block4_layout.is_none());
+    }
+
+    #[test]
+    fn test_scrollbar_drag_track_jump_clamp_and_release() {
+        let mut view = DashboardView::new(false, DateScope::All, false, true, false);
+        view.max_scroll = 90;
+        view.scroll_rows = 0;
+        // 10 visible out of 100 total rows along a 200 DIP track [100..300], card_right = 500
+        let sb = compute_vertical_scrollbar(500.0, 100.0, 300.0, 10, 100, 0, 90)
+            .expect("scrollbar geometry present when max_scroll > 0");
+        assert!((sb.thumb_h - 24.0).abs() < 0.01, "clamped min thumb height 24 DIP");
+        assert!((sb.thumb_y - 100.0).abs() < 0.01);
+        assert!(hit_rect(&sb.hit_rect, 490.0, 150.0), "14 DIP hit zone");
+        assert!(!hit_rect(&sb.hit_rect, 480.0, 150.0), "outside hit zone");
+        view.scrollbar = Some(sb);
+
+        // Hover enter/leave updates cursor state and triggers repaint once.
+        assert!(view.on_mouse_move(492.0, 110.0));
+        assert!(view.is_hovering_interactive());
+        assert!(!view.on_mouse_move(493.0, 112.0));
+
+        // 1) Thumb press preserves grab offset (thumb [100..124], grab at y=110 => grab_y=10)
+        assert!(view.on_mouse_down(492.0, 110.0));
+        assert!(view.is_dragging_scrollbar());
+        assert_eq!(view.scroll_rows, 0, "pressing on thumb does not jump");
+
+        // Drag halfway down travel (travel = 200 - 24 = 176; half = 88 -> thumb_top = 188 -> y = 198)
+        assert!(view.on_mouse_move(450.0, 198.0), "drag works even when cursor moves horizontally off track");
+        assert_eq!(view.scroll_rows, 45);
+
+        // Drag far past bottom clamps cleanly to max_scroll; far above top clamps to 0.
+        assert!(view.on_mouse_move(492.0, 999.0));
+        assert_eq!(view.scroll_rows, 90);
+        assert!(view.on_mouse_move(492.0, -50.0));
+        assert_eq!(view.scroll_rows, 0);
+
+        // Mouse leave during active capture must NOT cancel drag.
+        assert!(!view.on_mouse_leave());
+        assert!(view.is_dragging_scrollbar());
+
+        // Release via WM_LBUTTONUP consumes the up-event and ends drag.
+        assert!(view.on_mouse_up_scrollbar());
+        assert!(!view.is_dragging_scrollbar());
+        assert!(!view.on_mouse_up_scrollbar(), "second release is a no-op");
+
+        // 2) Track click below thumb jumps thumb center directly to click y and starts dragging.
+        assert!(view.on_mouse_down(492.0, 288.0));
+        assert!(view.is_dragging_scrollbar());
+        assert_eq!(view.scroll_rows, 90, "clicking near bottom of track jumps to bottom");
+
+        // 3) Capture loss cleanly aborts drag.
+        assert!(view.on_capture_changed());
+        assert!(!view.is_dragging_scrollbar());
+    }
+
+    #[test]
+    fn test_compact_call_row_and_calls_cache_release_off_tab() {
+        assert!(
+            std::mem::size_of::<CallRow>() <= 12,
+            "CallRow must stay compact <= 12 B (got {})",
+            std::mem::size_of::<CallRow>()
+        );
+        let r1 = CallRow::new(false, 42, 1234, Some(95));
+        assert!(!r1.out_of_scope());
+        assert_eq!(r1.sess_idx(), 42);
+        assert_eq!(r1.turn_idx(), 1234);
+        assert_eq!(r1.gap_secs(), Some(95));
+
+        let r2 = CallRow::new(true, 7, 0, None);
+        assert!(r2.out_of_scope());
+        assert_eq!(r2.sess_idx(), 7);
+        assert_eq!(r2.turn_idx(), 0);
+        assert_eq!(r2.gap_secs(), None);
+
+        let s1 = make_session("s1", "C:/Users/a/repo", "gemini-4-neon-xhigh", (2026, 11, 25), 4);
+        let mut view = DashboardView::new(false, DateScope::All, false, true, false);
+        view.cached_sessions = vec![s1];
+        view.active_tab = Tab::Calls;
+        assert_eq!(view.call_rows(None).len(), 4);
+        assert!(view.call_rows_cache.borrow().is_some());
+
+        // Switching off Tab::Calls immediately releases `call_rows_cache`.
+        let mut human = true;
+        let mut light = false;
+        let _ = view.apply_action(
+            HWND::default(),
+            ClickAction::SelectTab(Tab::Overview),
+            None,
+            &mut human,
+            &mut light,
+        );
+        assert!(
+            view.call_rows_cache.borrow().is_none(),
+            "call_rows_cache must drop when switching off Tab::Calls"
+        );
     }
 }

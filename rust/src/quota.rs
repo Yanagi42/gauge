@@ -465,60 +465,135 @@ fn parse_bucket_obj(id: &str, obj: &Map<String, Value>) -> Option<QuotaBucket> {
 
 /// Serializes a sanitized statusline bridge state (stripping PII like `email`, `cwd`, `workspace`,
 /// and `conversation_title` so the cached file stays privacy-safe).
+/// Streams directly without building a `serde_json::Value` DOM and uses atomic rename without
+/// `FlushFileBuffers` (`sync = false`) so `agy-statusline.exe` stays sub-millisecond on writes.
 pub fn save_statusline_state(path: &Path, snap: &StatuslineSnapshot) -> Result<(), String> {
-    let mut q_map = Map::new();
-    for b in &snap.buckets {
-        let mut bo = Map::new();
-        if let Some(rf) = b.remaining_fraction {
-            bo.insert("remaining_fraction".into(), json!((rf * 10000.0).round() / 10000.0));
+    use serde::ser::{Serialize, SerializeMap, Serializer};
+
+    struct BucketSer<'a>(&'a QuotaBucket);
+    impl<'a> Serialize for BucketSer<'a> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let b = self.0;
+            let mut map = serializer.serialize_map(None)?;
+            if let Some(rf) = b.remaining_fraction {
+                let rounded = (rf * 10000.0).round() / 10000.0;
+                map.serialize_entry("remaining_fraction", &rounded)?;
+            }
+            if let Some(ra) = b.remaining_amount {
+                map.serialize_entry("remaining_amount", &ra)?;
+            }
+            if let Some(rt) = b.reset_time_utc {
+                map.serialize_entry("reset_time", &rt.to_rfc3339())?;
+            }
+            if let Some(rs) = b.reset_in_seconds {
+                map.serialize_entry("reset_in_seconds", &rs)?;
+            }
+            if b.disabled {
+                map.serialize_entry("disabled", &true)?;
+            }
+            map.end()
         }
-        if let Some(ra) = b.remaining_amount {
-            bo.insert("remaining_amount".into(), json!(ra));
-        }
-        if let Some(rt) = b.reset_time_utc {
-            bo.insert("reset_time".into(), json!(rt.to_rfc3339()));
-        }
-        if let Some(rs) = b.reset_in_seconds {
-            bo.insert("reset_in_seconds".into(), json!(rs));
-        }
-        if b.disabled {
-            bo.insert("disabled".into(), json!(true));
-        }
-        q_map.insert(b.id.clone(), Value::Object(bo));
     }
 
-    let mut payload = Map::new();
-    if !snap.plan_tier.is_empty() {
-        payload.insert("plan_tier".into(), json!(snap.plan_tier));
-    }
-    if !snap.model_display.is_empty() {
-        payload.insert("model".into(), json!({ "display_name": snap.model_display }));
-    }
-    if !snap.agent_state.is_empty() {
-        payload.insert("agent_state".into(), json!(snap.agent_state));
-    }
-    if snap.context_used_pct.is_some() || snap.context_window_size.is_some() {
-        let mut cw = Map::new();
-        if let Some(pct) = snap.context_used_pct {
-            cw.insert("used_percentage".into(), json!(pct));
+    struct QuotaMapSer<'a>(&'a [QuotaBucket]);
+    impl<'a> Serialize for QuotaMapSer<'a> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(Some(self.0.len()))?;
+            for b in self.0 {
+                map.serialize_entry(&b.id, &BucketSer(b))?;
+            }
+            map.end()
         }
-        if let Some(sz) = snap.context_window_size {
-            cw.insert("context_window_size".into(), json!(sz));
-        }
-        payload.insert("context_window".into(), Value::Object(cw));
     }
-    if let Some(usd) = snap.official_cost_usd {
-        payload.insert("cost".into(), json!({ "total_usd": usd }));
-    }
-    payload.insert("quota".into(), Value::Object(q_map));
 
-    let root = json!({
-        "schema_version": 1,
-        "captured_at": snap.captured_at_utc.to_rfc3339(),
-        "payload": Value::Object(payload),
-    });
-    let text = serde_json::to_string_pretty(&root).map_err(|e| format!("序列化失败: {e}"))?;
-    atomic_write_json(path, &format!("{text}\n"))
+    struct ModelSer<'a>(&'a str);
+    impl<'a> Serialize for ModelSer<'a> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(Some(1))?;
+            map.serialize_entry("display_name", self.0)?;
+            map.end()
+        }
+    }
+
+    struct CtxSer {
+        used_percentage: Option<f64>,
+        context_window_size: Option<u64>,
+    }
+    impl Serialize for CtxSer {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(None)?;
+            if let Some(pct) = self.used_percentage {
+                map.serialize_entry("used_percentage", &pct)?;
+            }
+            if let Some(sz) = self.context_window_size {
+                map.serialize_entry("context_window_size", &sz)?;
+            }
+            map.end()
+        }
+    }
+
+    struct CostSer(f64);
+    impl Serialize for CostSer {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(Some(1))?;
+            map.serialize_entry("total_usd", &self.0)?;
+            map.end()
+        }
+    }
+
+    struct PayloadSer<'a>(&'a StatuslineSnapshot);
+    impl<'a> Serialize for PayloadSer<'a> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let s = self.0;
+            let mut map = serializer.serialize_map(None)?;
+            if !s.plan_tier.is_empty() {
+                map.serialize_entry("plan_tier", &s.plan_tier)?;
+            }
+            if !s.model_display.is_empty() {
+                map.serialize_entry("model", &ModelSer(&s.model_display))?;
+            }
+            if !s.agent_state.is_empty() {
+                map.serialize_entry("agent_state", &s.agent_state)?;
+            }
+            if s.context_used_pct.is_some() || s.context_window_size.is_some() {
+                map.serialize_entry(
+                    "context_window",
+                    &CtxSer {
+                        used_percentage: s.context_used_pct,
+                        context_window_size: s.context_window_size,
+                    },
+                )?;
+            }
+            if let Some(usd) = s.official_cost_usd {
+                map.serialize_entry("cost", &CostSer(usd))?;
+            }
+            map.serialize_entry("quota", &QuotaMapSer(&s.buckets))?;
+            map.end()
+        }
+    }
+
+    struct RootSer<'a> {
+        captured_at: String,
+        snap: &'a StatuslineSnapshot,
+    }
+    impl<'a> Serialize for RootSer<'a> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(Some(3))?;
+            map.serialize_entry("schema_version", &1u8)?;
+            map.serialize_entry("captured_at", &self.captured_at)?;
+            map.serialize_entry("payload", &PayloadSer(self.snap))?;
+            map.end()
+        }
+    }
+
+    let root = RootSer {
+        captured_at: snap.captured_at_utc.to_rfc3339(),
+        snap,
+    };
+    atomic_write_file_with(path, false, |bw| {
+        serde_json::to_writer(&mut *bw, &root).map_err(|e| format!("序列化失败: {e}"))?;
+        bw.write_all(b"\n").map_err(|e| format!("写入失败: {e}"))
+    })
 }
 
 pub struct StatuslineReader {

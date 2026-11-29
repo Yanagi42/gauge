@@ -11,10 +11,11 @@ pub mod claude_code;
 pub mod codex;
 pub mod gemini_cli;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone, Utc};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File};
@@ -23,7 +24,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use crate::stats::{AgentFamily, SourceKind, TurnRecord};
+use crate::pricing::{CostBreakdown, PricingCatalog};
+use crate::stats::{
+    intern_str, intern_str_id, is_compaction_model, AgentFamily, LocalTzCache, SourceKind, StrId,
+    TokenCounts, TurnRecord,
+};
 
 pub const RUNNING_STEP_STALE_SECS: i64 = 180;
 pub const ACTIVE_MTIME_WINDOW_SECS: i64 = 60;
@@ -237,6 +242,74 @@ pub(crate) fn stat_dir_fast(path: &Path) -> Option<FileSig> {
     file_sig_from_meta(&meta)
 }
 
+/// Verifies that an ALREADY-OPEN read-only file handle resolves to a canonical path inside
+/// `canon_root`. On Windows this calls `GetFinalPathNameByHandleW` on the open `HANDLE`, avoiding
+/// a redundant second `CreateFileW` syscall and eliminating the TOCTOU window between canonicalize
+/// and open.
+#[cfg(windows)]
+pub(crate) fn verify_handle_inside_canon_root(fh: &File, canon_root: &Path) -> bool {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, GETFINALPATHNAMEBYHANDLE_FLAGS,
+        VOLUME_NAME_DOS,
+    };
+
+    let handle = HANDLE(fh.as_raw_handle());
+    let flags = GETFINALPATHNAMEBYHANDLE_FLAGS(VOLUME_NAME_DOS.0 | FILE_NAME_NORMALIZED.0);
+    let mut stack_buf = [0u16; 512];
+    let n = unsafe { GetFinalPathNameByHandleW(handle, &mut stack_buf, flags) } as usize;
+    if n == 0 {
+        return false;
+    }
+    if n < stack_buf.len() {
+        let canon = PathBuf::from(OsString::from_wide(&stack_buf[..n]));
+        return canon.starts_with(canon_root);
+    }
+    let mut heap_buf = vec![0u16; n + 1];
+    let n2 = unsafe { GetFinalPathNameByHandleW(handle, &mut heap_buf, flags) } as usize;
+    if n2 == 0 || n2 >= heap_buf.len() {
+        return false;
+    }
+    let canon = PathBuf::from(OsString::from_wide(&heap_buf[..n2]));
+    canon.starts_with(canon_root)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn verify_handle_inside_canon_root(_fh: &File, _canon_root: &Path) -> bool {
+    false
+}
+
+/// Strictly read-only, thread-safe single-open file verification against a pre-resolved
+/// `canon_root`. Rejects symlinks/reparse points and directories before opening, opens `path`
+/// once, and verifies canonical root containment on the open file handle (Windows) or via
+/// `fs::canonicalize` (non-Windows).
+pub(crate) fn open_and_verify_file_under_canon_root(
+    path: &Path,
+    canon_root: &Path,
+) -> Option<(FileSig, File)> {
+    let sig = stat_regular_file_fast(path)?;
+    #[cfg(windows)]
+    {
+        let fh = File::open(path).ok()?;
+        if !verify_handle_inside_canon_root(&fh, canon_root) {
+            return None;
+        }
+        Some((sig, fh))
+    }
+    #[cfg(not(windows))]
+    {
+        let canon = fs::canonicalize(path).ok()?;
+        if !canon.starts_with(canon_root) {
+            return None;
+        }
+        let fh = File::open(path).ok()?;
+        Some((sig, fh))
+    }
+}
+
 /// Strictly read-only filesystem guard bound to a single source root directory.
 /// Rejects symlinks and verifies canonical containment inside `root` (caching verified paths & dirs).
 #[derive(Debug, Clone)]
@@ -271,6 +344,17 @@ impl SafeFs {
         if self.canon_root.is_none() && non_symlink_dir(&self.root) {
             self.canon_root = fs::canonicalize(&self.root).ok();
         }
+    }
+
+    /// Returns the canonicalized root directory path, refreshing lazily if needed.
+    pub(crate) fn canon_root(&mut self) -> Option<&Path> {
+        self.refresh_root();
+        self.canon_root.as_deref()
+    }
+
+    /// Marks `path` as verified after passing `open_and_verify_file_under_canon_root` on a worker thread.
+    pub(crate) fn mark_verified_file(&mut self, path: PathBuf) {
+        self.verified_paths.insert(path);
     }
 
     fn verify_canonical_inside_root(&mut self, path: &Path) -> bool {
@@ -397,25 +481,37 @@ impl SafeFs {
     }
 
     /// Opens a verified non-symlink regular file inside `root` strictly read-only.
-    /// Avoids double `fs::canonicalize()` when `is_safe_regular_file_checked` just canonicalized it.
+    /// Uses single-open handle verification (`GetFinalPathNameByHandleW` on Windows) so opening a
+    /// new file never triggers a redundant second `CreateFileW` syscall.
     pub fn open_safe_regular_file(&mut self, path: &Path) -> Option<(FileSig, File)> {
-        let (sig, freshly_canon) = self.is_safe_regular_file_checked(path)?;
-        let fh = self.open_for_read(path, freshly_canon)?;
+        self.refresh_root();
+        let canon_root = self.canon_root.clone()?;
+        let Some((sig, fh)) = open_and_verify_file_under_canon_root(path, &canon_root) else {
+            self.verified_paths.remove(path);
+            return None;
+        };
+        self.verified_paths.insert(path.to_path_buf());
         Some((sig, fh))
     }
 
     /// Opens a verified regular file strictly read-only. If `freshly_canonicalized` is `false`
     /// (warm cached path that was stat'd without `canonicalize`), re-verifies symlink status and
-    /// canonical root containment immediately before `File::open`.
+    /// canonical root containment on the open handle immediately before returning.
     pub fn open_for_read(&mut self, path: &Path, freshly_canonicalized: bool) -> Option<File> {
         if !self.verified_paths.contains(path) {
             return None;
         }
         if !freshly_canonicalized {
-            if stat_regular_file_fast(path).is_none() || !self.verify_canonical_inside_root(path) {
+            self.refresh_root();
+            let Some(canon_root) = self.canon_root.clone() else {
                 self.verified_paths.remove(path);
                 return None;
-            }
+            };
+            let Some((_, fh)) = open_and_verify_file_under_canon_root(path, &canon_root) else {
+                self.verified_paths.remove(path);
+                return None;
+            };
+            return Some(fh);
         }
         File::open(path).ok()
     }
@@ -473,10 +569,613 @@ impl SafeFs {
         self.verified_dirs.retain(|p| seen.contains(p));
     }
 
+    pub fn shrink_to_fit(&mut self) {
+        self.verified_paths.shrink_to_fit();
+        self.verified_dirs.shrink_to_fit();
+    }
+
     /// Clears all verified caches (e.g. when source root disappears).
     pub fn clear_verified(&mut self) {
         self.verified_paths.clear();
         self.verified_dirs.clear();
+    }
+}
+
+/// Compact signature of a session's final turn used for lossless `archive.json` change detection
+/// without keeping historical `TurnRecord` arrays in RAM.
+pub type LastTurnArchiveSig = (u64, u64, u64, u64, u64, u64, Option<u32>, u64, usize);
+
+/// Context-size pricing tier matching all built-in long-context thresholds (`100_000` and `200_000`).
+#[inline]
+pub fn ctx_tier_for(total_input: u64) -> u8 {
+    if total_input > 200_000 {
+        2
+    } else if total_input > 100_000 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Representative context value for a `ctx_tier` when resolving tiered pricing rules.
+#[inline]
+pub fn ctx_sample_for_tier(tier: u8, peak_context: u64) -> u64 {
+    match tier {
+        0 => peak_context.min(100_000),
+        1 => peak_context.clamp(100_001, 200_000),
+        _ => peak_context.max(200_001),
+    }
+}
+
+/// Compact per-`(local_date, raw_model, price_model, ctx_tier)` token bucket for `summary_only`
+/// mode. Keeps ~1–3 buckets (~200 B) per session instead of 22K+ `TurnRecord`s while supporting
+/// exact daily/weekly/monthly pricing, tiered long-context rules, 1h cache-write pricing, and
+/// live `pricing.json` hot-reloads.
+#[derive(Debug, Clone)]
+pub struct SummaryBucket {
+    pub local_date: Option<NaiveDate>,
+    pub model: Arc<str>,
+    pub price_model: Arc<str>,
+    pub ctx_tier: u8,
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cache_write_1h_tokens: u64,
+    pub output_tokens: u64,
+    pub peak_context: u64,
+}
+
+impl SummaryBucket {
+    /// Prices this bucket's aggregated tokens under `pricing` with bit-for-bit parity against
+    /// per-turn `price_turn_record` (including tiered thresholds and 1h ephemeral cache writes).
+    pub fn price(&self, pricing: &PricingCatalog) -> CostBreakdown {
+        let ctx = ctx_sample_for_tier(self.ctx_tier, self.peak_context);
+        let Some(rate) = pricing.resolve_rate(&self.price_model, ctx, self.local_date) else {
+            return CostBreakdown {
+                unpriced_calls: self.calls,
+                ..Default::default()
+            };
+        };
+        let cw_1h = self.cache_write_1h_tokens.min(self.cache_write_tokens);
+        let cw_5m = self.cache_write_tokens.saturating_sub(cw_1h);
+        let mut cost = rate.calculate(
+            self.input_tokens,
+            self.cache_read_tokens,
+            cw_5m,
+            self.output_tokens,
+        );
+        if cw_1h > 0 {
+            cost.cache_write_usd += (cw_1h as f64 / 1_000_000.0) * (rate.input * 2.0);
+        }
+        cost
+    }
+
+    pub fn to_token_counts(&self, pricing: &PricingCatalog) -> TokenCounts {
+        TokenCounts {
+            calls: self.calls,
+            input_tokens: self.input_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            output_tokens: self.output_tokens,
+            peak_context: self.peak_context,
+            cost: self.price(pricing),
+        }
+    }
+}
+
+/// Compact summary of a session's turns retained in `summary_only` pill mode.
+/// Zero historical `TurnRecord` arrays or `tool_names` heap allocations are held in RAM.
+#[derive(Debug, Clone)]
+pub struct SessionSummaryData {
+    pub turns_count: usize,
+    pub buckets: Box<[SummaryBucket]>,
+    pub models: Box<[Arc<str>]>,
+    pub primary_model: Arc<str>,
+    pub first_time_utc: Option<DateTime<Utc>>,
+    pub last_time_utc: Option<DateTime<Utc>>,
+    pub active_duration_secs: u64,
+    pub active_secs_raw: u64,
+    pub ts_count: usize,
+    pub compaction_count: u32,
+    pub thinking_turns: u32,
+    pub last_turn_archive_sig: Option<LastTurnArchiveSig>,
+}
+
+/// Returns a 1-element `Arc<[TurnRecord]>` containing only the final turn with an empty
+/// tool span so `SessionInfo::latest_context()` works unchanged with zero heap allocs.
+pub fn retain_latest_turn_for_summary(turns: &[TurnRecord]) -> Arc<[TurnRecord]> {
+    let Some(&last) = turns.last() else {
+        return Arc::from([]);
+    };
+    let mut slim = last;
+    slim.clear_tools();
+    Arc::from([slim])
+}
+
+/// Builds a compact `LastTurnArchiveSig` from a `TurnRecord` and its exact tool count.
+#[inline]
+pub fn last_turn_archive_sig_from(t: &TurnRecord, tools_len: usize) -> LastTurnArchiveSig {
+    (
+        t.output_tokens(),
+        t.input_tokens(),
+        t.cache_read_tokens(),
+        t.cache_write_tokens(),
+        t.cache_write_1h_tokens(),
+        t.reasoning_tokens(),
+        t.gen_secs(),
+        t.thinking_chars(),
+        tools_len,
+    )
+}
+
+struct PendingEarlyBucketTurn {
+    local_date: Option<NaiveDate>,
+    model: Arc<str>,
+    ctx_tier: u8,
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    cache_write_1h_tokens: u64,
+    output_tokens: u64,
+    peak_context: u64,
+}
+
+/// Streaming O(1)-memory accumulator that builds `SessionSummaryData` in a single pass without
+/// allocating a `Vec<TurnRecord>` or any `tool_names` slices.
+#[derive(Default)]
+pub struct SummaryAccumulator {
+    turns_count: usize,
+    buckets: Vec<SummaryBucket>,
+    pending_early: Vec<PendingEarlyBucketTurn>,
+    model_totals: Vec<(Arc<str>, bool, u64)>, // (model, all_checkpoint, total_tokens)
+    last_real_model: Option<Arc<str>>,
+    first_time_utc: Option<DateTime<Utc>>,
+    last_time_utc: Option<DateTime<Utc>>,
+    prev_ts_utc: Option<DateTime<Utc>>,
+    ts_count: usize,
+    active_secs_raw: u64,
+    compaction_count: u32,
+    thinking_turns: u32,
+}
+
+impl SummaryAccumulator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_existing(existing: &SessionSummaryData) -> Self {
+        let mut model_totals: Vec<(Arc<str>, bool, u64)> = Vec::new();
+        for b in existing.buckets.iter() {
+            let is_cp = is_compaction_model(&b.model);
+            let tot = b
+                .input_tokens
+                .saturating_add(b.cache_read_tokens)
+                .saturating_add(b.cache_write_tokens)
+                .saturating_add(b.output_tokens);
+            if let Some(entry) = model_totals.iter_mut().find(|(m, _, _)| m.as_ref() == b.model.as_ref()) {
+                entry.1 &= is_cp;
+                entry.2 = entry.2.saturating_add(tot);
+            } else {
+                model_totals.push((Arc::clone(&b.model), is_cp, tot));
+            }
+        }
+        let last_real_model = existing
+            .buckets
+            .iter()
+            .rev()
+            .find(|b| !is_compaction_model(&b.price_model) && b.price_model.as_ref() != "unknown")
+            .map(|b| Arc::clone(&b.price_model));
+        Self {
+            turns_count: existing.turns_count,
+            buckets: existing.buckets.to_vec(),
+            pending_early: Vec::new(),
+            model_totals,
+            last_real_model,
+            first_time_utc: existing.first_time_utc,
+            last_time_utc: existing.last_time_utc,
+            prev_ts_utc: existing.last_time_utc,
+            ts_count: existing.ts_count,
+            active_secs_raw: existing.active_secs_raw,
+            compaction_count: existing.compaction_count,
+            thinking_turns: existing.thinking_turns,
+        }
+    }
+
+    #[inline]
+    fn add_to_bucket(
+        buckets: &mut Vec<SummaryBucket>,
+        local_date: Option<NaiveDate>,
+        model: Arc<str>,
+        price_model: Arc<str>,
+        ctx_tier: u8,
+        input_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        cache_write_1h_tokens: u64,
+        output_tokens: u64,
+        peak_context: u64,
+    ) {
+        if let Some(b) = buckets.iter_mut().find(|b| {
+            b.local_date == local_date
+                && b.ctx_tier == ctx_tier
+                && b.model.as_ref() == model.as_ref()
+                && b.price_model.as_ref() == price_model.as_ref()
+        }) {
+            b.calls = b.calls.saturating_add(1);
+            b.input_tokens = b.input_tokens.saturating_add(input_tokens);
+            b.cache_read_tokens = b.cache_read_tokens.saturating_add(cache_read_tokens);
+            b.cache_write_tokens = b.cache_write_tokens.saturating_add(cache_write_tokens);
+            b.cache_write_1h_tokens = b.cache_write_1h_tokens.saturating_add(cache_write_1h_tokens);
+            b.output_tokens = b.output_tokens.saturating_add(output_tokens);
+            if peak_context > b.peak_context {
+                b.peak_context = peak_context;
+            }
+        } else {
+            buckets.push(SummaryBucket {
+                local_date,
+                model,
+                price_model,
+                ctx_tier,
+                calls: 1,
+                input_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                cache_write_1h_tokens,
+                output_tokens,
+                peak_context,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_turn_fields(
+        &mut self,
+        timestamp_utc: Option<DateTime<Utc>>,
+        model: Arc<str>,
+        is_checkpoint: bool,
+        input_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        cache_write_1h_tokens: u64,
+        output_tokens: u64,
+        reasoning_tokens: u64,
+        thinking_chars: u64,
+        tz_cache: &mut LocalTzCache,
+    ) {
+        self.turns_count += 1;
+        if is_checkpoint {
+            self.compaction_count = self.compaction_count.saturating_add(1);
+        }
+        if thinking_chars > 0 || reasoning_tokens > 0 {
+            self.thinking_turns = self.thinking_turns.saturating_add(1);
+        }
+
+        let ctx = input_tokens
+            .saturating_add(cache_read_tokens)
+            .saturating_add(cache_write_tokens);
+        let total_tok = ctx.saturating_add(output_tokens);
+        if let Some(entry) = self
+            .model_totals
+            .iter_mut()
+            .find(|(m, _, _)| m.as_ref() == model.as_ref())
+        {
+            entry.1 &= is_checkpoint;
+            entry.2 = entry.2.saturating_add(total_tok);
+        } else {
+            self.model_totals
+                .push((Arc::clone(&model), is_checkpoint, total_tok));
+        }
+
+        let local_date = timestamp_utc.map(|u| {
+            self.ts_count += 1;
+            if let Some(p) = self.prev_ts_utc {
+                let delta = (u - p).num_seconds();
+                if delta > 0 {
+                    self.active_secs_raw =
+                        self.active_secs_raw.saturating_add((delta as u64).min(600));
+                }
+            }
+            self.prev_ts_utc = Some(u);
+            self.first_time_utc = Some(match self.first_time_utc {
+                Some(prev) if prev <= u => prev,
+                _ => u,
+            });
+            self.last_time_utc = Some(match self.last_time_utc {
+                Some(prev) if prev >= u => prev,
+                _ => u,
+            });
+            tz_cache.to_local(u).date_naive()
+        });
+
+        let tier = ctx_tier_for(ctx);
+        let cw_1h = cache_write_1h_tokens.min(cache_write_tokens);
+
+        let is_real_named = !is_compaction_model(&model) && model.as_ref() != "unknown";
+        if !is_checkpoint && is_real_named {
+            self.last_real_model = Some(Arc::clone(&model));
+            Self::add_to_bucket(
+                &mut self.buckets,
+                local_date,
+                Arc::clone(&model),
+                model,
+                tier,
+                input_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                cw_1h,
+                output_tokens,
+                ctx,
+            );
+        } else if is_real_named {
+            Self::add_to_bucket(
+                &mut self.buckets,
+                local_date,
+                Arc::clone(&model),
+                model,
+                tier,
+                input_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                cw_1h,
+                output_tokens,
+                ctx,
+            );
+        } else if let Some(prev) = self.last_real_model.as_ref() {
+            Self::add_to_bucket(
+                &mut self.buckets,
+                local_date,
+                model,
+                Arc::clone(prev),
+                tier,
+                input_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                cw_1h,
+                output_tokens,
+                ctx,
+            );
+        } else {
+            self.pending_early.push(PendingEarlyBucketTurn {
+                local_date,
+                model,
+                ctx_tier: tier,
+                input_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                cache_write_1h_tokens: cw_1h,
+                output_tokens,
+                peak_context: ctx,
+            });
+        }
+    }
+
+    pub fn push_turn(&mut self, t: &TurnRecord, tz_cache: &mut LocalTzCache) {
+        self.push_turn_fields(
+            t.timestamp_utc(),
+            t.model_arc(),
+            t.is_checkpoint(),
+            t.input_tokens(),
+            t.cache_read_tokens(),
+            t.cache_write_tokens(),
+            t.cache_write_1h_tokens(),
+            t.output_tokens(),
+            t.reasoning_tokens(),
+            t.thinking_chars(),
+            tz_cache,
+        );
+    }
+
+    pub fn finish(mut self, last_turn_archive_sig: Option<LastTurnArchiveSig>) -> SessionSummaryData {
+        // Compute dominant real model for any early checkpoint/unknown turns before first real model.
+        let fallback_real: Option<Arc<str>> = self
+            .model_totals
+            .iter()
+            .filter(|(m, all_cp, _)| !*all_cp && !is_compaction_model(m) && m.as_ref() != "unknown")
+            .max_by(|(na, _, ta), (nb, _, tb)| ta.cmp(tb).then_with(|| na.as_ref().cmp(nb.as_ref())))
+            .map(|(m, _, _)| Arc::clone(m));
+
+        for p in self.pending_early.drain(..) {
+            let price_model = fallback_real
+                .as_ref()
+                .map(Arc::clone)
+                .unwrap_or_else(|| Arc::clone(&p.model));
+            Self::add_to_bucket(
+                &mut self.buckets,
+                p.local_date,
+                p.model,
+                price_model,
+                p.ctx_tier,
+                p.input_tokens,
+                p.cache_read_tokens,
+                p.cache_write_tokens,
+                p.cache_write_1h_tokens,
+                p.output_tokens,
+                p.peak_context,
+            );
+        }
+
+        let primary_model = self
+            .model_totals
+            .iter()
+            .max_by(|(na, cp_a, ta), (nb, cp_b, tb)| {
+                cp_b.cmp(cp_a)
+                    .then_with(|| ta.cmp(tb))
+                    .then_with(|| na.as_ref().cmp(nb.as_ref()))
+            })
+            .map(|(m, _, _)| Arc::clone(m))
+            .unwrap_or_else(|| intern_str("-"));
+
+        let mut models: Vec<Arc<str>> = self.model_totals.into_iter().map(|(m, _, _)| m).collect();
+        models.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
+
+        let active_duration_secs = if self.ts_count == 0 {
+            0
+        } else if self.ts_count == 1 {
+            15
+        } else {
+            self.active_secs_raw.max(15)
+        };
+
+        SessionSummaryData {
+            turns_count: self.turns_count,
+            buckets: self.buckets.into_boxed_slice(),
+            models: models.into_boxed_slice(),
+            primary_model,
+            first_time_utc: self.first_time_utc,
+            last_time_utc: self.last_time_utc,
+            active_duration_secs,
+            active_secs_raw: self.active_secs_raw,
+            ts_count: self.ts_count,
+            compaction_count: self.compaction_count,
+            thinking_turns: self.thinking_turns,
+            last_turn_archive_sig,
+        }
+    }
+}
+
+impl SessionSummaryData {
+    /// Compresses a full `TurnRecord` slice into compact `SessionSummaryData` with exact
+    /// active-duration handling (even if turn timestamps are out of order).
+    pub fn from_turns(turns: &[TurnRecord], tz_cache: &mut LocalTzCache) -> Self {
+        let mut acc = SummaryAccumulator::new();
+        for t in turns {
+            acc.push_turn(t, tz_cache);
+        }
+        let last_sig = turns
+            .last()
+            .map(|t| last_turn_archive_sig_from(t, t.tool_count()));
+        let mut summary = acc.finish(last_sig);
+        summary.active_duration_secs = crate::stats::compute_active_duration_secs(turns);
+        summary
+    }
+}
+
+/// Shared SIMD-accelerated JSON whitespace/string/value byte skippers used by both the AGY
+/// byte-level transcript parser and `archive.rs` streaming raw-JSON pass-through merger.
+#[inline]
+pub(crate) fn skip_json_ws_bytes(b: &[u8], pos: &mut usize) {
+    while *pos < b.len() {
+        match b[*pos] {
+            b' ' | b'\t' | b'\r' | b'\n' => *pos += 1,
+            _ => break,
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn skip_json_string_bytes(b: &[u8], pos: &mut usize) -> Option<()> {
+    if b.get(*pos) != Some(&b'"') {
+        return None;
+    }
+    let mut i = *pos + 1;
+    loop {
+        let rel = memchr::memchr2(b'"', b'\\', &b[i..])?;
+        i += rel;
+        if b[i] == b'"' {
+            *pos = i + 1;
+            return Some(());
+        }
+        i += 1;
+        let esc = *b.get(i)?;
+        if esc == b'u' {
+            if i + 5 > b.len() {
+                return None;
+            }
+            i += 5;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Skips any well-balanced JSON value (`object`, `array`, `string`, `number`, `bool`, `null`).
+/// Validates nesting up to depth 64 via a bitset stack; deeper or malformed values return `None`.
+pub(crate) fn skip_json_value_bytes(b: &[u8], pos: &mut usize) -> Option<()> {
+    skip_json_ws_bytes(b, pos);
+    let first = *b.get(*pos)?;
+    match first {
+        b'"' => skip_json_string_bytes(b, pos),
+        b'{' | b'[' => {
+            let mut open_is_brace: u64 = if first == b'{' { 1 } else { 0 };
+            let mut depth: u32 = 1;
+            let mut i = *pos + 1;
+            while i < b.len() {
+                match b[i] {
+                    b'"' => {
+                        let mut p = i;
+                        skip_json_string_bytes(b, &mut p)?;
+                        i = p;
+                    }
+                    b'{' => {
+                        if depth >= 64 {
+                            return None;
+                        }
+                        open_is_brace |= 1u64 << depth;
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'[' => {
+                        if depth >= 64 {
+                            return None;
+                        }
+                        open_is_brace &= !(1u64 << depth);
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' => {
+                        depth -= 1;
+                        if ((open_is_brace >> depth) & 1) == 0 {
+                            return None;
+                        }
+                        i += 1;
+                        if depth == 0 {
+                            *pos = i;
+                            return Some(());
+                        }
+                    }
+                    b']' => {
+                        depth -= 1;
+                        if ((open_is_brace >> depth) & 1) != 0 {
+                            return None;
+                        }
+                        i += 1;
+                        if depth == 0 {
+                            *pos = i;
+                            return Some(());
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+        b't' if b[*pos..].starts_with(b"true") => {
+            *pos += 4;
+            Some(())
+        }
+        b'f' if b[*pos..].starts_with(b"false") => {
+            *pos += 5;
+            Some(())
+        }
+        b'n' if b[*pos..].starts_with(b"null") => {
+            *pos += 4;
+            Some(())
+        }
+        b'-' | b'0'..=b'9' => {
+            let mut i = *pos + 1;
+            while i < b.len()
+                && matches!(
+                    b[i],
+                    b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+                )
+            {
+                i += 1;
+            }
+            *pos = i;
+            Some(())
+        }
+        _ => None,
     }
 }
 
@@ -492,6 +1191,10 @@ pub struct ParsedSession {
     pub parent_id: Option<String>,
     pub parent_title: String,
     pub turns: Arc<[TurnRecord]>,
+    pub tool_pool: Arc<[StrId]>,
+    /// Populated only in `summary_only` pill mode; when `Some`, `turns` contains at most the
+    /// single latest turn (with empty tool span) for `latest_context()`.
+    pub summary: Option<Arc<SessionSummaryData>>,
     pub last_file_mtime_utc: Option<DateTime<Utc>>,
     pub last_step_running: bool,
     pub is_running_hint: bool,
@@ -532,7 +1235,7 @@ pub enum AdapterPoll {
 
 /// Adapter interface for a single local AI coding agent log root.
 /// Implementations own their per-file `(mtime, size)` incremental cache and tail offsets.
-pub trait SourceAdapter {
+pub trait SourceAdapter: Send {
     fn kind(&self) -> SourceKind;
     fn root(&self) -> &Path;
     fn scan(&mut self, scan_now_utc: DateTime<Utc>) -> SourceScanResult;
@@ -549,6 +1252,16 @@ pub trait SourceAdapter {
         None
     }
 
+    /// Temporarily releases the adapter's reference to `turns` for `cid` so `build_priced_session`
+    /// can mutate `Arc<[TurnRecord]>` in place via `Arc::get_mut` with zero cloning.
+    /// When this returns `true`, caller MUST subsequently call `restore_priced_turns(cid, priced)`.
+    fn release_turns_for_pricing(&mut self, _cid: &str, _turns: &Arc<[TurnRecord]>) -> bool {
+        false
+    }
+
+    /// Re-attaches the priced `Arc<[TurnRecord]>` after `release_turns_for_pricing` returned `true`.
+    fn restore_priced_turns(&mut self, _cid: &str, _priced_turns: &Arc<[TurnRecord]>) {}
+
     /// Replaces the adapter's cached unpriced `Arc<[TurnRecord]>` with the scanner's priced
     /// `Arc<[TurnRecord]>` so adapter cache, scanner, and snapshot share ONE single allocation
     /// (eliminating dual turn-array retention).
@@ -563,6 +1276,17 @@ pub trait SourceAdapter {
     /// Optional fallback metadata lookup `(title, workspace)` for a parent session ID that
     /// had zero parsed turns (e.g. Antigravity annotations/metadata cache or index files).
     fn lookup_session_hint(&mut self, _cid: &str) -> Option<(String, String)> {
+        None
+    }
+
+    /// Enables or disables lightweight `summary_only` pill mode (no historical `TurnRecord`
+    /// arrays or `tool_names` retained in RAM). Default `false`.
+    fn set_summary_only(&mut self, _enabled: bool) {}
+
+    /// On-demand full-turn loader for a single `cid` used during `archive.json` streaming flush
+    /// when `summary_only` mode is active. Must enforce full `SafeFs` verification and MUST NOT
+    /// retain historical turns in the adapter's persistent cache.
+    fn load_full_session(&mut self, _cid: &str, _scan_now_utc: DateTime<Utc>) -> Option<ParsedSession> {
         None
     }
 
@@ -801,6 +1525,32 @@ pub fn build_adapter(kind: SourceKind, root: PathBuf) -> Box<dyn SourceAdapter> 
 }
 
 // ---------- Zero-DOM Serde Deserialization Primitives ----------
+
+/// Zero-allocation JSON object key when deserializing from `&[u8]` / `&str`, falling back to
+/// `Cow::Owned` only when a key contains JSON escape sequences or streams from `BufReader`.
+pub(crate) struct KeyStr<'de>(pub Cow<'de, str>);
+
+impl<'de> Deserialize<'de> for KeyStr<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = KeyStr<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a JSON object key")
+            }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(KeyStr(Cow::Borrowed(v)))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(KeyStr(Cow::Owned(v.to_string())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(KeyStr(Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_str(V)
+    }
+}
 
 /// Lossy `u64` deserializer matching `val_to_u64` semantics without allocating a `Value` DOM.
 /// Accepts integers, floats, numeric strings, and gracefully ignores null/unexpected JSON types.
@@ -1152,13 +1902,13 @@ impl<'de> Deserialize<'de> for FlexTimestamp {
     }
 }
 
-/// Lossy interned `Arc<str>` deserializer (returns `None` on non-string or empty/whitespace-only).
-pub(crate) fn deserialize_trimmed_interned<'de, D: Deserializer<'de>>(
+/// Lossy interned `StrId` deserializer (returns `None` on non-string or empty/whitespace-only).
+pub(crate) fn deserialize_trimmed_interned_id<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<Arc<str>>, D::Error> {
+) -> Result<Option<StrId>, D::Error> {
     struct V;
     impl<'de> Visitor<'de> for V {
-        type Value = Option<Arc<str>>;
+        type Value = Option<StrId>;
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
             f.write_str("optional string")
         }
@@ -1167,7 +1917,7 @@ pub(crate) fn deserialize_trimmed_interned<'de, D: Deserializer<'de>>(
             if t.is_empty() {
                 Ok(None)
             } else {
-                Ok(Some(crate::stats::intern_str(t)))
+                Ok(Some(intern_str_id(t)))
             }
         }
         fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
@@ -1200,12 +1950,12 @@ pub(crate) fn deserialize_trimmed_interned<'de, D: Deserializer<'de>>(
     deserializer.deserialize_any(V)
 }
 
-/// Wrapper for `de::DeserializeSeed` that borrows `&str` to parse into `Option<Arc<str>>`.
-pub(crate) struct InternedStrSeed;
-impl<'de> de::DeserializeSeed<'de> for InternedStrSeed {
-    type Value = Option<Arc<str>>;
+/// Wrapper for `de::DeserializeSeed` that borrows `&str` to parse into `Option<StrId>`.
+pub(crate) struct InternedStrIdSeed;
+impl<'de> de::DeserializeSeed<'de> for InternedStrIdSeed {
+    type Value = Option<StrId>;
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserialize_trimmed_interned(deserializer)
+        deserialize_trimmed_interned_id(deserializer)
     }
 }
 
@@ -1288,10 +2038,121 @@ pub fn val_to_u64(val: Option<&Value>) -> u64 {
     }
 }
 
-pub fn parse_rfc3339_utc(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s.trim())
+#[inline]
+fn parse_2_digits(b: &[u8], i: usize) -> Option<u32> {
+    let d0 = b[i].wrapping_sub(b'0');
+    let d1 = b[i + 1].wrapping_sub(b'0');
+    if d0 < 10 && d1 < 10 {
+        Some((d0 as u32) * 10 + (d1 as u32))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn parse_4_digits(b: &[u8], i: usize) -> Option<i32> {
+    let hi = parse_2_digits(b, i)?;
+    let lo = parse_2_digits(b, i + 2)?;
+    Some((hi * 100 + lo) as i32)
+}
+
+/// Fast byte-level RFC3339 parser for standard `YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)` timestamps,
+/// falling back to `chrono::DateTime::parse_from_rfc3339` for any exotic/edge-case syntax.
+#[inline]
+pub(crate) fn parse_rfc3339_utc_bytes(raw: &[u8]) -> Option<DateTime<Utc>> {
+    // Trim leading/trailing ASCII whitespace without allocating.
+    let mut start = 0usize;
+    let mut end = raw.len();
+    while start < end && raw[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && raw[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let b = &raw[start..end];
+
+    if b.len() >= 20
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && (b[10] == b'T' || b[10] == b't' || b[10] == b' ')
+        && b[13] == b':'
+        && b[16] == b':'
+    {
+        if let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(se)) = (
+            parse_4_digits(b, 0),
+            parse_2_digits(b, 5),
+            parse_2_digits(b, 8),
+            parse_2_digits(b, 11),
+            parse_2_digits(b, 14),
+            parse_2_digits(b, 17),
+        ) {
+            // Defer leap-second `se == 60` cleanly to chrono.
+            if se < 60 {
+                let mut idx = 19usize;
+                let mut nanos = 0u32;
+                let mut frac_ok = true;
+                if idx < b.len() && b[idx] == b'.' {
+                    idx += 1;
+                    let frac_start = idx;
+                    let mut scale = 100_000_000u32;
+                    while idx < b.len() && b[idx].is_ascii_digit() {
+                        if scale > 0 {
+                            nanos += ((b[idx] - b'0') as u32) * scale;
+                            scale /= 10;
+                        }
+                        idx += 1;
+                    }
+                    // Require at least 1 fractional digit and <= 9 digits on fast path.
+                    if idx == frac_start || (idx - frac_start) > 9 {
+                        frac_ok = false;
+                    }
+                }
+                if frac_ok {
+                    if idx + 1 == b.len() && (b[idx] == b'Z' || b[idx] == b'z') {
+                        if let Some(ndt) = NaiveDate::from_ymd_opt(y, mo, d)
+                            .and_then(|nd| nd.and_hms_nano_opt(h, mi, se, nanos))
+                        {
+                            return Some(Utc.from_utc_datetime(&ndt));
+                        }
+                    } else if idx + 6 == b.len()
+                        && (b[idx] == b'+' || b[idx] == b'-')
+                        && b[idx + 3] == b':'
+                    {
+                        if let (Some(oh), Some(om)) =
+                            (parse_2_digits(b, idx + 1), parse_2_digits(b, idx + 4))
+                        {
+                            if oh < 24 && om < 60 {
+                                let offset_secs = (oh * 3600 + om * 60) as i32;
+                                let signed = if b[idx] == b'-' {
+                                    -offset_secs
+                                } else {
+                                    offset_secs
+                                };
+                                if let (Some(off), Some(ndt)) = (
+                                    FixedOffset::east_opt(signed),
+                                    NaiveDate::from_ymd_opt(y, mo, d)
+                                        .and_then(|nd| nd.and_hms_nano_opt(h, mi, se, nanos)),
+                                ) {
+                                    if let Some(dt) = off.from_local_datetime(&ndt).single() {
+                                        return Some(dt.with_timezone(&Utc));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    std::str::from_utf8(b)
         .ok()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| dt.with_timezone(&Utc))
+}
+
+pub fn parse_rfc3339_utc(s: &str) -> Option<DateTime<Utc>> {
+    parse_rfc3339_utc_bytes(s.as_bytes())
 }
 
 /// Parses an RFC3339 string or numeric Unix timestamp (seconds or milliseconds) into `DateTime<Utc>`.
@@ -1430,5 +2291,56 @@ mod tests {
         assert_eq!(clean_single_line("  hello\n\t world  ", 20), "hello world");
         assert_eq!(clean_single_line("abcdef", 4), "abc…");
         assert_eq!(clean_single_line("abc   ", 3), "abc");
+    }
+
+    #[test]
+    fn test_single_open_handle_verification_and_rfc3339_fast_parity() {
+        let base = std::env::temp_dir().join(format!("agy_gauge_handle_ver_{}", std::process::id()));
+        let outside = std::env::temp_dir()
+            .join(format!("agy_gauge_handle_outside_{}.txt", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("sub")).unwrap();
+        let inside = base.join("sub").join("log.jsonl");
+        fs::write(&inside, "line1\n").unwrap();
+        fs::write(&outside, "secret\n").unwrap();
+
+        let canon_root = fs::canonicalize(&base).unwrap();
+        // Regular file inside root passes single-open handle verification.
+        let (sig, mut fh) = open_and_verify_file_under_canon_root(&inside, &canon_root)
+            .expect("inside file must pass single-open verification");
+        assert_eq!(sig.len, 6);
+        let mut s = String::new();
+        fh.read_to_string(&mut s).unwrap();
+        assert_eq!(s, "line1\n");
+
+        // External file, parent traversal, and directory must all be rejected.
+        assert!(open_and_verify_file_under_canon_root(&outside, &canon_root).is_none());
+        let traversal = base.join("sub").join("..").join("..").join(outside.file_name().unwrap());
+        assert!(open_and_verify_file_under_canon_root(&traversal, &canon_root).is_none());
+        assert!(open_and_verify_file_under_canon_root(&base.join("sub"), &canon_root).is_none());
+
+        // Fast RFC3339 parser must match chrono::DateTime::parse_from_rfc3339 bit-for-bit.
+        let cases = [
+            "2026-11-28T12:15:20Z",
+            "2026-11-28T12:15:20.5Z",
+            "2026-11-28T12:15:20.123456Z",
+            "2026-11-28T12:15:20.123456789Z",
+            "2026-11-28T12:15:20.123456789123Z",
+            "2026-11-28T20:15:20+08:00",
+            "2026-11-28T06:45:20.250-05:30",
+            "  2026-11-28t12:15:20z  ",
+            "2026-02-29T00:00:00Z", // invalid non-leap date
+            "not-a-timestamp",
+            "",
+        ];
+        for raw in cases {
+            let expected = DateTime::parse_from_rfc3339(raw.trim())
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc));
+            assert_eq!(parse_rfc3339_utc(raw), expected, "mismatch for {raw:?}");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_file(&outside);
     }
 }

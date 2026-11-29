@@ -5,10 +5,11 @@
 //!
 //! Craft & Architecture:
 //!   - Bottom-right per-pixel-alpha floating pill (live CPU sparkline + radial RAM ring)
-//!     rendered via Direct2D software DC + `UpdateLayeredWindow` (~8-11 MB permanent RAM).
+//!     rendered via pure CPU-SDF + 2x-supersampled GDI text -> `UpdateLayeredWindow`
+//!     (zero Direct2D/DirectWrite/WARP in the resident pill process).
 //!   - Curated Obsidian Charcoal & Warm Paper editorial themes (zero neon AI clichés).
-//!   - Clicking launches an independent `--dashboard-only` process so closing the dashboard
-//!     reclaims 100% of its memory back to the OS immediately.
+//!   - Clicking launches an independent `--dashboard-only` process (`ID2D1HwndRenderTarget`)
+//!     so closing the dashboard reclaims 100% of its memory back to the OS immediately.
 
 mod d2d;
 mod dashboard;
@@ -21,7 +22,10 @@ use std::cell::RefCell;
 #[cfg(test)]
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Write as _};
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use chrono::{Local, NaiveDate, Timelike, Utc};
@@ -30,8 +34,8 @@ use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, GetDC,
-    InvalidateRect, ReleaseDC, SetBkColor, SetTextColor, UpdateWindow, CLEARTYPE_QUALITY,
+    BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint,
+    InvalidateRect, SetBkColor, SetTextColor, UpdateWindow, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_MODERN, FW_NORMAL, HBRUSH, HDC, HFONT,
     HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
@@ -45,7 +49,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetWindowRect,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
     GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, KillTimer, LoadCursorW,
     LoadImageW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
     SetCursor, SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu,
@@ -66,6 +70,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WM_APP_SYNC_META: u32 = WM_APP_TRAY + 1;
 const WM_APP_FILES_CHANGED: u32 = WM_APP_TRAY + 2;
+const WM_APP_DASH_STATE: u32 = WM_APP_TRAY + 4;
+const WM_APP_OPEN_SESSIONS_TAB: u32 = WM_APP_TRAY + 5;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RES_ICON_NORMAL: u16 = 1;
 const RES_ICON_WARN: u16 = 2;
 const RES_ICON_CRIT: u16 = 3;
@@ -141,7 +148,18 @@ const TIMER_TOKENS: usize = 2;
 const TIMER_TRAY_HOVER: usize = 3;
 const TIMER_PILL_SURFACE_IDLE: usize = 4;
 const TIMER_FILES_DEBOUNCE: usize = 5;
-const TIMER_POST_HIDE_COMPACT: usize = 6;
+const TIMER_SEARCH_DEBOUNCE: usize = 7;
+
+const SEARCH_DEBOUNCE_MS: u32 = 70;
+
+#[inline]
+fn search_debounce_delay_ms(query: &str) -> Option<u32> {
+    if query.is_empty() {
+        None
+    } else {
+        Some(SEARCH_DEBOUNCE_MS)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditTarget {
@@ -820,6 +838,7 @@ fn system_icon_metrics_for_dpi(dpi: u32) -> ((i32, i32), (i32, i32)) {
 /// double-freeing fallback handles.
 struct AppIcons {
     class_sm_fallback: HICON,
+    class_dpi: u32,
     tray_normal: HICON,
     tray_warn: Option<HICON>,
     tray_crit: Option<HICON>,
@@ -846,6 +865,7 @@ impl AppIcons {
         };
         Self {
             class_sm_fallback,
+            class_dpi: dpi,
             tray_normal,
             tray_warn: None,
             tray_crit: None,
@@ -925,6 +945,13 @@ impl AppIcons {
         if hwnd.0.is_null() || self.dash_dpi == dpi {
             return;
         }
+        // `GaugeDashboardClass` already registered the exact `class_dpi` big/small HICONs;
+        // avoid loading 2 duplicate HICONs on primary-DPI opens/reopens.
+        if dpi == self.class_dpi {
+            self.clear_dashboard_icons_for_hwnd(Some(hwnd));
+            self.dash_dpi = dpi;
+            return;
+        }
         let ((big_w, big_h), (sm_w, sm_h)) = system_icon_metrics_for_dpi(dpi);
         let big = load_res_icon(RES_ICON_NORMAL, big_w, big_h);
         let sm = load_res_icon(RES_ICON_NORMAL, sm_w, sm_h);
@@ -956,11 +983,23 @@ impl AppIcons {
         self.dash_dpi = dpi;
     }
 
-    fn clear_dashboard_icons(&mut self) {
+    fn clear_dashboard_icons_for_hwnd(&mut self, hwnd: Option<HWND>) {
         let prev_big = self.dash_big.take();
         let prev_sm = self.dash_sm.take();
         self.dash_dpi = 0;
         unsafe {
+            // Reset WM_SETICON back to class icons strictly BEFORE destroying owned HICONs
+            // so a still-alive hidden dashboard HWND never references a destroyed handle.
+            if let Some(h) = hwnd {
+                if !h.0.is_null() {
+                    if prev_big.is_some() {
+                        let _ = SendMessageW(h, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(0));
+                    }
+                    if prev_sm.is_some() {
+                        let _ = SendMessageW(h, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(0));
+                    }
+                }
+            }
             if let Some(old) = prev_big {
                 if !old.0.is_null() && Some(old) != prev_sm {
                     let _ = DestroyIcon(old);
@@ -972,6 +1011,10 @@ impl AppIcons {
                 }
             }
         }
+    }
+
+    fn clear_dashboard_icons(&mut self) {
+        self.clear_dashboard_icons_for_hwnd(None);
     }
 }
 
@@ -1077,13 +1120,17 @@ struct TrayAlertSig {
 }
 
 struct AppState {
-    factories: D2DFactories,
-    fonts: Fonts,
+    /// Direct2D/DirectWrite factories & fonts: strictly `None` in the resident pill process
+    /// (zero WARP/DWrite footprint), populated ONLY in `--dashboard-only` processes.
+    factories: Option<D2DFactories>,
+    fonts: Option<Fonts>,
     icons: AppIcons,
     scanner: IncrementalScanner,
     snapshot: ScanSnapshot,
     snapshot_gen: u64,
     telemetry: SystemTelemetry,
+    forward_args: Vec<String>,
+    last_dash_spawn: Option<Instant>,
 
     pill_hwnd: HWND,
     pill_renderer: PillRenderer,
@@ -1136,6 +1183,7 @@ struct AppState {
     cached_today_date: NaiveDate,
     cached_today_key: String,
     cached_alert_severity: quota::AlertSeverity,
+    has_running_session: bool,
     next_midnight_check: Instant,
     last_running_expire_check: Instant,
     last_tray_alert_sig: Option<TrayAlertSig>,
@@ -1148,6 +1196,7 @@ struct AppState {
     session_locked: bool,
     display_off: bool,
     files_debounce_armed: bool,
+    search_debounce_armed: bool,
     last_scan_at: Instant,
     dir_watcher: Option<DirWatcher>,
     wts_registered_hwnd: HWND,
@@ -1160,6 +1209,7 @@ struct AppState {
     dash_visible: bool,
     dash_tracking: bool,
     dash_monitor_index: usize,
+    dash_frame_dark: Option<bool>,
     dashboard_only: bool,
 }
 
@@ -1181,7 +1231,10 @@ fn dashboard_rect_for_monitor(monitor_index: usize, pill_hwnd: HWND) -> (i32, i3
     let scale = if !pill_hwnd.0.is_null() {
         window_dpi_scale(pill_hwnd)
     } else {
-        1.25
+        dpi_for_point(
+            (work.left + work.right) / 2,
+            (work.top + work.bottom) / 2,
+        ) / 96.0
     };
     let avail_w = work.right - work.left;
     let avail_h = work.bottom - work.top;
@@ -1192,115 +1245,156 @@ fn dashboard_rect_for_monitor(monitor_index: usize, pill_hwnd: HWND) -> (i32, i3
     (wx, wy, ww, wh)
 }
 
-fn toggle_dashboard_safe() {
-    let (local_hwnd, local_visible) = with_app(|app| (app.dash_hwnd, app.dash_visible))
-        .unwrap_or((None, false));
-    if let Some(h) = local_hwnd {
-        let actually_shown = unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() };
-        if local_visible && actually_shown {
-            hide_dashboard_safe();
-            return;
+fn notify_pill_dash_state(open: bool) {
+    unsafe {
+        if let Ok(pill) = FindWindowW(w!("GaugePillClass"), None) {
+            if !pill.0.is_null() {
+                let _ = PostMessageW(
+                    pill,
+                    WM_APP_DASH_STATE,
+                    WPARAM(usize::from(open)),
+                    LPARAM(0),
+                );
+            }
         }
-        open_or_focus_dashboard_safe();
+    }
+}
+
+fn spawn_dashboard_process(open_sessions_tab: bool) -> bool {
+    let params = with_app(|app| {
+        if app
+            .last_dash_spawn
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(350))
+        {
+            return None;
+        }
+        app.last_dash_spawn = Some(Instant::now());
+        if !app.self_test_mode {
+            save_user_prefs(&app.to_prefs());
+        }
+        Some((app.monitor_index, app.forward_args.clone()))
+    })
+    .flatten();
+    let Some((mon_idx, forward_args)) = params else {
+        return false;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg("--dashboard-only")
+        .arg("--monitor")
+        .arg(mon_idx.to_string())
+        .args(&forward_args)
+        .creation_flags(CREATE_NO_WINDOW);
+    if open_sessions_tab {
+        cmd.arg("--tab").arg("sessions");
+    }
+    cmd.spawn().is_ok()
+}
+
+fn toggle_dashboard_safe() {
+    let dash_only = with_app(|app| app.dashboard_only).unwrap_or(false);
+    if dash_only {
+        hide_dashboard_safe();
         return;
     }
     unsafe {
         if let Ok(existing) = FindWindowW(w!("GaugeDashboardClass"), None) {
-            if !existing.0.is_null() && IsWindowVisible(existing).as_bool() && !IsIconic(existing).as_bool() {
-                let _ = PostMessageW(existing, WM_CLOSE, WPARAM(0), LPARAM(0));
+            if !existing.0.is_null() {
+                if IsWindowVisible(existing).as_bool() && !IsIconic(existing).as_bool() {
+                    let _ = PostMessageW(existing, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    with_app(|app| {
+                        app.dash_visible = false;
+                        app.redraw_pill();
+                        app.sync_timers();
+                    });
+                    return;
+                }
+                let _ = ShowWindow(existing, SW_RESTORE);
+                let _ = SetForegroundWindow(existing);
+                let _ = InvalidateRect(existing, None, false);
+                with_app(|app| {
+                    app.dash_visible = true;
+                    app.redraw_pill();
+                    app.sync_timers();
+                });
                 return;
             }
         }
     }
-    open_or_focus_dashboard_safe();
+    let _ = spawn_dashboard_process(false);
 }
 
 fn open_or_focus_dashboard_safe() {
-    let local_info = with_app(|app| {
-        app.dash_hwnd.map(|hwnd| {
-            let moved_mon = app.dash_monitor_index != app.monitor_index;
-            let fallback_rect = dashboard_rect_for_monitor(app.monitor_index, app.pill_hwnd);
-            if moved_mon {
-                app.dash_monitor_index = app.monitor_index;
-            }
-            app.dash_visible = true;
-            (hwnd, app.light_theme, moved_mon, fallback_rect)
-        })
-    })
-    .flatten();
-
-    if let Some((hwnd, light, moved_mon, fallback_rect)) = local_info {
-        with_app(|app| {
-            app.cancel_post_hide_compact();
-            if app.telemetry_timer_ms == 0 {
-                app.telemetry.sample();
-            }
-            if app.dash_view.as_ref().is_some_and(|v| v.active_tab == Tab::System) {
-                app.telemetry.refresh_self_private_mb();
-            }
-            app.sync_timers();
-        });
-        unsafe {
-            let th = theme_for(light);
-            apply_win11_frame(hwnd, th.is_dark, th.caption_colorref);
-            // Always use SW_RESTORE if iconic (e.g., after Win+D / Win+M), otherwise SW_SHOW.
-            let was_iconic = IsIconic(hwnd).as_bool();
-            let _ = ShowWindow(hwnd, if was_iconic { SW_RESTORE } else { SW_SHOW });
-
-            // Guard against degenerate/off-screen rect (e.g., after monitor disconnect or minimized stub).
-            let mut rc = RECT::default();
-            let _ = GetWindowRect(hwnd, &mut rc);
-            let rw = rc.right - rc.left;
-            let rh = rc.bottom - rc.top;
-            let off_screen = monitor_index_for_point((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2).is_none();
-            if moved_mon || rw < 400 || rh < 300 || off_screen {
-                let (wx, wy, ww, wh) = fallback_rect;
-                let _ = SetWindowPos(hwnd, None, wx, wy, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
-            }
-            let _ = SetForegroundWindow(hwnd);
-            let _ = InvalidateRect(hwnd, None, false);
-            let _ = UpdateWindow(hwnd);
-        }
-        with_app(|app| app.redraw_pill());
-        ensure_pill_topmost_if_needed(false);
+    let dash_only = with_app(|app| app.dashboard_only).unwrap_or(false);
+    if dash_only {
+        create_dashboard_window_local(false);
         return;
     }
-
     unsafe {
         if let Ok(existing) = FindWindowW(w!("GaugeDashboardClass"), None) {
             if !existing.0.is_null() {
                 let _ = ShowWindow(existing, SW_RESTORE);
                 let _ = SetForegroundWindow(existing);
                 let _ = InvalidateRect(existing, None, false);
+                with_app(|app| {
+                    app.dash_visible = true;
+                    app.redraw_pill();
+                    app.sync_timers();
+                });
                 return;
             }
         }
     }
-    create_dashboard_window_local();
+    let _ = spawn_dashboard_process(false);
 }
 
-fn create_dashboard_window_local() {
-    let existing = with_app(|app| app.dash_hwnd).flatten();
-    if let Some(hwnd) = existing {
+fn create_dashboard_window_local(open_sessions_tab: bool) {
+    let existing = with_app(|app| {
+        app.dash_hwnd
+            .map(|h| (h, app.take_pending_win11_frame(), app.self_test_mode))
+    })
+    .flatten();
+    if let Some((hwnd, pending_frame, self_test)) = existing {
+        let win_dpi = (window_dpi_scale(hwnd) * 96.0).round() as u32;
         with_app(|app| {
-            app.cancel_post_hide_compact();
+            app.icons.apply_dashboard_icons_for_dpi(hwnd, win_dpi);
             app.dash_visible = true;
+            if open_sessions_tab {
+                if let Some(view) = &mut app.dash_view {
+                    view.open_sessions_tab();
+                }
+                app.pricing_edits.hide_five_edits(hwnd);
+            }
         });
         unsafe {
+            if let Some((is_dark, caption_colorref)) = pending_frame {
+                apply_win11_frame(hwnd, is_dark, caption_colorref);
+            }
             let cmd = if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW };
             let _ = ShowWindow(hwnd, cmd);
             let _ = SetForegroundWindow(hwnd);
             let _ = InvalidateRect(hwnd, None, false);
             let _ = UpdateWindow(hwnd);
         }
-        with_app(|app| app.redraw_pill());
-        ensure_pill_topmost_if_needed(false);
+        if !self_test {
+            notify_pill_dash_state(true);
+        }
         return;
     }
 
-    let Some((wx, wy, ww, wh, light, mon_idx)) = with_app(|app| {
+    let Some((wx, wy, ww, wh, light, mon_idx, self_test)) = with_app(|app| {
         let (wx, wy, ww, wh) = dashboard_rect_for_monitor(app.monitor_index, app.pill_hwnd);
-        (wx, wy, ww, wh, app.light_theme, app.monitor_index)
+        (
+            wx,
+            wy,
+            ww,
+            wh,
+            app.light_theme,
+            app.monitor_index,
+            app.self_test_mode,
+        )
     }) else {
         return;
     };
@@ -1349,16 +1443,20 @@ fn create_dashboard_window_local() {
             apply_win11_frame(hwnd, th.is_dark, th.caption_colorref);
             let win_dpi = (window_dpi_scale(hwnd) * 96.0).round() as u32;
             with_app(|app| {
-                app.cancel_post_hide_compact();
+                app.dash_frame_dark = Some(th.is_dark);
                 app.icons.apply_dashboard_icons_for_dpi(hwnd, win_dpi);
                 app.dash_hwnd = Some(hwnd);
-                app.dash_view = Some(DashboardView::new(
+                let mut view = DashboardView::new(
                     app.fresh_only,
                     app.date_scope,
                     app.cost_mode,
                     app.group_subagents,
                     app.privacy_mode,
-                ));
+                );
+                if open_sessions_tab {
+                    view.open_sessions_tab();
+                }
+                app.dash_view = Some(view);
                 app.dash_visible = true;
                 app.dash_monitor_index = mon_idx;
                 if app.telemetry_timer_ms == 0 {
@@ -1370,85 +1468,68 @@ fn create_dashboard_window_local() {
             let _ = SetForegroundWindow(hwnd);
             let _ = InvalidateRect(hwnd, None, false);
             let _ = UpdateWindow(hwnd);
-            with_app(|app| app.redraw_pill());
-            ensure_pill_topmost_if_needed(false);
+            if !self_test {
+                notify_pill_dash_state(true);
+            }
         }
     }
 }
 
 fn open_dashboard_to_sessions_tab_safe() {
-    open_or_focus_dashboard_safe();
-    with_app(|app| {
-        if let Some(view) = &mut app.dash_view {
-            view.open_sessions_tab();
+    let dash_only = with_app(|app| app.dashboard_only).unwrap_or(false);
+    if dash_only {
+        create_dashboard_window_local(true);
+        return;
+    }
+    unsafe {
+        if let Ok(existing) = FindWindowW(w!("GaugeDashboardClass"), None) {
+            if !existing.0.is_null() {
+                let _ = ShowWindow(existing, SW_RESTORE);
+                let _ = SetForegroundWindow(existing);
+                let _ = PostMessageW(existing, WM_APP_OPEN_SESSIONS_TAB, WPARAM(0), LPARAM(0));
+                with_app(|app| {
+                    app.dash_visible = true;
+                    app.redraw_pill();
+                    app.sync_timers();
+                });
+                return;
+            }
         }
-        if let Some(dh) = app.dash_hwnd {
-            app.pricing_edits.hide_five_edits(dh);
-        }
-        app.invalidate_dashboard();
-    });
+    }
+    let _ = spawn_dashboard_process(true);
 }
 
 fn hide_dashboard_safe() {
-    let (hwnd, dash_only, pill_hwnd, self_test) = with_app(|app| {
-        app.dash_visible = false;
-        if let Some(dh) = app.dash_hwnd {
-            app.pricing_edits.destroy_all_edits(dh);
-        }
-        app.pricing_edits.release_gdi();
-        // Drop DashFonts COM objects strictly BEFORE view.on_hide() drops dash_factories.
-        app.fonts.release_dashboard_fonts();
-        if let Some(view) = &mut app.dash_view {
-            view.mouse_dip = None;
-            view.pricing_focused_field = None;
-            view.search_focused = false;
-            view.custom_date_focused = None;
-            // Release offscreen DIB, isolated dashboard D2D/WARP factory, cloned session caches & redactor.
-            view.on_hide();
-        }
-        app.factories.clear_measure_cache();
-        app.sync_timers();
-        (app.dash_hwnd, app.dashboard_only, app.pill_hwnd, app.self_test_mode)
-    })
-    .unwrap_or((None, false, HWND::default(), false));
-
-    if dash_only {
-        destroy_dashboard_safe();
-        return;
-    }
-    if let Some(h) = hwnd {
-        unsafe {
-            let _ = ShowWindow(h, SW_HIDE);
-        }
-        let pill_top = with_app(|app| {
-            app.redraw_pill();
-            (app.pill_hwnd, app.is_pill_effectively_topmost() && app.should_pill_be_visible())
-        });
-        if let Some((ph, true)) = pill_top {
-            apply_pill_topmost(ph, true, false);
-        }
-        compact_heap_and_trim_working_set();
-        // Arm a one-shot delayed compaction after async WARP/DWrite worker teardown settles.
-        if !self_test && !pill_hwnd.0.is_null() {
-            set_coalesced_timer(pill_hwnd, TIMER_POST_HIDE_COMPACT, 2_000, 250);
-        }
-    }
+    destroy_dashboard_safe();
 }
 
 fn destroy_dashboard_safe() {
-    let (hwnd, owner_hwnd, dash_only) = with_app(|app| {
+    let (hwnd, owner_hwnd, dash_only, self_test) = with_app(|app| {
         app.dash_visible = false;
-        app.cancel_post_hide_compact();
-        app.fonts.release_dashboard_fonts();
+        if let Some(dh) = app.dash_hwnd {
+            app.cancel_search_debounce(dh);
+            app.pricing_edits.destroy_all_edits(dh);
+        }
+        app.dash_frame_dark = None;
+        if let Some(fonts) = &mut app.fonts {
+            fonts.release_dashboard_fonts();
+        }
         app.dash_view = None;
         app.pricing_edits.reset_handles();
         app.pricing_edits.release_gdi();
         app.icons.clear_dashboard_icons();
-        app.factories.clear_measure_cache();
+        if let Some(factories) = &app.factories {
+            factories.clear_measure_cache();
+        }
         app.sync_timers();
-        (app.dash_hwnd.take(), app.dash_owner_hwnd.take(), app.dashboard_only)
+        (
+            app.dash_hwnd.take(),
+            app.dash_owner_hwnd.take(),
+            app.dashboard_only,
+            app.self_test_mode,
+        )
     })
-    .unwrap_or((None, None, false));
+    .unwrap_or((None, None, false, false));
     if let Some(h) = hwnd {
         unsafe {
             let _ = DestroyWindow(h);
@@ -1468,6 +1549,9 @@ fn destroy_dashboard_safe() {
         }
     }
     if dash_only {
+        if !self_test {
+            notify_pill_dash_state(false);
+        }
         unsafe {
             PostQuitMessage(0);
         }
@@ -1661,19 +1745,137 @@ impl AppState {
         }
     }
 
-    fn cancel_post_hide_compact(&self) {
-        if !self.pill_hwnd.0.is_null() {
-            unsafe {
-                let _ = KillTimer(self.pill_hwnd, TIMER_POST_HIDE_COMPACT);
+    fn cancel_search_debounce(&mut self, hwnd: HWND) {
+        if self.search_debounce_armed {
+            self.search_debounce_armed = false;
+            if !hwnd.0.is_null() {
+                unsafe {
+                    let _ = KillTimer(hwnd, TIMER_SEARCH_DEBOUNCE);
+                }
             }
         }
     }
 
-    fn has_active_running_session(&self) -> bool {
-        self.snapshot
+    fn flush_search_debounce(&mut self, hwnd: HWND) {
+        if !self.search_debounce_armed {
+            return;
+        }
+        self.cancel_search_debounce(hwnd);
+        if self.pricing_edits.suppress_search_change {
+            return;
+        }
+        let q = self.pricing_edits.read_search_text();
+        if let Some(view) = &mut self.dash_view {
+            if view.search_query != q {
+                view.search_query = q;
+                view.scroll_rows = 0;
+                self.invalidate_dashboard();
+            }
+        }
+    }
+
+    fn take_pending_win11_frame(&mut self) -> Option<(bool, u32)> {
+        let th = theme_for(self.light_theme);
+        if self.dash_frame_dark == Some(th.is_dark) {
+            None
+        } else {
+            self.dash_frame_dark = Some(th.is_dark);
+            Some((th.is_dark, th.caption_colorref))
+        }
+    }
+
+    #[inline]
+    fn alert_level_u8(&self) -> u8 {
+        match self.cached_alert_severity {
+            quota::AlertSeverity::Normal => 0,
+            quota::AlertSeverity::Warn => 1,
+            quota::AlertSeverity::Critical => 2,
+        }
+    }
+
+    fn scan_has_running_session(snapshot: &ScanSnapshot) -> bool {
+        snapshot
             .sessions
             .iter()
             .any(|s| s.is_running_hint && !s.is_archived)
+    }
+
+    fn refresh_running_session_cache(&mut self) {
+        self.has_running_session = Self::scan_has_running_session(&self.snapshot);
+    }
+
+    #[inline]
+    fn has_active_running_session(&self) -> bool {
+        self.has_running_session
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_timer_intervals(
+        paused_power: bool,
+        dash_visible: bool,
+        pill_vis: bool,
+        pill_needs_cpu: bool,
+        pill_needs_ram: bool,
+        fullscreen_hidden: bool,
+        tray_hover_mode: bool,
+        pill_visible: bool,
+        hide_on_fullscreen: bool,
+        pill_eff_topmost: bool,
+        tray_pin_retries: u8,
+        recent_active: bool,
+        has_running: bool,
+        watcher_healthy: bool,
+    ) -> (u32, u32) {
+        if paused_power {
+            // Zero periodic wakeups while screen is locked or monitor is powered off;
+            // unlock/resume triggers an immediate refresh.
+            return (0, 0);
+        }
+        let pill_needs_sys = pill_needs_cpu || pill_needs_ram;
+        let desired_tel_ms: u32 = if dash_visible {
+            1000
+        } else if pill_vis && pill_needs_cpu {
+            1000
+        } else if pill_vis && pill_needs_ram {
+            2000
+        } else if fullscreen_hidden && !tray_hover_mode && pill_visible && hide_on_fullscreen {
+            // Lightweight guard so exiting fullscreen restores the pill promptly without sampling telemetry.
+            2000
+        } else if pill_vis && !pill_needs_sys {
+            if hide_on_fullscreen
+                || pill_eff_topmost
+                || tray_pin_retries > 0
+                || recent_active
+                || has_running
+            {
+                3000
+            } else {
+                0
+            }
+        } else if tray_pin_retries > 0 {
+            1000
+        } else {
+            0
+        };
+
+        // Health-aware safety fallback polling alongside instant `DirWatcher` targeted hints:
+        // Healthy watcher: 30s active / 60s idle (running hints expire every 10s with 0 syscalls).
+        // Unhealthy/unavailable watcher: 3s active / 15s idle / 30s hidden.
+        let desired_tok_ms: u32 = if watcher_healthy {
+            if dash_visible || has_running || recent_active {
+                30_000
+            } else {
+                60_000
+            }
+        } else if dash_visible || has_running || recent_active {
+            3_000
+        } else if !pill_vis {
+            30_000
+        } else {
+            15_000
+        };
+
+        (desired_tel_ms, desired_tok_ms)
     }
 
     fn compute_next_midnight_check(now_inst: Instant, now_local: chrono::DateTime<Local>) -> Instant {
@@ -1725,39 +1927,29 @@ impl AppState {
         let pill_vis = self.should_pill_be_visible();
         let pill_needs_cpu = (self.pill_items & PILL_ITEM_CPU) != 0;
         let pill_needs_ram = (self.pill_items & PILL_ITEM_RAM) != 0;
-        let pill_needs_sys = pill_needs_cpu || pill_needs_ram;
         let recent_active = self
             .recent_activity_until
             .is_some_and(|t| Instant::now() < t);
         let has_running = self.has_active_running_session();
+        let watcher_healthy = self.dir_watcher.as_ref().is_some_and(DirWatcher::is_healthy);
 
-        let desired_tel_ms: u32 = if paused_power {
-            0
-        } else if self.dash_visible {
-            1000
-        } else if pill_vis && pill_needs_cpu {
-            1000
-        } else if pill_vis && pill_needs_ram {
-            2000
-        } else if self.fullscreen_hidden && !self.tray_hover_mode && self.pill_visible && self.hide_on_fullscreen {
-            // Lightweight guard so exiting fullscreen restores the pill promptly without sampling telemetry.
-            2000
-        } else if pill_vis && !pill_needs_sys {
-            if self.hide_on_fullscreen
-                || self.is_pill_effectively_topmost()
-                || self.tray_pin_retries > 0
-                || recent_active
-                || has_running
-            {
-                3000
-            } else {
-                0
-            }
-        } else if self.tray_pin_retries > 0 {
-            1000
-        } else {
-            0
-        };
+        let local_dash_vis = self.dashboard_only && self.dash_visible;
+        let (desired_tel_ms, desired_tok_ms) = Self::compute_timer_intervals(
+            paused_power,
+            local_dash_vis,
+            pill_vis,
+            pill_needs_cpu,
+            pill_needs_ram,
+            self.fullscreen_hidden,
+            self.tray_hover_mode,
+            self.pill_visible,
+            self.hide_on_fullscreen,
+            self.is_pill_effectively_topmost(),
+            self.tray_pin_retries,
+            recent_active,
+            has_running,
+            watcher_healthy,
+        );
 
         if desired_tel_ms != self.telemetry_timer_ms {
             if desired_tel_ms == 0 {
@@ -1775,36 +1967,20 @@ impl AppState {
             self.telemetry_timer_ms = desired_tel_ms;
         }
 
-        // Health-aware safety fallback polling alongside instant `DirWatcher` targeted hints:
-        // Healthy watcher: 30s active / 60s idle / 60s hidden or locked (running hints expire every 10s with 0 syscalls).
-        // Unhealthy/unavailable watcher: 3s active / 15s idle / 30s hidden or locked.
-        let watcher_healthy = self.dir_watcher.as_ref().is_some_and(DirWatcher::is_healthy);
-        let desired_tok_ms: u32 = if watcher_healthy {
-            if paused_power {
-                60_000
-            } else if self.dash_visible || has_running || recent_active {
-                30_000
-            } else {
-                60_000
-            }
-        } else if paused_power {
-            30_000
-        } else if self.dash_visible || has_running || recent_active {
-            3_000
-        } else if !pill_vis {
-            30_000
-        } else {
-            15_000
-        };
-
         if desired_tok_ms != self.tokens_timer_ms {
-            let tol = match desired_tok_ms {
-                0..=3000 => 500,
-                3001..=15000 => 2000,
-                15001..=30000 => 5000,
-                _ => 10_000,
-            };
-            set_coalesced_timer(hwnd, TIMER_TOKENS, desired_tok_ms, tol);
+            if desired_tok_ms == 0 {
+                unsafe {
+                    let _ = KillTimer(hwnd, TIMER_TOKENS);
+                }
+            } else {
+                let tol = match desired_tok_ms {
+                    0..=3000 => 500,
+                    3001..=15000 => 2000,
+                    15001..=30000 => 5000,
+                    _ => 10_000,
+                };
+                set_coalesced_timer(hwnd, TIMER_TOKENS, desired_tok_ms, tol);
+            }
             self.tokens_timer_ms = desired_tok_ms;
         }
     }
@@ -1828,8 +2004,6 @@ impl AppState {
             .map(|t| Instant::now() < t)
             .unwrap_or(false);
         if let Ok(pos) = self.pill_renderer.render(
-            &self.factories,
-            &self.fonts,
             self.pill_hwnd,
             dpi,
             self.monitor_index,
@@ -2234,18 +2408,33 @@ impl AppState {
         }
         let pill_vis = self.should_pill_be_visible();
         let pill_needs_sys = (self.pill_items & (PILL_ITEM_CPU | PILL_ITEM_RAM)) != 0;
-        let sampled = self.dash_visible || (pill_vis && pill_needs_sys);
+        let local_dash_vis = self.dashboard_only && self.dash_visible;
+        let sampled = local_dash_vis || (pill_vis && pill_needs_sys);
         if sampled {
             self.telemetry.sample();
         }
 
         let mut need_pill_redraw = (sampled && pill_needs_sys) || date_rolled;
 
+        // If the out-of-process dashboard died externally (e.g. Task Manager), clear the pill rim glow.
+        if !self.dashboard_only && self.dash_visible {
+            let still_open = unsafe {
+                FindWindowW(w!("GaugeDashboardClass"), None)
+                    .map(|h| !h.0.is_null() && IsWindowVisible(h).as_bool())
+                    .unwrap_or(false)
+            };
+            if !still_open {
+                self.dash_visible = false;
+                need_pill_redraw = true;
+            }
+        }
+
         // Zero-syscall O(active) expiry of stale running badges every 10s so TIMER_TOKENS can
         // safely stay at 30s/60s when DirWatcher is healthy.
         if now.duration_since(self.last_running_expire_check) >= Duration::from_secs(10) {
             self.last_running_expire_check = now;
             if self.scanner.expire_running_hints_only(&mut self.snapshot) {
+                self.refresh_running_session_cache();
                 self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
                 if let Some(view) = &mut self.dash_view {
                     view.mark_data_dirty();
@@ -2286,23 +2475,20 @@ impl AppState {
                     TelemetryRepaintMode::Skip => {}
                     TelemetryRepaintMode::PartialHero => {
                         let dpi = window_dpi_scale(hwnd) * 96.0;
-                        unsafe {
-                            let hdc = GetDC(hwnd);
-                            if !hdc.0.is_null() {
-                                let ok = view.repaint_hero_telemetry_only(
-                                    &self.factories,
-                                    &self.fonts,
-                                    hwnd,
-                                    hdc,
-                                    dpi,
-                                    &self.telemetry,
-                                    self.light_theme,
-                                );
-                                let _ = ReleaseDC(hwnd, hdc);
-                                if ok.is_err() {
-                                    let _ = InvalidateRect(hwnd, None, false);
-                                }
-                            } else {
+                        let ok = if let (Some(factories), Some(fonts)) = (&self.factories, &self.fonts) {
+                            view.repaint_hero_telemetry_only(
+                                factories,
+                                fonts,
+                                hwnd,
+                                dpi,
+                                &self.telemetry,
+                                self.light_theme,
+                            )
+                        } else {
+                            Err(windows::core::Error::empty())
+                        };
+                        if ok.is_err() {
+                            unsafe {
                                 let _ = InvalidateRect(hwnd, None, false);
                             }
                         }
@@ -2317,11 +2503,11 @@ impl AppState {
         }
         self.sync_timers();
 
-        // Throttle periodic Z-order health scan from 1s -> 5s (event-driven checks stay immediate).
+        // Throttle periodic Z-order health scan from 5s -> 15s (event-driven checks stay immediate).
         if !self.dashboard_only
             && self.is_pill_effectively_topmost()
             && self.should_pill_be_visible()
-            && now.duration_since(self.last_topmost_check) >= Duration::from_secs(5)
+            && now.duration_since(self.last_topmost_check) >= Duration::from_secs(15)
         {
             self.last_topmost_check = now;
             true
@@ -2346,6 +2532,7 @@ impl AppState {
         self.last_scan_at = Instant::now();
         let changed = force || date_rolled || delta.changed || delta.running_changed;
         if changed {
+            self.refresh_running_session_cache();
             self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
             let cur_tot = self.snapshot.agg.total.total_tokens();
             if cur_tot != self.last_total_tokens {
@@ -2766,6 +2953,9 @@ impl AppState {
                 if let Some(view) = &mut self.dash_view {
                     view.set_pricing_status(format!("已保存 {model}，全盘费用已实时重算"), false);
                 }
+                if let Some(dh) = self.dash_hwnd {
+                    broadcast_meta_sync(dh);
+                }
                 self.invalidate_dashboard();
             }
             Err(err) => {
@@ -2812,6 +3002,9 @@ impl AppState {
                 }
                 if let Some(view) = &mut self.dash_view {
                     view.set_pricing_status(format!("已移除自定义规则 {key}，恢复默认单价"), false);
+                }
+                if let Some(dh) = self.dash_hwnd {
+                    broadcast_meta_sync(dh);
                 }
                 self.invalidate_dashboard();
             }
@@ -2925,6 +3118,9 @@ impl AppState {
                 if let Some(view) = &mut self.dash_view {
                     view.set_pricing_status("已保存预算阈值至本地 budget.json，胶囊与提醒已生效", false);
                 }
+                if let Some(dh) = self.dash_hwnd {
+                    broadcast_meta_sync(dh);
+                }
                 self.invalidate_dashboard();
             }
             Err(err) => {
@@ -2946,6 +3142,9 @@ impl AppState {
                 self.load_budget_into_editor();
                 if let Some(view) = &mut self.dash_view {
                     view.set_pricing_status("已清空预算限制（配额低余量提醒仍保持默认）", false);
+                }
+                if let Some(dh) = self.dash_hwnd {
+                    broadcast_meta_sync(dh);
                 }
                 self.invalidate_dashboard();
             }
@@ -3016,22 +3215,31 @@ impl AppState {
         }
         let dpi = window_dpi_scale(hwnd) * 96.0;
         let need_search_restore = self.pricing_edits.search_edit.0.is_null();
+        let need_date_init = !self.pricing_edits.date_initialized;
         let (is_pricing, is_budget, p_rects, b_rects, search_rect, search_restore, date_rects, date_vals) =
             match &self.dash_view {
-                Some(v) => (
-                    v.is_pricing_editor_active(),
-                    v.is_budget_editor_active(),
-                    v.pricing_field_rects,
-                    v.budget_field_rects,
-                    if v.is_search_active() { v.search_field_rect } else { None },
-                    if need_search_restore && v.is_search_active() && !v.search_query.is_empty() {
-                        Some(v.search_query.clone())
+                Some(v) => {
+                    let dr = if v.is_custom_date_active() { v.custom_date_rects } else { None };
+                    let dv = if dr.is_some() && need_date_init {
+                        Some(v.format_custom_date_fields())
                     } else {
                         None
-                    },
-                    if v.is_custom_date_active() { v.custom_date_rects } else { None },
-                    v.format_custom_date_fields(),
-                ),
+                    };
+                    (
+                        v.is_pricing_editor_active(),
+                        v.is_budget_editor_active(),
+                        v.pricing_field_rects,
+                        v.budget_field_rects,
+                        if v.is_search_active() { v.search_field_rect } else { None },
+                        if need_search_restore && v.is_search_active() && !v.search_query.is_empty() {
+                            Some(v.search_query.clone())
+                        } else {
+                            None
+                        },
+                        dr,
+                        dv,
+                    )
+                }
                 None => {
                     self.pricing_edits.hide_all(hwnd);
                     return;
@@ -3071,8 +3279,10 @@ impl AppState {
         );
         self.pricing_edits
             .sync_date_layout(hwnd, dpi, self.light_theme, date_rects);
-        if date_rects.is_some() && !self.pricing_edits.date_initialized {
-            self.pricing_edits.set_date_texts(&date_vals);
+        if let Some(vals) = date_vals.as_ref() {
+            if !self.pricing_edits.date_initialized {
+                self.pricing_edits.set_date_texts(vals);
+            }
         }
     }
 }
@@ -3185,9 +3395,9 @@ fn show_export_menu_safe(hwnd: HWND) {
         let view = app.dash_view.as_ref()?;
         match cmd {
             CMD_EXPORT_JSON => Some(view.export_snapshot_json(&app.snapshot)),
-            CMD_EXPORT_SESSIONS_CSV => Some(view.export_sessions_csv()),
+            CMD_EXPORT_SESSIONS_CSV => Some(view.export_sessions_csv(Some(&app.snapshot))),
             CMD_EXPORT_DAILY_CSV => Some(view.export_daily_csv(&app.snapshot)),
-            CMD_EXPORT_CALLS_CSV => Some(view.export_calls_csv()),
+            CMD_EXPORT_CALLS_CSV => Some(view.export_calls_csv(Some(&app.snapshot))),
             _ => None,
         }
     })
@@ -3231,7 +3441,7 @@ fn show_session_context_menu_safe(hwnd: HWND, cid: String, anchor: Option<POINT>
         let sub_cnt = app
             .dash_view
             .as_ref()
-            .map(|v| v.count_subagents_of(&cid).0)
+            .map(|v| v.count_subagents_of(&cid, Some(&app.snapshot)).0)
             .unwrap_or(0);
         let title = s.title.clone();
         let source = s.source;
@@ -3383,6 +3593,7 @@ fn show_session_context_menu_safe(hwnd: HWND, cid: String, anchor: Option<POINT>
                     let _ = view.apply_action(
                         hwnd,
                         ClickAction::InspectSession(pid),
+                        Some(&app.snapshot),
                         &mut app.human,
                         &mut app.light_theme,
                     );
@@ -3404,6 +3615,7 @@ fn show_session_context_menu_safe(hwnd: HWND, cid: String, anchor: Option<POINT>
                 let _ = view.apply_action(
                     hwnd,
                     ClickAction::FilterSessions(dashboard::SessionFilter::Parent(cid.clone(), title)),
+                    Some(&app.snapshot),
                     &mut app.human,
                     &mut app.light_theme,
                 );
@@ -3415,6 +3627,7 @@ fn show_session_context_menu_safe(hwnd: HWND, cid: String, anchor: Option<POINT>
                 let _ = view.apply_action(
                     hwnd,
                     ClickAction::ShowSessionCalls(cid.clone()),
+                    Some(&app.snapshot),
                     &mut app.human,
                     &mut app.light_theme,
                 );
@@ -3427,6 +3640,7 @@ fn show_session_context_menu_safe(hwnd: HWND, cid: String, anchor: Option<POINT>
                 let _ = view.apply_action(
                     hwnd,
                     ClickAction::CopySessionDetail,
+                    Some(&app.snapshot),
                     &mut app.human,
                     &mut app.light_theme,
                 );
@@ -3694,11 +3908,11 @@ fn handle_pill_or_tray_context_menu(hwnd: HWND) {
                         app.redraw_pill();
                         app.persist_and_sync(hwnd);
                         app.invalidate_dashboard();
-                        (app.dash_hwnd, app.light_theme)
-                    });
-                    if let Some((Some(dh), new_light)) = dh {
-                        let th = theme_for(new_light);
-                        apply_win11_frame(dh, th.is_dark, th.caption_colorref);
+                        app.dash_hwnd.and_then(|h| app.take_pending_win11_frame().map(|f| (h, f)))
+                    })
+                    .flatten();
+                    if let Some((dh, (is_dark, caption_colorref))) = dh {
+                        apply_win11_frame(dh, is_dark, caption_colorref);
                     }
                 }
                 CMD_TOGGLE_TOPMOST => {
@@ -3737,6 +3951,11 @@ fn handle_pill_or_tray_context_menu(hwnd: HWND) {
                 CMD_TOGGLE_PRIVACY => {
                     with_app(|app| {
                         app.privacy_mode = !app.privacy_mode;
+                        if app.privacy_mode {
+                            if let Some(dh) = app.dash_hwnd {
+                                app.cancel_search_debounce(dh);
+                            }
+                        }
                         if let Some(view) = &mut app.dash_view {
                             view.privacy_mode = app.privacy_mode;
                             if app.privacy_mode {
@@ -4116,6 +4335,17 @@ unsafe extern "system" fn pill_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             with_app(|app| app.schedule_watcher_refresh(hwnd));
             LRESULT(0)
         }
+        WM_APP_DASH_STATE => {
+            let open = wparam.0 != 0;
+            with_app(|app| {
+                if app.dash_visible != open {
+                    app.dash_visible = open;
+                    app.redraw_pill();
+                    app.sync_timers();
+                }
+            });
+            LRESULT(0)
+        }
         WM_WTSSESSION_CHANGE => {
             let ev = wparam.0 as u32;
             with_app(|app| {
@@ -4210,13 +4440,6 @@ unsafe extern "system" fn pill_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     let _ = KillTimer(hwnd, TIMER_FILES_DEBOUNCE);
                     with_app(|app| app.on_files_debounce_timer(hwnd));
                 }
-                TIMER_POST_HIDE_COMPACT => {
-                    let _ = KillTimer(hwnd, TIMER_POST_HIDE_COMPACT);
-                    let should_compact = with_app(|app| !app.dash_visible).unwrap_or(false);
-                    if should_compact {
-                        compact_heap_and_trim_working_set();
-                    }
-                }
                 _ => {}
             }
             LRESULT(0)
@@ -4302,9 +4525,12 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_SYSCOMMAND if (wparam.0 & 0xFFF0) == SC_MINIMIZE => {
             // Tool-owned taskbar-less windows minimize to an ugly bottom-left titlebar stub on Windows.
-            // Fold cleanly back into the floating pill instead (releasing surface RAM immediately).
-            let dash_only = with_app(|app| app.dashboard_only).unwrap_or(false);
-            if !dash_only {
+            // When the floating pill is alive, close cleanly back into it (reclaiming 100% of RAM);
+            // otherwise let standalone `--dashboard-only` minimize normally.
+            let pill_alive = FindWindowW(w!("GaugePillClass"), None)
+                .map(|h| !h.0.is_null())
+                .unwrap_or(false);
+            if pill_alive {
                 hide_dashboard_safe();
                 LRESULT(0)
             } else {
@@ -4312,8 +4538,10 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
         }
         WM_SIZE if wparam.0 == SIZE_MINIMIZED => {
-            let dash_only = with_app(|app| app.dashboard_only).unwrap_or(false);
-            if !dash_only {
+            let pill_alive = FindWindowW(w!("GaugePillClass"), None)
+                .map(|h| !h.0.is_null())
+                .unwrap_or(false);
+            if pill_alive {
                 hide_dashboard_safe();
             }
             LRESULT(0)
@@ -4321,7 +4549,7 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_SIZE => {
             with_app(|app| {
                 if let Some(view) = &mut app.dash_view {
-                    view.invalidate_surface();
+                    view.on_resize_or_dpi_change();
                 }
             });
             let _ = InvalidateRect(hwnd, None, false);
@@ -4350,7 +4578,7 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             with_app(|app| {
                 app.icons.apply_dashboard_icons_for_dpi(hwnd, new_dpi);
                 if let Some(view) = &mut app.dash_view {
-                    view.invalidate_surface();
+                    view.on_resize_or_dpi_change();
                 }
             });
             let _ = InvalidateRect(hwnd, None, false);
@@ -4435,7 +4663,47 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_LBUTTONDOWN => {
+            let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let scale = window_dpi_scale(hwnd);
+            let grabbed = with_app(|app| {
+                app.dash_view
+                    .as_mut()
+                    .is_some_and(|v| v.on_mouse_down(x_px / scale, y_px / scale))
+            })
+            .unwrap_or(false);
+            if grabbed {
+                let _ = SetCapture(hwnd);
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CAPTURECHANGED => {
+            let changed = with_app(|app| {
+                app.dash_view
+                    .as_mut()
+                    .is_some_and(DashboardView::on_capture_changed)
+            })
+            .unwrap_or(false);
+            if changed {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
+            let ended_sb = with_app(|app| {
+                app.dash_view
+                    .as_mut()
+                    .is_some_and(DashboardView::on_mouse_up_scrollbar)
+            })
+            .unwrap_or(false);
+            if ended_sb {
+                let _ = ReleaseCapture();
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
             let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
             let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let scale = window_dpi_scale(hwnd);
@@ -4503,6 +4771,7 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             return;
                         }
                         ClickAction::ClearSearch => {
+                            app.cancel_search_debounce(hwnd);
                             app.pricing_edits.set_search_text("");
                             if let Some(view) = &mut app.dash_view {
                                 view.search_query.clear();
@@ -4530,10 +4799,17 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         _ => {}
                     }
                     let prev_privacy = app.privacy_mode;
+                    let prev_light = app.light_theme;
                     let mut need_refresh = false;
                     let mut prefs_changed = false;
                     if let Some(view) = &mut app.dash_view {
-                        let res = view.apply_action(hwnd, act, &mut app.human, &mut app.light_theme);
+                        let res = view.apply_action(
+                            hwnd,
+                            act,
+                            Some(&app.snapshot),
+                            &mut app.human,
+                            &mut app.light_theme,
+                        );
                         need_refresh = res.0;
                         prefs_changed = res.1;
                         app.cost_mode = view.cost_mode;
@@ -4545,7 +4821,11 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         app.fresh_only = view.fresh_only;
                         app.date_scope = view.scope;
                     }
+                    if app.light_theme != prev_light {
+                        app.dash_frame_dark = Some(!app.light_theme);
+                    }
                     if !prev_privacy && app.privacy_mode {
+                        app.cancel_search_debounce(hwnd);
                         app.pricing_edits.set_search_text("");
                     }
                     let (p_act, b_act, s_act, d_act) = app
@@ -4598,11 +4878,17 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         && !app.pricing_edits.suppress_search_change
                     {
                         let q = app.pricing_edits.read_search_text();
-                        if let Some(view) = &mut app.dash_view {
-                            if view.search_query != q {
-                                view.search_query = q;
-                                view.scroll_rows = 0;
-                                app.invalidate_dashboard();
+                        if let Some(delay_ms) = search_debounce_delay_ms(&q) {
+                            app.search_debounce_armed = true;
+                            set_coalesced_timer(hwnd, TIMER_SEARCH_DEBOUNCE, delay_ms, 15);
+                        } else {
+                            app.cancel_search_debounce(hwnd);
+                            if let Some(view) = &mut app.dash_view {
+                                if view.search_query != q {
+                                    view.search_query = q;
+                                    view.scroll_rows = 0;
+                                    app.invalidate_dashboard();
+                                }
                             }
                         }
                     }
@@ -4641,11 +4927,14 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_APP_SYNC_PREFS => {
             let p = load_user_prefs();
-            let th = theme_for(p.light_theme);
-            apply_win11_frame(hwnd, th.is_dark, th.caption_colorref);
-            with_app(|app| {
+            let pending_frame = with_app(|app| {
                 app.apply_synced_prefs(p);
-            });
+                app.take_pending_win11_frame()
+            })
+            .flatten();
+            if let Some((is_dark, caption_colorref)) = pending_frame {
+                apply_win11_frame(hwnd, is_dark, caption_colorref);
+            }
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
@@ -4653,6 +4942,16 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             with_app(|app| {
                 app.scanner.reload_session_meta();
                 app.refresh_tokens(true);
+            });
+            LRESULT(0)
+        }
+        WM_APP_OPEN_SESSIONS_TAB => {
+            with_app(|app| {
+                if let Some(view) = &mut app.dash_view {
+                    view.open_sessions_tab();
+                }
+                app.pricing_edits.hide_five_edits(hwnd);
+                app.invalidate_dashboard();
             });
             LRESULT(0)
         }
@@ -4751,10 +5050,17 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             if let Some(act) = action {
                 with_app(|app| {
                     let prev_privacy = app.privacy_mode;
+                    let prev_light = app.light_theme;
                     let mut need_refresh = false;
                     let mut prefs_changed = false;
                     if let Some(view) = &mut app.dash_view {
-                        let res = view.apply_action(hwnd, act, &mut app.human, &mut app.light_theme);
+                        let res = view.apply_action(
+                            hwnd,
+                            act,
+                            Some(&app.snapshot),
+                            &mut app.human,
+                            &mut app.light_theme,
+                        );
                         need_refresh = res.0;
                         prefs_changed = res.1;
                         app.cost_mode = view.cost_mode;
@@ -4766,7 +5072,11 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         app.fresh_only = view.fresh_only;
                         app.date_scope = view.scope;
                     }
+                    if app.light_theme != prev_light {
+                        app.dash_frame_dark = Some(!app.light_theme);
+                    }
                     if !prev_privacy && app.privacy_mode {
+                        app.cancel_search_debounce(hwnd);
                         app.pricing_edits.set_search_text("");
                     }
                     let (p_act, b_act, s_act, d_act) = app
@@ -4804,7 +5114,10 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             if vk == VK_UP.0 || vk == VK_DOWN.0 {
                 let delta = if vk == VK_UP.0 { -1 } else { 1 };
                 let changed = with_app(|app| {
-                    app.dash_view.as_mut().map(|v| v.step_session(delta)).unwrap_or(false)
+                    app.dash_view
+                        .as_mut()
+                        .map(|v| v.step_session(delta, Some(&app.snapshot)))
+                        .unwrap_or(false)
                 })
                 .unwrap_or(false);
                 if changed {
@@ -4816,23 +5129,26 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
+            let _hdc = BeginPaint(hwnd, &mut ps);
             let dpi = window_dpi_scale(hwnd) * 96.0;
             with_app(|app| {
-                if let Some(view) = &mut app.dash_view {
+                let alert_lvl = app.alert_level_u8();
+                if let (Some(factories), Some(fonts), Some(view)) =
+                    (&app.factories, &app.fonts, &mut app.dash_view)
+                {
                     if view.active_tab == Tab::System && app.telemetry.latest.self_mb <= 0.0 {
                         app.telemetry.refresh_self_private_mb();
                     }
-                    let _ = view.render_to_hdc(
-                        &app.factories,
-                        &mut app.fonts,
+                    let _ = view.render_to_hwnd(
+                        factories,
+                        fonts,
                         hwnd,
-                        Some(hdc),
                         dpi,
                         &app.snapshot,
                         &app.telemetry,
                         app.human,
                         app.light_theme,
+                        alert_lvl,
                     );
                 }
             });
@@ -4840,29 +5156,7 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             with_app(|app| app.sync_inline_controls(hwnd));
             LRESULT(0)
         }
-        WM_PRINTCLIENT => {
-            let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
-            let dpi = window_dpi_scale(hwnd) * 96.0;
-            with_app(|app| {
-                if let Some(view) = &mut app.dash_view {
-                    if view.active_tab == Tab::System && app.telemetry.latest.self_mb <= 0.0 {
-                        app.telemetry.refresh_self_private_mb();
-                    }
-                    let _ = view.render_to_hdc(
-                        &app.factories,
-                        &mut app.fonts,
-                        hwnd,
-                        Some(hdc),
-                        dpi,
-                        &app.snapshot,
-                        &app.telemetry,
-                        app.human,
-                        app.light_theme,
-                    );
-                }
-            });
-            LRESULT(0)
-        }
+        WM_PRINTCLIENT => DefWindowProcW(hwnd, msg, wparam, lparam),
         WM_APP_FILES_CHANGED => {
             with_app(|app| app.schedule_watcher_refresh(hwnd));
             LRESULT(0)
@@ -4944,6 +5238,10 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     let _ = KillTimer(hwnd, TIMER_FILES_DEBOUNCE);
                     with_app(|app| app.on_files_debounce_timer(hwnd));
                 }
+                TIMER_SEARCH_DEBOUNCE => {
+                    let _ = KillTimer(hwnd, TIMER_SEARCH_DEBOUNCE);
+                    with_app(|app| app.flush_search_debounce(hwnd));
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -4959,11 +5257,14 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             LRESULT(0)
         }
         WM_DESTROY => {
-            let dash_only = with_app(|app| {
+            let (dash_only, self_test) = with_app(|app| {
                 app.dash_visible = false;
-                app.cancel_post_hide_compact();
+                app.cancel_search_debounce(hwnd);
+                app.dash_frame_dark = None;
                 app.dash_hwnd = None;
-                app.fonts.release_dashboard_fonts();
+                if let Some(fonts) = &mut app.fonts {
+                    fonts.release_dashboard_fonts();
+                }
                 app.dash_view = None;
                 app.pricing_edits.reset_handles();
                 app.pricing_edits.release_gdi();
@@ -4977,10 +5278,13 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         app.wts_registered_hwnd = HWND::default();
                     }
                 }
-                app.dashboard_only
+                (app.dashboard_only, app.self_test_mode)
             })
-            .unwrap_or(false);
+            .unwrap_or((false, false));
             if dash_only {
+                if !self_test {
+                    notify_pill_dash_state(false);
+                }
                 PostQuitMessage(0);
             }
             LRESULT(0)
@@ -5002,10 +5306,14 @@ struct CliOpts {
     privacy_mode: Option<bool>,
     open_detail: bool,
     dashboard_only: bool,
+    start_sessions_tab: bool,
     human: Option<bool>,
     monitor: Option<usize>,
     allow_multiple: bool,
     self_test: bool,
+    self_test_dash: bool,
+    self_test_quick: bool,
+    forward_args: Vec<String>,
 }
 
 fn parse_args_from<I, S>(iter: I, discover_if_empty: bool) -> CliOpts
@@ -5026,10 +5334,14 @@ where
         privacy_mode: None,
         open_detail: false,
         dashboard_only: false,
+        start_sessions_tab: false,
         human: None,
         monitor: None,
         allow_multiple: false,
         self_test: false,
+        self_test_dash: false,
+        self_test_quick: false,
+        forward_args: Vec::new(),
     };
     let mut agy_only = false;
     let mut agent_specs: Vec<String> = Vec::new();
@@ -5040,6 +5352,13 @@ where
             .or_else(|| arg.strip_prefix("--agent="))
         {
             agent_specs.push(csv.to_string());
+            opts.forward_args.push(arg);
+            continue;
+        }
+        if let Some(tab) = arg.strip_prefix("--tab=") {
+            if tab.eq_ignore_ascii_case("sessions") {
+                opts.start_sessions_tab = true;
+            }
             continue;
         }
         match arg.as_str() {
@@ -5052,18 +5371,35 @@ where
             "--tokens" => opts.cost_mode = Some(false),
             "--redact" | "--privacy" => opts.privacy_mode = Some(true),
             "--no-redact" => opts.privacy_mode = Some(false),
-            "--no-archive" => opts.no_archive = true,
-            "--agy-only" => agy_only = true,
+            "--no-archive" => {
+                opts.no_archive = true;
+                opts.forward_args.push(arg);
+            }
+            "--agy-only" => {
+                agy_only = true;
+                opts.forward_args.push(arg);
+            }
             "--agents" | "--agent" => {
                 if let Some(v) = args.next() {
+                    opts.forward_args.push(arg);
+                    opts.forward_args.push(v.clone());
                     agent_specs.push(v);
                 }
             }
             "--open-detail" => opts.open_detail = true,
             "--dashboard-only" => opts.dashboard_only = true,
+            "--tab" => {
+                if let Some(v) = args.next() {
+                    if v.eq_ignore_ascii_case("sessions") {
+                        opts.start_sessions_tab = true;
+                    }
+                }
+            }
             "--exact" => opts.human = Some(false),
             "--allow-multiple" => opts.allow_multiple = true,
             "--self-test" => opts.self_test = true,
+            "--self-test-dash" => opts.self_test_dash = true,
+            "--self-test-quick" => opts.self_test_quick = true,
             "--monitor" => {
                 if let Some(v) = args.next() {
                     opts.monitor = v.parse().ok();
@@ -5071,6 +5407,8 @@ where
             }
             "--data-dir" => {
                 if let Some(v) = args.next() {
+                    opts.forward_args.push(arg);
+                    opts.forward_args.push(v.clone());
                     let p = PathBuf::from(v);
                     let kind = stats::SourceKind::infer_from_path(&p);
                     opts.data_dirs.push((kind, p));
@@ -5079,6 +5417,8 @@ where
             }
             "--pricing" => {
                 if let Some(v) = args.next() {
+                    opts.forward_args.push(arg);
+                    opts.forward_args.push(v.clone());
                     opts.pricing_path = Some(PathBuf::from(v));
                 }
             }
@@ -5103,12 +5443,285 @@ fn parse_args() -> CliOpts {
     parse_args_from(std::env::args().skip(1), true)
 }
 
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+struct DashChildReport {
+    ready_ms: f64,
+    dash_open_mb: f64,
+    sessions: usize,
+    total_tokens: u64,
+}
+
+fn parse_dash_child_ok_line(line: &str) -> Option<(usize, u64, f64)> {
+    if !line.starts_with("SELF_TEST_DASH_OK ") {
+        return None;
+    }
+    let mut sessions = None;
+    let mut total_tokens = None;
+    let mut dash_open_mb = None;
+    for tok in line.split_whitespace().skip(1) {
+        if let Some(v) = tok.strip_prefix("sessions=") {
+            sessions = v.parse().ok();
+        } else if let Some(v) = tok.strip_prefix("total_tokens=") {
+            total_tokens = v.parse().ok();
+        } else if let Some(v) = tok.strip_prefix("dash_open_mb=") {
+            dash_open_mb = v.parse().ok();
+        }
+    }
+    Some((sessions?, total_tokens?, dash_open_mb?))
+}
+
+fn run_self_test_dash_child(
+    quick: bool,
+    light_theme: bool,
+    forward_args: &[String],
+) -> Option<DashChildReport> {
+    let exe = std::env::current_exe().ok()?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("--dashboard-only")
+        .arg("--self-test-dash")
+        .arg("--allow-multiple")
+        .arg(if light_theme { "--light" } else { "--dark" })
+        .args(forward_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    if quick {
+        cmd.arg("--self-test-quick");
+    }
+    let t0 = Instant::now();
+    let mut guard = ChildGuard(Some(cmd.spawn().ok()?));
+    let stdout = guard.0.as_mut()?.stdout.take()?;
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut ready_ms = None;
+    let mut parsed_ok = None;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed == "SELF_TEST_DASH_READY" && ready_ms.is_none() {
+                    ready_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                } else if let Some(ok) = parse_dash_child_ok_line(trimmed) {
+                    parsed_ok = Some(ok);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if let Some(mut child) = guard.0.take() {
+        let _ = child.wait();
+    }
+    let (sessions, total_tokens, dash_open_mb) = parsed_ok?;
+    Some(DashChildReport {
+        ready_ms: ready_ms.unwrap_or_else(|| t0.elapsed().as_secs_f64() * 1000.0),
+        dash_open_mb,
+        sessions,
+        total_tokens,
+    })
+}
+
+fn exercise_all_dashboard_views() {
+    for (cost_m, priv_m) in [(false, false), (true, false), (false, true)] {
+        for tab in [
+            Tab::Overview,
+            Tab::Daily,
+            Tab::Weekly,
+            Tab::Models,
+            Tab::Sessions,
+            Tab::Calls,
+            Tab::System,
+        ] {
+            with_app(|app| {
+                if tab == Tab::System {
+                    app.telemetry.refresh_self_private_mb();
+                }
+                let alert_lvl = app.alert_level_u8();
+                if let (Some(factories), Some(fonts), Some(hwnd), Some(view)) =
+                    (&app.factories, &app.fonts, app.dash_hwnd, &mut app.dash_view)
+                {
+                    view.cost_mode = cost_m;
+                    view.privacy_mode = priv_m;
+                    view.active_tab = tab;
+                    let dpi = window_dpi_scale(hwnd) * 96.0;
+                    let _ = view.render_to_hwnd(
+                        factories,
+                        fonts,
+                        hwnd,
+                        dpi,
+                        &app.snapshot,
+                        &app.telemetry,
+                        app.human,
+                        app.light_theme,
+                        alert_lvl,
+                    );
+                    if tab == Tab::Overview {
+                        view.overview_top = OverviewTopMode::WeeklyCompare;
+                        view.breakdown_mode = BreakdownMode::Workspace;
+                        let _ = view.render_to_hwnd(
+                            factories,
+                            fonts,
+                            hwnd,
+                            dpi,
+                            &app.snapshot,
+                            &app.telemetry,
+                            app.human,
+                            app.light_theme,
+                            alert_lvl,
+                        );
+                        view.overview_top = OverviewTopMode::QuotaPace;
+                        view.breakdown_mode = BreakdownMode::Tools;
+                        let _ = view.render_to_hwnd(
+                            factories,
+                            fonts,
+                            hwnd,
+                            dpi,
+                            &app.snapshot,
+                            &app.telemetry,
+                            app.human,
+                            app.light_theme,
+                            alert_lvl,
+                        );
+                        view.breakdown_mode = BreakdownMode::Source;
+                        let _ = view.render_to_hwnd(
+                            factories,
+                            fonts,
+                            hwnd,
+                            dpi,
+                            &app.snapshot,
+                            &app.telemetry,
+                            app.human,
+                            app.light_theme,
+                            alert_lvl,
+                        );
+                        view.breakdown_mode = BreakdownMode::Model;
+                    }
+                    if tab == Tab::Daily {
+                        view.daily_view = DailyViewMode::Heatmap;
+                        let _ = view.render_to_hwnd(
+                            factories,
+                            fonts,
+                            hwnd,
+                            dpi,
+                            &app.snapshot,
+                            &app.telemetry,
+                            app.human,
+                            app.light_theme,
+                            alert_lvl,
+                        );
+                        view.daily_view = DailyViewMode::Bars;
+                    }
+                    if tab == Tab::Models {
+                        view.model_view = ModelViewMode::Pricing;
+                        let _ = view.render_to_hwnd(
+                            factories,
+                            fonts,
+                            hwnd,
+                            dpi,
+                            &app.snapshot,
+                            &app.telemetry,
+                            app.human,
+                            app.light_theme,
+                            alert_lvl,
+                        );
+                        view.model_view = ModelViewMode::Budget;
+                        let _ = view.render_to_hwnd(
+                            factories,
+                            fonts,
+                            hwnd,
+                            dpi,
+                            &app.snapshot,
+                            &app.telemetry,
+                            app.human,
+                            app.light_theme,
+                            alert_lvl,
+                        );
+                        view.model_view = ModelViewMode::CacheCompare;
+                    }
+                    if tab == Tab::Weekly {
+                        view.weekly_mode = WeeklyMode::Monthly;
+                        let _ = view.render_to_hwnd(
+                            factories,
+                            fonts,
+                            hwnd,
+                            dpi,
+                            &app.snapshot,
+                            &app.telemetry,
+                            app.human,
+                            app.light_theme,
+                            alert_lvl,
+                        );
+                        view.weekly_mode = WeeklyMode::Weekly;
+                    }
+                    if tab == Tab::Sessions {
+                        view.scope = DateScope::Custom;
+                        view.mark_data_dirty();
+                        let _ = view.render_to_hwnd(
+                            factories,
+                            fonts,
+                            hwnd,
+                            dpi,
+                            &app.snapshot,
+                            &app.telemetry,
+                            app.human,
+                            app.light_theme,
+                            alert_lvl,
+                        );
+                        view.scope = DateScope::All;
+                        view.mark_data_dirty();
+                    }
+                }
+            });
+        }
+    }
+}
+
 fn run_app(opts: CliOpts) -> Result<()> {
     enable_dpi_awareness();
-    let _guard = if !opts.allow_multiple && !opts.self_test && !opts.dashboard_only {
-        match SingleInstanceGuard::acquire() {
-            Some(g) => Some(g),
-            None => return Ok(()),
+    let self_test_any = opts.self_test || opts.self_test_dash;
+
+    let _guard = if !opts.allow_multiple && !self_test_any {
+        if opts.dashboard_only {
+            match SingleInstanceGuard::acquire_dashboard() {
+                Some(g) => Some(g),
+                None => {
+                    unsafe {
+                        if let Ok(existing) = FindWindowW(w!("GaugeDashboardClass"), None) {
+                            if !existing.0.is_null() {
+                                let _ = ShowWindow(existing, SW_RESTORE);
+                                let _ = SetForegroundWindow(existing);
+                                if opts.start_sessions_tab {
+                                    let _ = PostMessageW(
+                                        existing,
+                                        WM_APP_OPEN_SESSIONS_TAB,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                } else {
+                                    let _ = InvalidateRect(existing, None, false);
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        } else {
+            match SingleInstanceGuard::acquire() {
+                Some(g) => Some(g),
+                None => return Ok(()),
+            }
         }
     } else {
         None
@@ -5118,7 +5731,7 @@ fn run_app(opts: CliOpts) -> Result<()> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
-    let mut prefs = if opts.self_test {
+    let mut prefs = if self_test_any {
         UserPrefs::default()
     } else {
         load_user_prefs()
@@ -5150,27 +5763,52 @@ fn run_app(opts: CliOpts) -> Result<()> {
         prefs.monitor_index = v;
     }
 
-    let factories = D2DFactories::new()?;
-    let fonts = Fonts::new(&factories)?;
     let pricing_override = opts
         .pricing_path
         .clone()
         .or_else(pricing::PricingCatalog::default_override_path);
-    let mut scanner = IncrementalScanner::new_multi(
-        opts.data_dirs.clone(),
-        pricing_override,
-        quota::StatuslineReader::default_path(),
-        quota::BudgetStore::default_path(),
-        archive::UsageArchive::default_path(),
-        !opts.no_archive && !opts.self_test && !opts.explicit_data_dir,
-    )
-    .with_archive_filter(opts.discovery_filter.clone())
-    .with_session_meta(if opts.self_test {
+    let archive_enabled = !opts.no_archive && !self_test_any && !opts.explicit_data_dir;
+    let session_meta_path = if self_test_any {
         None
     } else {
         session_meta::SessionMetaStore::default_path()
-    });
-    let snapshot = scanner.scan();
+    };
+
+    // In `--dashboard-only`, overlap full-turn transcript scanning on a worker thread with
+    // Direct2D/DirectWrite initialization + DashFonts prewarm + Win32 window creation on the UI thread!
+    // In pill mode, NEVER touch D2D/DirectWrite at all and scan in summary-only mode (drops turn vecs).
+    let scan_thread = if opts.dashboard_only {
+        let data_dirs = opts.data_dirs.clone();
+        let pricing_ov = pricing_override.clone();
+        let disc_filter = opts.discovery_filter.clone();
+        let meta_path = session_meta_path.clone();
+        Some(std::thread::spawn(move || {
+            let mut sc = IncrementalScanner::new_multi(
+                data_dirs,
+                pricing_ov,
+                quota::StatuslineReader::default_path(),
+                quota::BudgetStore::default_path(),
+                archive::UsageArchive::default_path(),
+                archive_enabled,
+            )
+            .with_archive_filter(disc_filter)
+            .with_session_meta(meta_path);
+            let snap = sc.scan();
+            (sc, snap)
+        }))
+    } else {
+        None
+    };
+
+    let (factories, fonts) = if opts.dashboard_only {
+        let f = D2DFactories::new()?;
+        let fnt = Fonts::new(&f)?;
+        let _ = fnt.prewarm_dash(&f);
+        (Some(f), Some(fnt))
+    } else {
+        (None, None)
+    };
+
     let telemetry = SystemTelemetry::new(90);
 
     unsafe {
@@ -5186,48 +5824,126 @@ fn run_app(opts: CliOpts) -> Result<()> {
         };
         let mut icons = AppIcons::new(icon_sm, sys_dpi);
 
-        let pill_cls = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(pill_wndproc),
-            hInstance: hinst.into(),
-            hIcon: icon_big,
-            hIconSm: icon_sm,
-            hCursor: arrow,
-            lpszClassName: w!("GaugePillClass"),
-            ..Default::default()
-        };
-        RegisterClassExW(&pill_cls);
+        let mut precreated_owner: Option<HWND> = None;
+        let mut precreated_dash: Option<HWND> = None;
+        let mut precreated_dash_dark: Option<bool> = None;
 
-        unsafe extern "system" fn owner_wndproc(
-            hwnd: HWND,
-            msg: u32,
-            wparam: WPARAM,
-            lparam: LPARAM,
-        ) -> LRESULT {
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+        if opts.dashboard_only {
+            unsafe extern "system" fn owner_wndproc(
+                hwnd: HWND,
+                msg: u32,
+                wparam: WPARAM,
+                lparam: LPARAM,
+            ) -> LRESULT {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            let owner_cls = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(owner_wndproc),
+                hInstance: hinst.into(),
+                lpszClassName: w!("GaugeOwnerClass"),
+                ..Default::default()
+            };
+            RegisterClassExW(&owner_cls);
+
+            let dash_cls = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(dash_wndproc),
+                hInstance: hinst.into(),
+                hIcon: icon_big,
+                hIconSm: icon_sm,
+                hCursor: arrow,
+                lpszClassName: w!("GaugeDashboardClass"),
+                ..Default::default()
+            };
+            RegisterClassExW(&dash_cls);
+
+            // Create hidden dashboard window while the background scanner thread is still running.
+            let owner_hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("GaugeOwnerClass"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .ok();
+            let (wx, wy, ww, wh) = dashboard_rect_for_monitor(prefs.monitor_index, HWND::default());
+            if let Ok(dh) = CreateWindowExW(
+                Default::default(),
+                w!("GaugeDashboardClass"),
+                w!("Gauge"),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                wx,
+                wy,
+                ww,
+                wh,
+                owner_hwnd.unwrap_or_default(),
+                None,
+                hinst,
+                None,
+            ) {
+                let th = theme_for(prefs.light_theme);
+                apply_win11_frame(dh, th.is_dark, th.caption_colorref);
+                let win_dpi = (window_dpi_scale(dh) * 96.0).round() as u32;
+                icons.apply_dashboard_icons_for_dpi(dh, win_dpi);
+                precreated_dash = Some(dh);
+                precreated_dash_dark = Some(th.is_dark);
+            }
+            precreated_owner = owner_hwnd;
+        } else {
+            let pill_cls = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(pill_wndproc),
+                hInstance: hinst.into(),
+                hIcon: icon_big,
+                hIconSm: icon_sm,
+                hCursor: arrow,
+                lpszClassName: w!("GaugePillClass"),
+                ..Default::default()
+            };
+            RegisterClassExW(&pill_cls);
         }
-        let owner_cls = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(owner_wndproc),
-            hInstance: hinst.into(),
-            lpszClassName: w!("GaugeOwnerClass"),
-            ..Default::default()
-        };
-        RegisterClassExW(&owner_cls);
 
-        let dash_cls = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(dash_wndproc),
-            hInstance: hinst.into(),
-            hIcon: icon_big,
-            hIconSm: icon_sm,
-            hCursor: arrow,
-            lpszClassName: w!("GaugeDashboardClass"),
-            ..Default::default()
+        let (scanner, snapshot) = if let Some(handle) = scan_thread {
+            handle.join().unwrap_or_else(|_| {
+                let mut sc = IncrementalScanner::new_multi(
+                    opts.data_dirs.clone(),
+                    pricing_override,
+                    quota::StatuslineReader::default_path(),
+                    quota::BudgetStore::default_path(),
+                    archive::UsageArchive::default_path(),
+                    archive_enabled,
+                )
+                .with_archive_filter(opts.discovery_filter.clone())
+                .with_session_meta(session_meta_path);
+                let snap = sc.scan();
+                (sc, snap)
+            })
+        } else {
+            let mut sc = IncrementalScanner::new_multi(
+                opts.data_dirs.clone(),
+                pricing_override,
+                quota::StatuslineReader::default_path(),
+                quota::BudgetStore::default_path(),
+                archive::UsageArchive::default_path(),
+                archive_enabled,
+            )
+            .with_archive_filter(opts.discovery_filter.clone())
+            .with_session_meta(session_meta_path);
+            // Resident pill process never renders per-turn/call detail: drop raw turn vectors!
+            sc.set_summary_only(true);
+            let snap = sc.scan();
+            (sc, snap)
         };
-        RegisterClassExW(&dash_cls);
 
         let pill_ex = WS_EX_LAYERED
             | WS_EX_TOOLWINDOW
@@ -5275,8 +5991,12 @@ fn run_app(opts: CliOpts) -> Result<()> {
             sys_dpi as f32
         };
 
-        let taskbar_created_msg = register_taskbar_created_msg();
-        let tray = if !opts.dashboard_only && !opts.self_test && !pill_hwnd.0.is_null() {
+        let taskbar_created_msg = if opts.dashboard_only {
+            0
+        } else {
+            register_taskbar_created_msg()
+        };
+        let tray = if !opts.dashboard_only && !self_test_any && !pill_hwnd.0.is_null() {
             let init_icon = icons.tray_for_severity(init_severity);
             Some(TrayIcon::new(pill_hwnd, init_icon, &init_tip))
         } else {
@@ -5284,6 +6004,22 @@ fn run_app(opts: CliOpts) -> Result<()> {
         };
 
         let initial_total = snapshot.agg.total.total_tokens();
+        let initial_has_running = AppState::scan_has_running_session(&snapshot);
+        let init_dash_view = if opts.dashboard_only && precreated_dash.is_some() {
+            let mut v = DashboardView::new(
+                prefs.fresh_only,
+                DateScope::from_u8(prefs.date_scope),
+                prefs.cost_mode,
+                prefs.group_subagents,
+                prefs.privacy_mode,
+            );
+            if opts.start_sessions_tab {
+                v.open_sessions_tab();
+            }
+            Some(v)
+        } else {
+            None
+        };
         let state = AppState {
             factories,
             fonts,
@@ -5292,6 +6028,8 @@ fn run_app(opts: CliOpts) -> Result<()> {
             snapshot,
             snapshot_gen: 1,
             telemetry,
+            forward_args: opts.forward_args.clone(),
+            last_dash_spawn: None,
             pill_hwnd,
             pill_renderer: PillRenderer::new(),
             pill_dpi,
@@ -5336,12 +6074,13 @@ fn run_app(opts: CliOpts) -> Result<()> {
             taskbar_created_msg,
             fired_alerts: HashSet::new(),
             last_tray_tip: init_tip,
-            self_test_mode: opts.self_test,
+            self_test_mode: self_test_any,
             cursor_arrow: arrow,
             cursor_hand: hand,
             cached_today_date: today_date,
             cached_today_key: today_key,
             cached_alert_severity: init_severity,
+            has_running_session: initial_has_running,
             next_midnight_check,
             last_running_expire_check: now_init,
             last_tray_alert_sig: Some(init_sig),
@@ -5354,17 +6093,19 @@ fn run_app(opts: CliOpts) -> Result<()> {
             session_locked: false,
             display_off: false,
             files_debounce_armed: false,
+            search_debounce_armed: false,
             last_scan_at: now_init,
             dir_watcher: None,
             wts_registered_hwnd: HWND::default(),
             power_guard: None,
-            dash_owner_hwnd: None,
-            dash_hwnd: None,
-            dash_view: None,
+            dash_owner_hwnd: precreated_owner,
+            dash_hwnd: precreated_dash,
+            dash_view: init_dash_view,
             pricing_edits: PricingEditControls::default(),
-            dash_visible: false,
+            dash_visible: opts.dashboard_only && precreated_dash.is_some(),
             dash_tracking: false,
             dash_monitor_index: prefs.monitor_index,
+            dash_frame_dark: precreated_dash_dark,
             dashboard_only: opts.dashboard_only,
         };
 
@@ -5373,7 +6114,57 @@ fn run_app(opts: CliOpts) -> Result<()> {
         });
 
         if opts.dashboard_only {
-            create_dashboard_window_local();
+            if let Some(dh) = precreated_dash {
+                with_app(|app| {
+                    app.telemetry.sample();
+                    app.sync_timers();
+                });
+                let _ = ShowWindow(
+                    dh,
+                    if opts.self_test_dash {
+                        SW_SHOWNOACTIVATE
+                    } else {
+                        SW_SHOW
+                    },
+                );
+                if !opts.self_test_dash {
+                    let _ = SetForegroundWindow(dh);
+                }
+                let _ = InvalidateRect(dh, None, false);
+                let _ = UpdateWindow(dh);
+                if !opts.self_test_dash {
+                    notify_pill_dash_state(true);
+                }
+            } else {
+                create_dashboard_window_local(opts.start_sessions_tab);
+            }
+
+            if opts.self_test_dash {
+                let mut out = std::io::stdout();
+                let _ = writeln!(out, "SELF_TEST_DASH_READY");
+                let _ = out.flush();
+                if !opts.self_test_quick {
+                    exercise_all_dashboard_views();
+                }
+                let dash_open_mb = read_self_private_mb();
+                let (sessions, total_tokens, total_usd) = with_app(|app| {
+                    (
+                        app.snapshot.sessions.len(),
+                        app.snapshot.agg.total.total_tokens(),
+                        app.snapshot.agg.total.cost.total_usd(),
+                    )
+                })
+                .unwrap_or((0, 0, 0.0));
+                let _ = writeln!(
+                    out,
+                    "SELF_TEST_DASH_OK sessions={sessions} total_tokens={total_tokens} total_usd={total_usd:.2} dash_open_mb={dash_open_mb:.1}"
+                );
+                let _ = out.flush();
+                destroy_dashboard_safe();
+                APP.with(|cell| *cell.borrow_mut() = None);
+                CoUninitialize();
+                return Ok(());
+            }
         } else {
             with_app(|app| {
                 // Initial tray tooltip, icon, and alert evaluation already ran above;
@@ -5387,191 +6178,74 @@ fn run_app(opts: CliOpts) -> Result<()> {
                 ensure_pill_topmost_if_needed(true);
             }
             compact_heap_and_trim_working_set();
-            if opts.open_detail {
+            if opts.open_detail && !opts.self_test {
                 open_or_focus_dashboard_safe();
             }
         }
 
-        if opts.self_test {
-            let cold_ms = with_app(|app| app.snapshot.scan_ms).unwrap_or(0.0);
+        if opts.self_test && !opts.dashboard_only {
+            let (cold_ms, light_theme, forward_args, pill_sessions, pill_tokens, pill_usd) =
+                with_app(|app| {
+                    (
+                        app.snapshot.scan_ms,
+                        app.light_theme,
+                        app.forward_args.clone(),
+                        app.snapshot.sessions.len(),
+                        app.snapshot.agg.total.total_tokens(),
+                        app.snapshot.agg.total.cost.total_usd(),
+                    )
+                })
+                .unwrap_or((0.0, false, Vec::new(), 0, 0, 0.0));
             let idle_mb = read_self_private_mb();
             let t_cached = Instant::now();
             with_app(|app| {
                 let _ = app.scanner.scan_if_changed(&mut app.snapshot);
             });
             let cached_ms = t_cached.elapsed().as_secs_f64() * 1000.0;
-            let t_open = Instant::now();
-            create_dashboard_window_local();
-            let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
-            for (cost_m, priv_m) in [(false, false), (true, false), (false, true)] {
-                for tab in [Tab::Overview, Tab::Daily, Tab::Weekly, Tab::Models, Tab::Sessions, Tab::Calls, Tab::System] {
-                    with_app(|app| {
-                        if tab == Tab::System {
-                            app.telemetry.refresh_self_private_mb();
-                        }
-                        if let (Some(hwnd), Some(view)) = (app.dash_hwnd, &mut app.dash_view) {
-                            view.cost_mode = cost_m;
-                            view.privacy_mode = priv_m;
-                            view.active_tab = tab;
-                            let dpi = window_dpi_scale(hwnd) * 96.0;
-                            let _ = view.render_to_hdc(
-                                &app.factories,
-                                &mut app.fonts,
-                                hwnd,
-                                None,
-                                dpi,
-                                &app.snapshot,
-                                &app.telemetry,
-                                app.human,
-                                app.light_theme,
-                            );
-                            if tab == Tab::Overview {
-                                view.overview_top = OverviewTopMode::WeeklyCompare;
-                                view.breakdown_mode = BreakdownMode::Workspace;
-                                let _ = view.render_to_hdc(
-                                    &app.factories,
-                                    &mut app.fonts,
-                                    hwnd,
-                                    None,
-                                    dpi,
-                                    &app.snapshot,
-                                    &app.telemetry,
-                                    app.human,
-                                    app.light_theme,
-                                );
-                                view.overview_top = OverviewTopMode::QuotaPace;
-                                view.breakdown_mode = BreakdownMode::Tools;
-                                let _ = view.render_to_hdc(
-                                    &app.factories,
-                                    &mut app.fonts,
-                                    hwnd,
-                                    None,
-                                    dpi,
-                                    &app.snapshot,
-                                    &app.telemetry,
-                                    app.human,
-                                    app.light_theme,
-                                );
-                                view.breakdown_mode = BreakdownMode::Source;
-                                let _ = view.render_to_hdc(
-                                    &app.factories,
-                                    &mut app.fonts,
-                                    hwnd,
-                                    None,
-                                    dpi,
-                                    &app.snapshot,
-                                    &app.telemetry,
-                                    app.human,
-                                    app.light_theme,
-                                );
-                                view.breakdown_mode = BreakdownMode::Model;
-                            }
-                            if tab == Tab::Daily {
-                                view.daily_view = DailyViewMode::Heatmap;
-                                let _ = view.render_to_hdc(
-                                    &app.factories,
-                                    &mut app.fonts,
-                                    hwnd,
-                                    None,
-                                    dpi,
-                                    &app.snapshot,
-                                    &app.telemetry,
-                                    app.human,
-                                    app.light_theme,
-                                );
-                                view.daily_view = DailyViewMode::Bars;
-                            }
-                            if tab == Tab::Models {
-                                view.model_view = ModelViewMode::Pricing;
-                                let _ = view.render_to_hdc(
-                                    &app.factories,
-                                    &mut app.fonts,
-                                    hwnd,
-                                    None,
-                                    dpi,
-                                    &app.snapshot,
-                                    &app.telemetry,
-                                    app.human,
-                                    app.light_theme,
-                                );
-                                view.model_view = ModelViewMode::Budget;
-                                let _ = view.render_to_hdc(
-                                    &app.factories,
-                                    &mut app.fonts,
-                                    hwnd,
-                                    None,
-                                    dpi,
-                                    &app.snapshot,
-                                    &app.telemetry,
-                                    app.human,
-                                    app.light_theme,
-                                );
-                                view.model_view = ModelViewMode::CacheCompare;
-                            }
-                            if tab == Tab::Weekly {
-                                view.weekly_mode = WeeklyMode::Monthly;
-                                let _ = view.render_to_hdc(
-                                    &app.factories,
-                                    &mut app.fonts,
-                                    hwnd,
-                                    None,
-                                    dpi,
-                                    &app.snapshot,
-                                    &app.telemetry,
-                                    app.human,
-                                    app.light_theme,
-                                );
-                                view.weekly_mode = WeeklyMode::Weekly;
-                            }
-                            if tab == Tab::Sessions {
-                                view.scope = DateScope::Custom;
-                                view.mark_data_dirty();
-                                let _ = view.render_to_hdc(
-                                    &app.factories,
-                                    &mut app.fonts,
-                                    hwnd,
-                                    None,
-                                    dpi,
-                                    &app.snapshot,
-                                    &app.telemetry,
-                                    app.human,
-                                    app.light_theme,
-                                );
-                                view.scope = DateScope::All;
-                                view.mark_data_dirty();
-                            }
-                        }
-                    });
-                }
-            }
-            let open_mb = read_self_private_mb();
-            hide_dashboard_safe();
+
+            // Spawn real out-of-process `--dashboard-only` child #1: measures honest end-to-end
+            // cold open latency (CreateProcess + overlapped scan/D2D init + first paint) and peak RAM
+            // after rendering all 7 tabs x 3 modes.
+            let child1 = run_self_test_dash_child(false, light_theme, &forward_args);
+            let (open_ms, open_mb, child_sessions, child_tokens) = child1
+                .map(|r| (r.ready_ms, r.dash_open_mb, r.sessions, r.total_tokens))
+                .unwrap_or((0.0, 0.0, 0, 0));
+
+            // Child #1 has fully exited -> OS reclaimed 100% of dashboard RAM. Measure pill process!
+            compact_heap_and_trim_working_set();
             let hide_priv_mb = read_self_private_mb();
             let hide_ws_mb = read_self_working_set_mb();
-            let t_reopen = Instant::now();
-            open_or_focus_dashboard_safe();
-            let reopen_ms = t_reopen.elapsed().as_secs_f64() * 1000.0;
-            destroy_dashboard_safe();
-            let summary = with_app(|app| {
-                format!(
-                    "RUST_SELF_TEST_OK theme={} sessions={} total_tokens={} total_usd={:.2} cold_scan_ms={:.1} cached_ms={:.2} open1_ms={:.1} reopen_ms={:.1} pill_idle_mb={:.1} dash_open_mb={:.1} hide_priv_mb={:.1} hide_ws_mb={:.1}",
-                    if app.light_theme { "paper" } else { "obsidian" },
-                    app.snapshot.sessions.len(),
-                    app.snapshot.agg.total.total_tokens(),
-                    app.snapshot.agg.total.cost.total_usd(),
-                    cold_ms,
-                    cached_ms,
-                    open_ms,
-                    reopen_ms,
-                    idle_mb,
-                    open_mb,
-                    hide_priv_mb,
-                    hide_ws_mb,
-                )
-            })
-            .unwrap_or_default();
-            use std::io::Write;
+            let pill_plus_dash_mb = f64::from(idle_mb) + open_mb;
+
+            // Spawn real `--dashboard-only` child #2 to measure warm-FS reopen latency end-to-end.
+            let reopen_ms = run_self_test_dash_child(true, light_theme, &forward_args)
+                .map(|r| r.ready_ms)
+                .unwrap_or(0.0);
+
+            let parity_note = if child_sessions != pill_sessions || child_tokens != pill_tokens {
+                format!(" parity_mismatch=pill({pill_sessions},{pill_tokens})!=dash({child_sessions},{child_tokens})")
+            } else {
+                String::new()
+            };
+            let summary = format!(
+                "RUST_SELF_TEST_OK theme={} sessions={} total_tokens={} total_usd={:.2} cold_scan_ms={:.1} cached_ms={:.2} open1_ms={:.1} reopen_ms={:.1} pill_idle_mb={:.1} dash_open_mb={:.1} hide_priv_mb={:.1} hide_ws_mb={:.1} pill_plus_dash_mb={:.1}{}",
+                if light_theme { "paper" } else { "obsidian" },
+                pill_sessions,
+                pill_tokens,
+                pill_usd,
+                cold_ms,
+                cached_ms,
+                open_ms,
+                reopen_ms,
+                idle_mb,
+                open_mb,
+                hide_priv_mb,
+                hide_ws_mb,
+                pill_plus_dash_mb,
+                parity_note,
+            );
             let _ = writeln!(std::io::stdout(), "{summary}");
+            let _ = std::io::stdout().flush();
             if !pill_hwnd.0.is_null() {
                 let _ = DestroyWindow(pill_hwnd);
             }
@@ -5660,6 +6334,9 @@ fn run_app(opts: CliOpts) -> Result<()> {
                         EditTarget::Search => {
                             if vk == VK_ESCAPE.0 {
                                 with_app(|app| {
+                                    if let Some(dh) = app.dash_hwnd {
+                                        app.cancel_search_debounce(dh);
+                                    }
                                     app.pricing_edits.set_search_text("");
                                     if let Some(view) = &mut app.dash_view {
                                         view.search_query.clear();
@@ -5676,6 +6353,7 @@ fn run_app(opts: CliOpts) -> Result<()> {
                             if vk == VK_RETURN.0 {
                                 with_app(|app| {
                                     if let Some(dh) = app.dash_hwnd {
+                                        app.flush_search_debounce(dh);
                                         let _ = SetFocus(dh);
                                     }
                                     if let Some(view) = &mut app.dash_view {
@@ -5785,6 +6463,7 @@ mod tests {
             parent_id: None,
             parent_title: String::new(),
             turns: Vec::new().into(),
+            tool_pool: Vec::new().into(),
             counts: stats::TokenCounts::default(),
             models: BTreeSet::new(),
             primary_model: stats::intern_str("-"),
@@ -5858,5 +6537,105 @@ mod tests {
         assert!(items_multi.iter().any(|i| i.label.starts_with("[Claude] Claude task")));
         assert!(items_multi.iter().any(|i| i.label.starts_with("[Codex] Codex task")));
         assert!(items_multi.iter().any(|i| i.label.starts_with("[Gemini] Gemini task")));
+    }
+
+    #[test]
+    fn test_compute_timer_intervals_paused_power_and_states() {
+        // Locked / display-off pauses BOTH telemetry and token timers (0 wakeups) regardless of watcher health
+        assert_eq!(
+            AppState::compute_timer_intervals(true, true, true, true, true, false, false, true, true, true, 3, true, true, true),
+            (0, 0)
+        );
+        assert_eq!(
+            AppState::compute_timer_intervals(true, false, true, false, false, false, false, true, false, false, 0, false, false, false),
+            (0, 0)
+        );
+
+        // Idle visible pill with healthy watcher: 1s telemetry (CPU on), 60s safety poll
+        assert_eq!(
+            AppState::compute_timer_intervals(false, false, true, true, true, false, false, true, true, true, 0, false, false, true),
+            (1000, 60_000)
+        );
+
+        // Active running session with healthy watcher: 30s safety poll
+        assert_eq!(
+            AppState::compute_timer_intervals(false, false, true, true, true, false, false, true, true, true, 0, false, true, true),
+            (1000, 30_000)
+        );
+
+        // Unhealthy watcher falls back to 15s idle / 30s hidden / 3s active
+        assert_eq!(
+            AppState::compute_timer_intervals(false, false, true, false, true, false, false, true, false, false, 0, false, false, false),
+            (2000, 15_000)
+        );
+        assert_eq!(
+            AppState::compute_timer_intervals(false, false, false, false, false, false, true, false, false, false, 0, false, false, false),
+            (0, 30_000)
+        );
+        assert_eq!(
+            AppState::compute_timer_intervals(false, true, false, false, false, false, true, false, false, false, 0, false, false, false),
+            (1000, 3_000)
+        );
+    }
+
+    #[test]
+    fn test_search_debounce_delay_ms() {
+        assert_eq!(search_debounce_delay_ms(""), None);
+        assert_eq!(search_debounce_delay_ms("a"), Some(SEARCH_DEBOUNCE_MS));
+        assert_eq!(search_debounce_delay_ms("claude"), Some(SEARCH_DEBOUNCE_MS));
+    }
+
+    #[test]
+    fn test_scan_has_running_session_ignores_archived() {
+        let mut s_arch = mk_sess("arch-1", "Archived", stats::SourceKind::Cli, false);
+        s_arch.is_running_hint = true;
+        s_arch.is_archived = true;
+        let snap_arch = mk_snap(vec![s_arch.clone()], Vec::new());
+        assert!(!AppState::scan_has_running_session(&snap_arch));
+
+        let mut s_live = mk_sess("live-1", "Live", stats::SourceKind::Cli, false);
+        s_live.is_running_hint = true;
+        let snap_live = mk_snap(vec![s_arch, s_live], Vec::new());
+        assert!(AppState::scan_has_running_session(&snap_live));
+    }
+
+    #[test]
+    fn test_cli_out_of_process_dashboard_flags_and_forwarding() {
+        let parsed = parse_args_from(
+            [
+                "--dashboard-only",
+                "--tab",
+                "sessions",
+                "--no-archive",
+                "--agy-only",
+                "--pricing",
+                "p.json",
+                "--data-dir",
+                r"C:\tmp\d",
+                "--self-test-dash",
+                "--self-test-quick",
+            ],
+            false,
+        );
+        assert!(parsed.dashboard_only);
+        assert!(parsed.start_sessions_tab);
+        assert!(parsed.self_test_dash);
+        assert!(parsed.self_test_quick);
+        assert_eq!(
+            parsed.forward_args,
+            vec!["--no-archive", "--agy-only", "--pricing", "p.json", "--data-dir", r"C:\tmp\d"]
+        );
+
+        let eq = parse_args_from(["--tab=Sessions", "--agents=claude"], false);
+        assert!(eq.start_sessions_tab);
+        assert_eq!(eq.forward_args, vec!["--agents=claude"]);
+
+        assert_eq!(
+            parse_dash_child_ok_line(
+                "SELF_TEST_DASH_OK sessions=234 total_tokens=123456 total_usd=12.34 dash_open_mb=24.5"
+            ),
+            Some((234, 123_456, 24.5))
+        );
+        assert_eq!(parse_dash_child_ok_line("SELF_TEST_DASH_READY"), None);
     }
 }

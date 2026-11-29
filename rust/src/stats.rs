@@ -14,14 +14,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use crate::archive::UsageArchive;
+use crate::archive::{ArchivedSession, UsageArchive};
 use crate::pricing::{CostBreakdown, ModelRate, PricingCatalog, PricingTableRow};
 use crate::quota::{BudgetConfig, BudgetStore, StatuslineReader, StatuslineSnapshot};
 use crate::session_meta::{SessionMetaStore, SessionUserMeta};
 use crate::sources::{
     build_adapter, default_antigravity_cli_dir, discover_antigravity_sources,
-    discover_default_sources, path_eq_platform, relative_components_under, AdapterPoll,
-    ParsedSession, SourceAdapter,
+    discover_default_sources, path_eq_platform, relative_components_under,
+    retain_latest_turn_for_summary, AdapterPoll, ParsedSession, SessionSummaryData, SourceAdapter,
 };
 
 pub use crate::sources::antigravity::{parse_pbtxt_title, scan_antigravity_today_totals};
@@ -30,32 +30,246 @@ pub use crate::sources::{
 };
 
 const INTERN_CAP: usize = 4096;
+const TLS_INTERN_CAP: usize = 256;
+const STR_ID_CAP: usize = 65_534; // u16::MAX reserved for StrId::OVERFLOW
+const STR_ID_MAX_BYTES: usize = 256;
+const TLS_STR_ID_CAP: usize = 256;
 const ARCHIVE_PERSIST_DEBOUNCE: Duration = Duration::from_secs(120);
 
-/// Bounded process-wide string interner for low-cardinality strings (model names, tool names).
-/// If the table reaches `INTERN_CAP`, returns a fresh `Arc<str>` without unbounded memory growth.
+/// Compact 2-byte identifier for interned low-cardinality strings (model names, tool names).
+/// Backed by a bounded process-wide interner with thread-local L1 lookup tables (~1 ns resolve,
+/// zero locks on the hot path).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct StrId(pub u16);
+
+impl StrId {
+    pub const EMPTY: StrId = StrId(0);
+    pub const UNKNOWN: StrId = StrId(1);
+    pub const OVERFLOW: StrId = StrId(u16::MAX);
+
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        resolve_str_id(self)
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl std::fmt::Debug for StrId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::fmt::Display for StrId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl AsRef<str> for StrId {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+struct StrIdPool {
+    map: HashMap<&'static str, StrId>,
+    vec: Vec<&'static str>,
+}
+
+fn str_id_pool() -> &'static RwLock<StrIdPool> {
+    static POOL: OnceLock<RwLock<StrIdPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let mut map = HashMap::with_capacity(64);
+        map.insert("", StrId::EMPTY);
+        map.insert("unknown", StrId::UNKNOWN);
+        let mut vec = Vec::with_capacity(64);
+        vec.push("");
+        vec.push("unknown");
+        RwLock::new(StrIdPool { map, vec })
+    })
+}
+
+thread_local! {
+    static TLS_STR_ID_MAP: std::cell::RefCell<HashMap<&'static str, StrId>> =
+        std::cell::RefCell::new(HashMap::with_capacity(32));
+    static TLS_STR_ID_TABLE: std::cell::RefCell<Vec<&'static str>> =
+        std::cell::RefCell::new(Vec::with_capacity(64));
+}
+
+#[inline]
+fn clamp_str_id_len(s: &str) -> &str {
+    if s.len() <= STR_ID_MAX_BYTES {
+        return s;
+    }
+    let mut end = STR_ID_MAX_BYTES;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Interns `s` into a compact 2-byte `StrId` with thread-local L1 lookup cache.
+/// Strings longer than `STR_ID_MAX_BYTES` are safely truncated on a UTF-8 char boundary;
+/// if the global pool reaches `STR_ID_CAP` (65,534 unique strings), returns `StrId::OVERFLOW` (`"other"`).
+pub fn intern_str_id(s: &str) -> StrId {
+    if s.is_empty() {
+        return StrId::EMPTY;
+    }
+    if s == "unknown" {
+        return StrId::UNKNOWN;
+    }
+    let s = clamp_str_id_len(s);
+    if s.is_empty() {
+        return StrId::EMPTY;
+    }
+
+    if let Some(hit) = TLS_STR_ID_MAP.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|map| map.get(s).copied())
+    }) {
+        return hit;
+    }
+
+    let lock = str_id_pool();
+    let (id, static_key): (StrId, Option<&'static str>) = 'resolve: {
+        if let Ok(guard) = lock.read() {
+            if let Some((&k, &id)) = guard.map.get_key_value(s) {
+                break 'resolve (id, Some(k));
+            }
+            if guard.vec.len() >= STR_ID_CAP {
+                break 'resolve (StrId::OVERFLOW, None);
+            }
+        }
+        if let Ok(mut guard) = lock.write() {
+            if let Some((&k, &id)) = guard.map.get_key_value(s) {
+                break 'resolve (id, Some(k));
+            }
+            if guard.vec.len() >= STR_ID_CAP {
+                break 'resolve (StrId::OVERFLOW, None);
+            }
+            let id = StrId(guard.vec.len() as u16);
+            let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
+            guard.vec.push(leaked);
+            guard.map.insert(leaked, id);
+            break 'resolve (id, Some(leaked));
+        }
+        (StrId::OVERFLOW, None)
+    };
+
+    if let Some(k) = static_key {
+        let _ = TLS_STR_ID_MAP.with(|cell| {
+            if let Ok(mut map) = cell.try_borrow_mut() {
+                if map.len() < TLS_STR_ID_CAP {
+                    map.insert(k, id);
+                }
+            }
+        });
+    }
+    id
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_str_id_slow(idx: usize) -> &'static str {
+    let Ok(guard) = str_id_pool().read() else {
+        return "other";
+    };
+    let resolved = guard.vec.get(idx).copied().unwrap_or("other");
+    let _ = TLS_STR_ID_TABLE.with(|cell| {
+        if let Ok(mut tbl) = cell.try_borrow_mut() {
+            let cur_len = tbl.len();
+            if cur_len < guard.vec.len() {
+                tbl.extend_from_slice(&guard.vec[cur_len..]);
+            }
+        }
+    });
+    resolved
+}
+
+/// Resolves a `StrId` to its canonical `&'static str` via a lock-free thread-local shadow table.
+#[inline]
+pub fn resolve_str_id(id: StrId) -> &'static str {
+    match id.0 {
+        0 => return "",
+        1 => return "unknown",
+        u16::MAX => return "other",
+        _ => {}
+    }
+    let idx = id.0 as usize;
+    if let Some(hit) = TLS_STR_ID_TABLE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|v| v.get(idx).copied())
+    }) {
+        return hit;
+    }
+    resolve_str_id_slow(idx)
+}
+
+/// Bounded process-wide string interner for low-cardinality strings (model names, tool names)
+/// fronted by a small thread-local L1 cache so parallel transcript workers avoid contending on
+/// the global `RwLock` while still returning globally canonical `Arc<str>` pointers.
+/// If the global table reaches `INTERN_CAP`, returns a fresh `Arc<str>` without unbounded growth.
 pub fn intern_str(s: &str) -> Arc<str> {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static TLS_INTERN: RefCell<HashMap<String, Arc<str>>> =
+            RefCell::new(HashMap::with_capacity(32));
+    }
+
+    if let Some(hit) = TLS_INTERN.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|map| map.get(s).map(Arc::clone))
+    }) {
+        return hit;
+    }
+
     static INTERNER: OnceLock<RwLock<HashSet<Arc<str>>>> = OnceLock::new();
     let lock = INTERNER.get_or_init(|| RwLock::new(HashSet::with_capacity(64)));
-    if let Ok(guard) = lock.read() {
-        if let Some(existing) = guard.get(s) {
-            return Arc::clone(existing);
+    let (arc, cacheable) = 'resolve: {
+        if let Ok(guard) = lock.read() {
+            if let Some(existing) = guard.get(s) {
+                break 'resolve (Arc::clone(existing), true);
+            }
+            if guard.len() >= INTERN_CAP {
+                break 'resolve (Arc::from(s), false);
+            }
         }
-        if guard.len() >= INTERN_CAP {
-            return Arc::from(s);
+        if let Ok(mut guard) = lock.write() {
+            if let Some(existing) = guard.get(s) {
+                break 'resolve (Arc::clone(existing), true);
+            }
+            let arc: Arc<str> = Arc::from(s);
+            let inserted = if guard.len() < INTERN_CAP {
+                guard.insert(Arc::clone(&arc));
+                true
+            } else {
+                false
+            };
+            break 'resolve (arc, inserted);
         }
+        (Arc::from(s), false)
+    };
+
+    if cacheable {
+        let _ = TLS_INTERN.with(|cell| {
+            if let Ok(mut map) = cell.try_borrow_mut() {
+                if map.len() < TLS_INTERN_CAP {
+                    map.insert(s.to_string(), Arc::clone(&arc));
+                }
+            }
+        });
     }
-    if let Ok(mut guard) = lock.write() {
-        if let Some(existing) = guard.get(s) {
-            return Arc::clone(existing);
-        }
-        let arc: Arc<str> = Arc::from(s);
-        if guard.len() < INTERN_CAP {
-            guard.insert(Arc::clone(&arc));
-        }
-        return arc;
-    }
-    Arc::from(s)
+    arc
 }
 
 /// Caches local timezone `FixedOffset` per 15-minute UTC bucket to eliminate thousands of
@@ -353,26 +567,62 @@ impl TokenCounts {
     }
 }
 
-#[derive(Debug, Clone)]
+const TURN_TS_NONE: i64 = i64::MIN;
+const TURN_GEN_NONE: u16 = u16::MAX;
+const TURN_FLAG_CHECKPOINT: u8 = 1 << 0;
+const TURN_FLAG_UNPRICED: u8 = 1 << 1;
+
+/// Compact 72-byte `Copy` turn telemetry record (down from 168 B + heap `Box<[Arc<str>]>`).
+/// Tool names are stored contiguously in `SessionInfo.tool_pool: Arc<[StrId]>` and addressed
+/// via `(tool_start, tool_len)` so each turn holds zero heap allocations (`!needs_drop`).
+#[derive(Debug, Clone, Copy)]
 pub struct TurnRecord {
-    pub step_index: i64,
-    pub timestamp_utc: Option<DateTime<Utc>>,
-    pub model: Arc<str>,
-    pub is_checkpoint: bool,
-    pub input_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
-    /// Optional subset of `cache_write_tokens` billed at 1h ephemeral TTL (2.0x base input; NOT additive).
-    pub cache_write_1h_tokens: u64,
-    pub output_tokens: u64,
-    /// Optional informational subset of `output_tokens` representing reasoning/thoughts tokens (NOT additive).
-    pub reasoning_tokens: u64,
-    pub tool_names: Box<[Arc<str>]>,
-    pub thinking_chars: u64,
-    /// Estimated wall-clock generation seconds (request start -> last tool call streamed out).
-    /// `None` when not measurable (pure text replies, checkpoints, missing tool steps, non-AGY logs).
-    pub gen_secs: Option<u32>,
-    pub cost: CostBreakdown,
+    timestamp_ms: i64,          // UTC Unix milliseconds; i64::MIN = None
+    step_index: i32,            // clamped i64 step index
+    input_tokens: u32,          // saturating per-call uncached input tokens
+    cache_read_tokens: u32,     // saturating per-call prompt cache read tokens
+    cache_write_tokens: u32,    // saturating per-call prompt cache write tokens
+    cache_write_1h_tokens: u32, // subset of cache_write_tokens billed at 1h TTL (NOT additive)
+    output_tokens: u32,         // saturating per-call output tokens
+    reasoning_tokens: u32,      // informational subset of output_tokens (NOT additive)
+    thinking_chars: u32,        // plaintext thinking/reasoning character count
+    tool_start: u32,            // start index in SessionInfo.tool_pool
+    cost_input_usd: f32,
+    cost_cache_read_usd: f32,
+    cost_cache_write_usd: f32,
+    cost_output_usd: f32,
+    cost_cache_saved_usd: f32,
+    model: StrId,               // 2 B interned model ID
+    tool_len: u16,              // slice len in SessionInfo.tool_pool
+    gen_secs_raw: u16,          // u16::MAX = None; else estimated generation seconds
+    flags: u8,                  // bit 0: is_checkpoint, bit 1: is_unpriced
+}
+
+impl Default for TurnRecord {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            timestamp_ms: TURN_TS_NONE,
+            step_index: 0,
+            input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            thinking_chars: 0,
+            tool_start: 0,
+            cost_input_usd: 0.0,
+            cost_cache_read_usd: 0.0,
+            cost_cache_write_usd: 0.0,
+            cost_output_usd: 0.0,
+            cost_cache_saved_usd: 0.0,
+            model: StrId::UNKNOWN,
+            tool_len: 0,
+            gen_secs_raw: TURN_GEN_NONE,
+            flags: 0,
+        }
+    }
 }
 
 /// Minimum window for a trustworthy speed estimate: timestamps have 1 s resolution, so shorter
@@ -380,29 +630,356 @@ pub struct TurnRecord {
 pub const TPS_MIN_GEN_SECS: u32 = 3;
 pub const TPS_MIN_OUTPUT_TOKENS: u64 = 64;
 
+#[inline]
+fn sat_u32(v: u64) -> u32 {
+    v.min(u32::MAX as u64) as u32
+}
+
+#[inline]
+fn clamp_i32(v: i64) -> i32 {
+    v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
+#[inline]
+fn encode_ts_ms(ts: Option<DateTime<Utc>>) -> i64 {
+    ts.map_or(TURN_TS_NONE, |dt| {
+        let ms = dt.timestamp_millis();
+        if ms == TURN_TS_NONE {
+            TURN_TS_NONE + 1
+        } else {
+            ms
+        }
+    })
+}
+
+#[inline]
+fn encode_gen_secs(gen_secs: Option<u32>) -> u16 {
+    gen_secs.map_or(TURN_GEN_NONE, |g| g.min((TURN_GEN_NONE - 1) as u32) as u16)
+}
+
+/// Bounds-checked lookup of a turn's `StrId` tool slice from a session's `tool_pool`.
+#[inline]
+pub fn turn_tool_ids_from_pool<'a>(pool: &'a [StrId], t: &TurnRecord) -> &'a [StrId] {
+    let len = t.tool_count();
+    if len == 0 {
+        return &[];
+    }
+    let start = t.tool_start() as usize;
+    let Some(end) = start.checked_add(len) else {
+        return &[];
+    };
+    pool.get(start..end).unwrap_or(&[])
+}
+
+/// Appends `tools` into `pool` and returns `(tool_start, tool_len)` safely clamped to `u32`/`u16`.
+#[inline]
+pub fn push_tools_into_pool(pool: &mut Vec<StrId>, tools: &[StrId]) -> (u32, u16) {
+    if tools.is_empty() {
+        return (0, 0);
+    }
+    let Ok(start) = u32::try_from(pool.len()) else {
+        return (0, 0);
+    };
+    let take = tools.len().min(u16::MAX as usize);
+    pool.extend_from_slice(&tools[..take]);
+    (start, take as u16)
+}
+
 impl TurnRecord {
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn new(
+        step_index: i64,
+        timestamp_utc: Option<DateTime<Utc>>,
+        model: StrId,
+        is_checkpoint: bool,
+        input_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        cache_write_1h_tokens: u64,
+        output_tokens: u64,
+        reasoning_tokens: u64,
+        tool_start: u32,
+        tool_len: u16,
+        thinking_chars: u64,
+        gen_secs: Option<u32>,
+        cost: CostBreakdown,
+    ) -> Self {
+        let mut flags = 0u8;
+        if is_checkpoint {
+            flags |= TURN_FLAG_CHECKPOINT;
+        }
+        if cost.unpriced_calls > 0 {
+            flags |= TURN_FLAG_UNPRICED;
+        }
+        Self {
+            timestamp_ms: encode_ts_ms(timestamp_utc),
+            step_index: clamp_i32(step_index),
+            input_tokens: sat_u32(input_tokens),
+            cache_read_tokens: sat_u32(cache_read_tokens),
+            cache_write_tokens: sat_u32(cache_write_tokens),
+            cache_write_1h_tokens: sat_u32(cache_write_1h_tokens),
+            output_tokens: sat_u32(output_tokens),
+            reasoning_tokens: sat_u32(reasoning_tokens),
+            thinking_chars: sat_u32(thinking_chars),
+            tool_start: if tool_len == 0 { 0 } else { tool_start },
+            cost_input_usd: cost.input_usd as f32,
+            cost_cache_read_usd: cost.cache_read_usd as f32,
+            cost_cache_write_usd: cost.cache_write_usd as f32,
+            cost_output_usd: cost.output_usd as f32,
+            cost_cache_saved_usd: cost.cache_saved_usd as f32,
+            model,
+            tool_len,
+            gen_secs_raw: encode_gen_secs(gen_secs),
+            flags,
+        }
+    }
+
+    #[inline]
+    pub fn step_index(&self) -> i64 {
+        self.step_index as i64
+    }
+
+    #[inline]
+    pub fn timestamp_ms(&self) -> Option<i64> {
+        (self.timestamp_ms != TURN_TS_NONE).then_some(self.timestamp_ms)
+    }
+
+    #[inline]
+    pub fn timestamp_utc(&self) -> Option<DateTime<Utc>> {
+        if self.timestamp_ms == TURN_TS_NONE {
+            None
+        } else {
+            DateTime::from_timestamp_millis(self.timestamp_ms)
+        }
+    }
+
+    #[inline]
+    pub fn model_id(&self) -> StrId {
+        self.model
+    }
+
+    #[inline]
+    pub fn model_str(&self) -> &'static str {
+        self.model.as_str()
+    }
+
+    #[inline]
+    pub fn model_arc(&self) -> Arc<str> {
+        intern_str(self.model.as_str())
+    }
+
+    #[inline]
+    pub fn is_checkpoint(&self) -> bool {
+        (self.flags & TURN_FLAG_CHECKPOINT) != 0
+    }
+
+    #[inline]
+    pub fn is_unpriced(&self) -> bool {
+        (self.flags & TURN_FLAG_UNPRICED) != 0
+    }
+
+    #[inline]
+    pub fn input_tokens(&self) -> u64 {
+        self.input_tokens as u64
+    }
+
+    #[inline]
+    pub fn cache_read_tokens(&self) -> u64 {
+        self.cache_read_tokens as u64
+    }
+
+    #[inline]
+    pub fn cache_write_tokens(&self) -> u64 {
+        self.cache_write_tokens as u64
+    }
+
+    #[inline]
+    pub fn cache_write_1h_tokens(&self) -> u64 {
+        self.cache_write_1h_tokens as u64
+    }
+
+    #[inline]
+    pub fn output_tokens(&self) -> u64 {
+        self.output_tokens as u64
+    }
+
+    #[inline]
+    pub fn reasoning_tokens(&self) -> u64 {
+        self.reasoning_tokens as u64
+    }
+
+    #[inline]
+    pub fn thinking_chars(&self) -> u64 {
+        self.thinking_chars as u64
+    }
+
+    #[inline]
+    pub fn gen_secs(&self) -> Option<u32> {
+        (self.gen_secs_raw != TURN_GEN_NONE).then_some(self.gen_secs_raw as u32)
+    }
+
+    #[inline]
+    pub fn tool_start(&self) -> u32 {
+        self.tool_start
+    }
+
+    #[inline]
+    pub fn tool_count(&self) -> usize {
+        self.tool_len as usize
+    }
+
+    #[inline]
+    pub fn has_tools(&self) -> bool {
+        self.tool_len > 0
+    }
+
+    #[inline]
+    pub fn cost_breakdown(&self) -> CostBreakdown {
+        CostBreakdown {
+            input_usd: self.cost_input_usd as f64,
+            cache_read_usd: self.cost_cache_read_usd as f64,
+            cache_write_usd: self.cost_cache_write_usd as f64,
+            output_usd: self.cost_output_usd as f64,
+            cache_saved_usd: self.cost_cache_saved_usd as f64,
+            unpriced_calls: u64::from(self.is_unpriced()),
+        }
+    }
+
+    #[inline]
+    pub fn cost_total_usd(&self) -> f64 {
+        self.cost_input_usd as f64
+            + self.cost_cache_read_usd as f64
+            + self.cost_cache_write_usd as f64
+            + self.cost_output_usd as f64
+    }
+
+    #[inline]
+    pub fn set_cost(&mut self, cost: CostBreakdown) {
+        self.cost_input_usd = cost.input_usd as f32;
+        self.cost_cache_read_usd = cost.cache_read_usd as f32;
+        self.cost_cache_write_usd = cost.cache_write_usd as f32;
+        self.cost_output_usd = cost.output_usd as f32;
+        self.cost_cache_saved_usd = cost.cache_saved_usd as f32;
+        if cost.unpriced_calls > 0 {
+            self.flags |= TURN_FLAG_UNPRICED;
+        } else {
+            self.flags &= !TURN_FLAG_UNPRICED;
+        }
+    }
+
+    #[inline]
+    pub fn with_cost(mut self, cost: CostBreakdown) -> Self {
+        self.set_cost(cost);
+        self
+    }
+
+    #[inline]
+    pub fn set_gen_secs(&mut self, gen_secs: Option<u32>) {
+        self.gen_secs_raw = encode_gen_secs(gen_secs);
+    }
+
+    #[inline]
+    pub fn set_tool_span(&mut self, start: u32, len: u16) {
+        self.tool_start = if len == 0 { 0 } else { start };
+        self.tool_len = len;
+    }
+
+    #[inline]
+    pub fn clear_tools(&mut self) {
+        self.tool_start = 0;
+        self.tool_len = 0;
+    }
+
+    #[inline]
+    pub fn set_step_index(&mut self, step: i64) {
+        self.step_index = clamp_i32(step);
+    }
+
+    #[inline]
+    pub fn set_timestamp_utc(&mut self, ts: Option<DateTime<Utc>>) {
+        self.timestamp_ms = encode_ts_ms(ts);
+    }
+
+    #[inline]
+    pub fn set_model(&mut self, model: StrId) {
+        self.model = model;
+    }
+
+    #[inline]
+    pub fn set_checkpoint(&mut self, cp: bool) {
+        if cp {
+            self.flags |= TURN_FLAG_CHECKPOINT;
+        } else {
+            self.flags &= !TURN_FLAG_CHECKPOINT;
+        }
+    }
+
+    #[inline]
+    pub fn set_input_tokens(&mut self, v: u64) {
+        self.input_tokens = sat_u32(v);
+    }
+
+    #[inline]
+    pub fn set_cache_read_tokens(&mut self, v: u64) {
+        self.cache_read_tokens = sat_u32(v);
+    }
+
+    #[inline]
+    pub fn set_cache_write_tokens(&mut self, v: u64) {
+        self.cache_write_tokens = sat_u32(v);
+    }
+
+    #[inline]
+    pub fn set_cache_write_1h_tokens(&mut self, v: u64) {
+        self.cache_write_1h_tokens = sat_u32(v);
+    }
+
+    #[inline]
+    pub fn set_output_tokens(&mut self, v: u64) {
+        self.output_tokens = sat_u32(v);
+    }
+
+    #[inline]
+    pub fn set_reasoning_tokens(&mut self, v: u64) {
+        self.reasoning_tokens = sat_u32(v);
+    }
+
+    #[inline]
+    pub fn set_thinking_chars(&mut self, v: u64) {
+        self.thinking_chars = sat_u32(v);
+    }
+
     /// Whether this turn involved model thinking/reasoning (plaintext chars or token count).
+    #[inline]
     pub fn has_thinking(&self) -> bool {
         self.thinking_chars > 0 || self.reasoning_tokens > 0
     }
 
     /// End-to-end output speed (tokens/s, thinking included, TTFT included).
+    #[inline]
     pub fn output_tps(&self) -> Option<f64> {
-        let g = self.gen_secs?;
-        if g < TPS_MIN_GEN_SECS || self.output_tokens < TPS_MIN_OUTPUT_TOKENS {
+        let g = self.gen_secs()?;
+        let out = self.output_tokens();
+        if g < TPS_MIN_GEN_SECS || out < TPS_MIN_OUTPUT_TOKENS {
             return None;
         }
-        Some(self.output_tokens as f64 / g as f64)
+        Some(out as f64 / g as f64)
     }
 
+    #[inline]
     pub fn total_input(&self) -> u64 {
-        self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
+        (self.input_tokens as u64)
+            .saturating_add(self.cache_read_tokens as u64)
+            .saturating_add(self.cache_write_tokens as u64)
     }
 
+    #[inline]
     pub fn total_tokens(&self) -> u64 {
-        self.total_input().saturating_add(self.output_tokens)
+        self.total_input().saturating_add(self.output_tokens as u64)
     }
 
+    #[inline]
     pub fn cache_hit_rate(&self) -> f64 {
         let d = self.total_input();
         if d == 0 {
@@ -421,14 +998,15 @@ pub fn price_turn_record(
     t: &TurnRecord,
     local_date: Option<NaiveDate>,
 ) -> CostBreakdown {
-    let cw_1h = t.cache_write_1h_tokens.min(t.cache_write_tokens);
+    let cw = t.cache_write_tokens();
+    let cw_1h = t.cache_write_1h_tokens().min(cw);
     if cw_1h == 0 {
         return pricing.price_turn(
             eff_model,
-            t.input_tokens,
-            t.cache_read_tokens,
-            t.cache_write_tokens,
-            t.output_tokens,
+            t.input_tokens(),
+            t.cache_read_tokens(),
+            cw,
+            t.output_tokens(),
             local_date,
         );
     }
@@ -436,28 +1014,39 @@ pub fn price_turn_record(
     let Some(rate) = pricing.resolve_rate(eff_model, ctx, local_date) else {
         return CostBreakdown::unpriced();
     };
-    let cw_5m = t.cache_write_tokens.saturating_sub(cw_1h);
-    let mut cost = rate.calculate(t.input_tokens, t.cache_read_tokens, cw_5m, t.output_tokens);
+    let cw_5m = cw.saturating_sub(cw_1h);
+    let mut cost = rate.calculate(
+        t.input_tokens(),
+        t.cache_read_tokens(),
+        cw_5m,
+        t.output_tokens(),
+    );
     cost.cache_write_usd += (cw_1h as f64 / 1_000_000.0) * (rate.input * 2.0);
     cost
 }
 
 /// Dominant model by token volume, preferring real named models over compaction checkpoints.
 pub fn compute_primary_model(turns: &[TurnRecord]) -> Arc<str> {
-    let mut by_m: HashMap<&str, (bool, u64)> = HashMap::new();
+    let mut by_m: Vec<(StrId, bool, u64)> = Vec::with_capacity(4);
     for t in turns {
-        let entry = by_m.entry(t.model.as_ref()).or_insert((t.is_checkpoint, 0));
-        entry.0 &= t.is_checkpoint;
-        entry.1 = entry.1.saturating_add(t.total_input() + t.output_tokens);
+        let mid = t.model_id();
+        let cp = t.is_checkpoint();
+        let tok = t.total_tokens();
+        if let Some(entry) = by_m.iter_mut().find(|(m, _, _)| *m == mid) {
+            entry.1 &= cp;
+            entry.2 = entry.2.saturating_add(tok);
+        } else {
+            by_m.push((mid, cp, tok));
+        }
     }
     by_m.into_iter()
-        .max_by(|(name_a, (cp_a, tok_a)), (name_b, (cp_b, tok_b))| {
+        .max_by(|(id_a, cp_a, tok_a), (id_b, cp_b, tok_b)| {
             // Non-checkpoint models always rank above pure checkpoint buckets
             cp_b.cmp(cp_a)
                 .then_with(|| tok_a.cmp(tok_b))
-                .then_with(|| name_a.cmp(name_b))
+                .then_with(|| id_a.as_str().cmp(id_b.as_str()))
         })
-        .map(|(m, _)| intern_str(m))
+        .map(|(m, _, _)| intern_str(m.as_str()))
         .unwrap_or_else(|| intern_str("-"))
 }
 
@@ -465,18 +1054,18 @@ pub fn compute_primary_model(turns: &[TurnRecord]) -> Arc<str> {
 /// Uses a zero-allocation single-pass fast path when timestamps are monotonic.
 pub fn compute_active_duration_secs(turns: &[TurnRecord]) -> u64 {
     let mut count = 0usize;
-    let mut prev: Option<DateTime<Utc>> = None;
+    let mut prev: Option<i64> = None;
     let mut secs: u64 = 0;
     let mut out_of_order = false;
     for t in turns {
-        let Some(ts) = t.timestamp_utc else { continue };
+        let Some(ts) = t.timestamp_ms() else { continue };
         count += 1;
         if let Some(p) = prev {
             if ts < p {
                 out_of_order = true;
                 break;
             }
-            let delta = (ts - p).num_seconds();
+            let delta = (ts - p) / 1000;
             if delta > 0 {
                 secs = secs.saturating_add((delta as u64).min(600));
             }
@@ -493,17 +1082,17 @@ pub fn compute_active_duration_secs(turns: &[TurnRecord]) -> u64 {
         };
     }
 
-    let mut times: Vec<DateTime<Utc>> = turns.iter().filter_map(|t| t.timestamp_utc).collect();
+    let mut times: Vec<i64> = turns.iter().filter_map(TurnRecord::timestamp_ms).collect();
     if times.is_empty() {
         return 0;
     }
-    times.sort();
+    times.sort_unstable();
     if times.len() == 1 {
         return 15;
     }
     let mut secs: u64 = 0;
     for w in times.windows(2) {
-        let delta = (w[1] - w[0]).num_seconds();
+        let delta = (w[1] - w[0]) / 1000;
         if delta > 0 {
             secs = secs.saturating_add((delta as u64).min(600));
         }
@@ -523,6 +1112,8 @@ pub struct SessionInfo {
     pub parent_id: Option<String>,
     pub parent_title: String,
     pub turns: Arc<[TurnRecord]>,
+    /// Flat per-session pool of interned tool IDs indexed by each turn's `(tool_start, tool_len)`.
+    pub tool_pool: Arc<[StrId]>,
     pub counts: TokenCounts,
     pub models: BTreeSet<String>,
     pub first_time: Option<DateTime<Local>>,
@@ -541,7 +1132,7 @@ impl SessionInfo {
     pub fn recompute_summary(&mut self) {
         self.primary_model = compute_primary_model(&self.turns);
         self.active_duration_secs = compute_active_duration_secs(&self.turns);
-        self.compaction_count = self.turns.iter().filter(|t| t.is_checkpoint).count() as u32;
+        self.compaction_count = self.turns.iter().filter(|t| t.is_checkpoint()).count() as u32;
         self.thinking_turns = self.turns.iter().filter(|t| t.has_thinking()).count() as u32;
     }
 
@@ -561,18 +1152,50 @@ impl SessionInfo {
         self.compaction_count as usize
     }
 
+    /// Returns the `StrId` slice of tools invoked in turn `t` (bounds-checked, empty if out of range).
+    #[inline]
+    pub fn turn_tool_ids(&self, t: &TurnRecord) -> &[StrId] {
+        turn_tool_ids_from_pool(&self.tool_pool, t)
+    }
+
+    /// Iterates over the canonical `&'static str` tool names invoked in turn `t`.
+    #[inline]
+    pub fn turn_tool_names(&self, t: &TurnRecord) -> impl Iterator<Item = &'static str> + '_ {
+        self.turn_tool_ids(t).iter().map(|id| id.as_str())
+    }
+
+    /// Joins the tool names invoked in turn `t` with `sep` (zero allocation when empty).
+    pub fn join_turn_tools(&self, t: &TurnRecord, sep: &str) -> String {
+        let ids = self.turn_tool_ids(t);
+        if ids.is_empty() {
+            return String::new();
+        }
+        let mut cap = sep.len().saturating_mul(ids.len().saturating_sub(1));
+        for id in ids {
+            cap = cap.saturating_add(id.as_str().len());
+        }
+        let mut out = String::with_capacity(cap);
+        for (i, id) in ids.iter().enumerate() {
+            if i > 0 {
+                out.push_str(sep);
+            }
+            out.push_str(id.as_str());
+        }
+        out
+    }
+
     /// Count & uncached input volume of significant multi-turn prompt cache misses (>=30K ctx, <50% hit).
     pub fn cache_miss_stats(&self) -> (usize, u64) {
         let mut count = 0usize;
         let mut uncached = 0u64;
         for (idx, t) in self.turns.iter().enumerate() {
-            if idx == 0 || t.is_checkpoint {
+            if idx == 0 || t.is_checkpoint() {
                 continue;
             }
             let ctx = t.total_input();
             if ctx >= 30_000 && t.cache_hit_rate() < 50.0 {
                 count += 1;
-                uncached = uncached.saturating_add(t.input_tokens);
+                uncached = uncached.saturating_add(t.input_tokens());
             }
         }
         (count, uncached)
@@ -595,14 +1218,14 @@ impl SessionInfo {
     }
 
     pub fn total_thinking_chars(&self) -> u64 {
-        self.turns.iter().map(|t| t.thinking_chars).sum()
+        self.turns.iter().map(TurnRecord::thinking_chars).sum()
     }
 
     pub fn tool_counts(&self) -> BTreeMap<String, u64> {
         let mut map: BTreeMap<String, u64> = BTreeMap::new();
         for t in self.turns.iter() {
-            for name in t.tool_names.iter() {
-                if let Some(cnt) = map.get_mut(name.as_ref()) {
+            for name in self.turn_tool_names(t) {
+                if let Some(cnt) = map.get_mut(name) {
                     *cnt += 1;
                 } else {
                     map.insert(name.to_string(), 1);
@@ -807,7 +1430,8 @@ pub struct ScanDelta {
 struct CachedPricedSession {
     pricing_gen: u64,
     last_step_running: bool,
-    session: SessionInfo,
+    summary: Option<Arc<SessionSummaryData>>,
+    session: Arc<SessionInfo>,
 }
 
 #[derive(Debug, Default)]
@@ -840,11 +1464,12 @@ pub struct IncrementalScanner {
     archive: UsageArchive,
     archive_filter: SourceDiscoveryFilter,
     session_meta: SessionMetaStore,
+    summary_only: bool,
     has_scanned: bool,
     has_persisted_archive: bool,
     last_archive_persist: Option<Instant>,
-    last_live_sessions: Vec<SessionInfo>,
-    last_full_sessions: Vec<SessionInfo>,
+    last_full_sessions: Vec<Arc<SessionInfo>>,
+    last_full_summaries: Vec<Option<Arc<SessionSummaryData>>>,
     last_agg: AggregatedStats,
     active_running: Vec<ActiveRunningEntry>,
     last_archived_count: usize,
@@ -915,11 +1540,12 @@ impl IncrementalScanner {
             archive: UsageArchive::new(archive_path, archive_enabled),
             archive_filter: SourceDiscoveryFilter::All,
             session_meta: SessionMetaStore::new(None),
+            summary_only: false,
             has_scanned: false,
             has_persisted_archive: false,
             last_archive_persist: None,
-            last_live_sessions: Vec::new(),
             last_full_sessions: Vec::new(),
+            last_full_summaries: Vec::new(),
             last_agg: AggregatedStats::default(),
             active_running: Vec::new(),
             last_archived_count: 0,
@@ -1009,9 +1635,58 @@ impl IncrementalScanner {
         self.session_meta.force_reload()
     }
 
+    /// Enables lightweight `summary_only` pill mode (default `false`):
+    /// streams transcripts without allocating historical `TurnRecord` arrays or `tool_names`
+    /// slices, retaining at most the single latest turn (empty `tool_names`) for `latest_context()`
+    /// plus compact per-session summary buckets (~200 B/session) and streaming raw-JSON pass-through
+    /// `archive.json` persistence. Keeps `SessionInfo` and `ScanSnapshot` field layouts unchanged.
+    pub fn set_summary_only(&mut self, enabled: bool) {
+        if self.summary_only != enabled {
+            self.summary_only = enabled;
+            for adapter in &mut self.adapters {
+                adapter.set_summary_only(enabled);
+            }
+            for cache in &mut self.adapter_caches {
+                *cache = AdapterScanCache::default();
+            }
+            self.archive.set_summary_only(enabled);
+            self.last_full_sessions.clear();
+            self.last_full_summaries.clear();
+            self.last_agg = AggregatedStats::default();
+            self.active_running.clear();
+            self.has_scanned = false;
+            self.has_persisted_archive = false;
+            self.last_archive_persist = None;
+        }
+    }
+
+    pub fn is_summary_only(&self) -> bool {
+        self.summary_only
+    }
+
     /// Immediately persists any debounced archive changes to disk (with `sync_data`).
     pub fn flush_archive(&mut self) {
-        if self.archive.flush(&self.last_live_sessions, true) {
+        let flushed = if self.summary_only {
+            let scan_now_utc = Utc::now();
+            let live_pairs: Vec<(&SessionInfo, Option<&SessionSummaryData>)> = self
+                .last_full_sessions
+                .iter()
+                .zip(self.last_full_summaries.iter())
+                .map(|(s, sum)| (s.as_ref(), sum.as_deref()))
+                .collect();
+            let live_lookup: HashMap<(AgentFamily, &str), &SessionInfo> = live_pairs
+                .iter()
+                .filter(|(s, _)| !s.is_archived)
+                .map(|(s, _)| ((s.source.agent_family(), s.conversation_id.as_str()), *s))
+                .collect();
+            let adapters = &mut self.adapters;
+            self.archive.flush_summary(&live_pairs, true, |fam, cid| {
+                load_full_archived_session(adapters, &live_lookup, fam, cid, scan_now_utc)
+            })
+        } else {
+            self.archive.flush(&self.last_full_sessions, true)
+        };
+        if flushed {
             self.last_archive_persist = Some(Instant::now());
             self.has_persisted_archive = true;
         }
@@ -1363,10 +2038,17 @@ impl IncrementalScanner {
         let pricing_gen = self.pricing_gen;
         for (cid, cached) in self.adapter_caches[idx].sessions.iter_mut() {
             if cached.pricing_gen != pricing_gen {
-                let old_turns = Arc::clone(&cached.session.turns);
-                reprice_session_info(&mut cached.session, &self.pricing, tz);
-                cached.pricing_gen = pricing_gen;
-                self.adapters[idx].adopt_priced_turns(cid, &old_turns, &cached.session.turns);
+                if let Some(ref sum) = cached.summary {
+                    let sess = Arc::make_mut(&mut cached.session);
+                    reprice_session_summary(sess, sum, &self.pricing, tz);
+                    cached.pricing_gen = pricing_gen;
+                } else {
+                    let old_turns = Arc::clone(&cached.session.turns);
+                    let sess = Arc::make_mut(&mut cached.session);
+                    reprice_session_info(sess, &self.pricing, tz);
+                    cached.pricing_gen = pricing_gen;
+                    self.adapters[idx].adopt_priced_turns(cid, &old_turns, &sess.turns);
+                }
             }
         }
     }
@@ -1378,6 +2060,7 @@ impl IncrementalScanner {
         pricing_changed: bool,
         tz_cache: &mut Option<LocalTzCache>,
     ) -> (bool, usize) {
+        let summary_only = self.summary_only;
         match poll {
             AdapterPoll::Unchanged {
                 found_root,
@@ -1413,9 +2096,13 @@ impl IncrementalScanner {
                 for cid in removed_cids {
                     self.adapter_caches[idx].sessions.remove(&cid);
                 }
-                for parsed in updated_sessions {
+                for mut parsed in updated_sessions {
                     let cid = parsed.conversation_id.clone();
-                    if parsed.turns.is_empty() {
+                    let empty = parsed
+                        .summary
+                        .as_ref()
+                        .map_or(parsed.turns.is_empty(), |s| s.turns_count == 0);
+                    if empty {
                         self.adapter_caches[idx].sessions.remove(&cid);
                         continue;
                     }
@@ -1423,31 +2110,67 @@ impl IncrementalScanner {
                     let reuse = self.adapter_caches[idx].sessions.get(&cid).is_some_and(|prev| {
                         prev.pricing_gen == pricing_gen
                             && Arc::ptr_eq(&prev.session.turns, &parsed.turns)
+                            && Arc::ptr_eq(&prev.session.tool_pool, &parsed.tool_pool)
+                            && prev.summary.is_some() == summary_only
                     });
                     if reuse {
                         if let Some(prev) = self.adapter_caches[idx].sessions.get_mut(&cid) {
-                            prev.session.title = parsed.title;
-                            prev.session.workspace = parsed.workspace;
-                            prev.session.source = parsed.source;
-                            prev.session.is_subagent = parsed.is_subagent;
-                            prev.session.parent_id = parsed.parent_id;
-                            prev.session.parent_title = parsed.parent_title;
-                            prev.session.last_file_mtime_utc = parsed.last_file_mtime_utc;
-                            prev.session.is_running_hint = parsed.is_running_hint;
+                            let s = Arc::make_mut(&mut prev.session);
+                            s.title = parsed.title;
+                            s.workspace = parsed.workspace;
+                            s.source = parsed.source;
+                            s.is_subagent = parsed.is_subagent;
+                            s.parent_id = parsed.parent_id;
+                            s.parent_title = parsed.parent_title;
+                            s.last_file_mtime_utc = parsed.last_file_mtime_utc;
+                            s.is_running_hint = parsed.is_running_hint;
                             prev.last_step_running = parsed.last_step_running;
                         }
-                    } else {
-                        let old_turns = Arc::clone(&parsed.turns);
+                    } else if summary_only {
+                        let sum = parsed.summary.take().unwrap_or_else(|| {
+                            let s = Arc::new(SessionSummaryData::from_turns(&parsed.turns, tz));
+                            parsed.turns = retain_latest_turn_for_summary(&parsed.turns);
+                            parsed.tool_pool = Arc::from([]);
+                            s
+                        });
+                        let released =
+                            self.adapters[idx].release_turns_for_pricing(&cid, &parsed.turns);
+                        let old_turns = (!released).then(|| Arc::clone(&parsed.turns));
                         let last_step_running = parsed.last_step_running;
-                        let sess = build_priced_session(parsed, &self.pricing, tz);
-                        // Hand single shared priced Arc<[TurnRecord]> back to adapter immediately.
-                        self.adapters[idx].adopt_priced_turns(&cid, &old_turns, &sess.turns);
+                        let sess = build_priced_session_summary(parsed, &sum, &self.pricing, tz);
+                        if released {
+                            self.adapters[idx].restore_priced_turns(&cid, &sess.turns);
+                        } else if let Some(old) = old_turns {
+                            self.adapters[idx].adopt_priced_turns(&cid, &old, &sess.turns);
+                        }
                         self.adapter_caches[idx].sessions.insert(
                             cid,
                             CachedPricedSession {
                                 pricing_gen,
                                 last_step_running,
-                                session: sess,
+                                summary: Some(sum),
+                                session: Arc::new(sess),
+                            },
+                        );
+                    } else {
+                        let released =
+                            self.adapters[idx].release_turns_for_pricing(&cid, &parsed.turns);
+                        let old_turns = (!released).then(|| Arc::clone(&parsed.turns));
+                        let last_step_running = parsed.last_step_running;
+                        let sess = build_priced_session(parsed, &self.pricing, tz);
+                        // Hand single shared priced Arc<[TurnRecord]> back to adapter immediately.
+                        if released {
+                            self.adapters[idx].restore_priced_turns(&cid, &sess.turns);
+                        } else if let Some(old) = old_turns {
+                            self.adapters[idx].adopt_priced_turns(&cid, &old, &sess.turns);
+                        }
+                        self.adapter_caches[idx].sessions.insert(
+                            cid,
+                            CachedPricedSession {
+                                pricing_gen,
+                                last_step_running,
+                                summary: None,
+                                session: Arc::new(sess),
                             },
                         );
                     }
@@ -1455,14 +2178,17 @@ impl IncrementalScanner {
                 if pricing_changed {
                     for (cid, cached) in self.adapter_caches[idx].sessions.iter_mut() {
                         if !touched_cids.contains(cid) && cached.pricing_gen != pricing_gen {
-                            let old_turns = Arc::clone(&cached.session.turns);
-                            reprice_session_info(&mut cached.session, &self.pricing, tz);
-                            cached.pricing_gen = pricing_gen;
-                            self.adapters[idx].adopt_priced_turns(
-                                cid,
-                                &old_turns,
-                                &cached.session.turns,
-                            );
+                            if let Some(ref sum) = cached.summary {
+                                let sess = Arc::make_mut(&mut cached.session);
+                                reprice_session_summary(sess, sum, &self.pricing, tz);
+                                cached.pricing_gen = pricing_gen;
+                            } else {
+                                let old_turns = Arc::clone(&cached.session.turns);
+                                let sess = Arc::make_mut(&mut cached.session);
+                                reprice_session_info(sess, &self.pricing, tz);
+                                cached.pricing_gen = pricing_gen;
+                                self.adapters[idx].adopt_priced_turns(cid, &old_turns, &sess.turns);
+                            }
                         }
                     }
                 }
@@ -1481,8 +2207,12 @@ impl IncrementalScanner {
                     HashMap::with_capacity(res.sessions.len());
                 let mut extra_empty = 0usize;
 
-                for parsed in res.sessions {
-                    if parsed.turns.is_empty() {
+                for mut parsed in res.sessions {
+                    let empty = parsed
+                        .summary
+                        .as_ref()
+                        .map_or(parsed.turns.is_empty(), |s| s.turns_count == 0);
+                    if empty {
                         extra_empty += 1;
                         continue;
                     }
@@ -1490,31 +2220,66 @@ impl IncrementalScanner {
                     let priced_entry = match prev_map.remove(&cid) {
                         Some(mut prev)
                             if prev.pricing_gen == pricing_gen
-                                && Arc::ptr_eq(&prev.session.turns, &parsed.turns) =>
+                                && Arc::ptr_eq(&prev.session.turns, &parsed.turns)
+                                && Arc::ptr_eq(&prev.session.tool_pool, &parsed.tool_pool)
+                                && prev.summary.is_some() == summary_only =>
                         {
                             // Turns and pricing unchanged: update metadata only, zero turn clones!
-                            prev.session.title = parsed.title;
-                            prev.session.workspace = parsed.workspace;
-                            prev.session.source = parsed.source;
-                            prev.session.is_subagent = parsed.is_subagent;
-                            prev.session.parent_id = parsed.parent_id;
-                            prev.session.parent_title = parsed.parent_title;
-                            prev.session.last_file_mtime_utc = parsed.last_file_mtime_utc;
-                            prev.session.is_running_hint = parsed.is_running_hint;
+                            let s = Arc::make_mut(&mut prev.session);
+                            s.title = parsed.title;
+                            s.workspace = parsed.workspace;
+                            s.source = parsed.source;
+                            s.is_subagent = parsed.is_subagent;
+                            s.parent_id = parsed.parent_id;
+                            s.parent_title = parsed.parent_title;
+                            s.last_file_mtime_utc = parsed.last_file_mtime_utc;
+                            s.is_running_hint = parsed.is_running_hint;
                             prev.last_step_running = parsed.last_step_running;
                             prev
                         }
+                        _ if summary_only => {
+                            let sum = parsed.summary.take().unwrap_or_else(|| {
+                                let s = Arc::new(SessionSummaryData::from_turns(&parsed.turns, tz));
+                                parsed.turns = retain_latest_turn_for_summary(&parsed.turns);
+                                parsed.tool_pool = Arc::from([]);
+                                s
+                            });
+                            let released =
+                                self.adapters[idx].release_turns_for_pricing(&cid, &parsed.turns);
+                            let old_turns = (!released).then(|| Arc::clone(&parsed.turns));
+                            let last_step_running = parsed.last_step_running;
+                            let sess =
+                                build_priced_session_summary(parsed, &sum, &self.pricing, tz);
+                            if released {
+                                self.adapters[idx].restore_priced_turns(&cid, &sess.turns);
+                            } else if let Some(old) = old_turns {
+                                self.adapters[idx].adopt_priced_turns(&cid, &old, &sess.turns);
+                            }
+                            CachedPricedSession {
+                                pricing_gen,
+                                last_step_running,
+                                summary: Some(sum),
+                                session: Arc::new(sess),
+                            }
+                        }
                         _ => {
-                            let old_turns = Arc::clone(&parsed.turns);
+                            let released =
+                                self.adapters[idx].release_turns_for_pricing(&cid, &parsed.turns);
+                            let old_turns = (!released).then(|| Arc::clone(&parsed.turns));
                             let last_step_running = parsed.last_step_running;
                             let sess = build_priced_session(parsed, &self.pricing, tz);
                             // Adopt priced Arc<[TurnRecord]> back into adapter so zero duplicate
                             // unpriced turn buffers remain in RAM (~4.5 MiB saved!).
-                            self.adapters[idx].adopt_priced_turns(&cid, &old_turns, &sess.turns);
+                            if released {
+                                self.adapters[idx].restore_priced_turns(&cid, &sess.turns);
+                            } else if let Some(old) = old_turns {
+                                self.adapters[idx].adopt_priced_turns(&cid, &old, &sess.turns);
+                            }
                             CachedPricedSession {
                                 pricing_gen,
                                 last_step_running,
-                                session: sess,
+                                summary: None,
+                                session: Arc::new(sess),
                             }
                         }
                     };
@@ -1522,9 +2287,9 @@ impl IncrementalScanner {
                     let replace = match next_map.get(&cid) {
                         None => true,
                         Some(existing) => {
-                            priced_entry.session.turns.len() > existing.session.turns.len()
-                                || (priced_entry.session.turns.len()
-                                    == existing.session.turns.len()
+                            priced_entry.session.counts.calls > existing.session.counts.calls
+                                || (priced_entry.session.counts.calls
+                                    == existing.session.counts.calls
                                     && priced_entry.session.last_time
                                         > existing.session.last_time)
                         }
@@ -1534,6 +2299,7 @@ impl IncrementalScanner {
                     }
                 }
 
+                next_map.shrink_to_fit();
                 let cache = &mut self.adapter_caches[idx];
                 cache.found_root = res.found_root;
                 cache.skipped_empty = res.skipped_empty + extra_empty;
@@ -1554,8 +2320,33 @@ impl IncrementalScanner {
         let mut total_reparsed = 0usize;
         let mut tz_cache: Option<LocalTzCache> = None;
 
-        for idx in 0..self.adapters.len() {
-            let poll = self.adapters[idx].poll_changes(scan_now_utc);
+        let polls: Vec<AdapterPoll> = if self.adapters.len() > 1 {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = self
+                    .adapters
+                    .iter_mut()
+                    .map(|adapter| scope.spawn(move || adapter.poll_changes(scan_now_utc)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or(AdapterPoll::Unchanged {
+                            found_root: false,
+                            files_cached: 0,
+                            skipped_empty: 0,
+                            skipped_lines: 0,
+                        })
+                    })
+                    .collect()
+            })
+        } else {
+            self.adapters
+                .iter_mut()
+                .map(|adapter| adapter.poll_changes(scan_now_utc))
+                .collect()
+        };
+
+        for (idx, poll) in polls.into_iter().enumerate() {
             let (changed, reparsed) =
                 self.apply_adapter_poll(idx, poll, pricing_changed, &mut tz_cache);
             if changed {
@@ -1570,8 +2361,10 @@ impl IncrementalScanner {
     }
 
     fn rebuild_sessions_and_agg(&mut self, scan_now_utc: DateTime<Utc>) {
-        let mut sessions_by_key: HashMap<(AgentFamily, String), (SessionInfo, bool)> =
-            HashMap::new();
+        let mut sessions_by_key: HashMap<
+            (AgentFamily, String),
+            (Arc<SessionInfo>, Option<Arc<SessionSummaryData>>, bool),
+        > = HashMap::new();
         let mut skipped_empty = 0usize;
         let mut skipped_lines = 0usize;
         let mut files_cached = 0usize;
@@ -1586,34 +2379,41 @@ impl IncrementalScanner {
             files_cached += cache.files_cached;
 
             for cached in cache.sessions.values() {
-                let mut sess = cached.session.clone();
+                let mut sess = Arc::clone(&cached.session);
                 // Keep running hint accurate even for unchanged adapters whose files aged out.
                 if sess.is_running_hint {
-                    sess.is_running_hint = compute_running_hint(
+                    let still = compute_running_hint(
                         cached.last_step_running,
                         sess.last_file_mtime_utc,
                         scan_now_utc,
                     );
+                    if !still {
+                        Arc::make_mut(&mut sess).is_running_hint = false;
+                    }
                 }
                 let family = sess.source.agent_family();
                 let key = (family, sess.conversation_id.clone());
                 let replace = match sessions_by_key.get(&key) {
                     None => true,
-                    Some((prev, _)) => {
-                        sess.turns.len() > prev.turns.len()
-                            || (sess.turns.len() == prev.turns.len()
+                    Some((prev, _, _)) => {
+                        sess.counts.calls > prev.counts.calls
+                            || (sess.counts.calls == prev.counts.calls
                                 && sess.last_time > prev.last_time)
                     }
                 };
                 if replace {
-                    sessions_by_key.insert(key, (sess, cached.last_step_running));
+                    sessions_by_key.insert(
+                        key,
+                        (sess, cached.summary.clone(), cached.last_step_running),
+                    );
                 }
             }
         }
 
-        let mut live_sessions: Vec<SessionInfo> = Vec::with_capacity(sessions_by_key.len());
+        let mut live_pairs: Vec<(Arc<SessionInfo>, Option<Arc<SessionSummaryData>>)> =
+            Vec::with_capacity(sessions_by_key.len());
         let mut active_running: Vec<ActiveRunningEntry> = Vec::new();
-        for ((family, cid), (sess, last_step_running)) in sessions_by_key {
+        for ((family, cid), (sess, summary, last_step_running)) in sessions_by_key {
             if sess.is_running_hint {
                 active_running.push(ActiveRunningEntry {
                     family,
@@ -1622,28 +2422,29 @@ impl IncrementalScanner {
                     mtime_utc: sess.last_file_mtime_utc,
                 });
             }
-            live_sessions.push(sess);
+            live_pairs.push((sess, summary));
         }
 
         // Link subagent sessions to their parent within the SAME AgentFamily so they inherit
         // workspace and parent title without ever cross-linking across different agents.
-        if live_sessions.iter().any(|s| s.is_subagent) {
-            let parent_lookup: HashMap<(AgentFamily, String), (String, String)> = live_sessions
+        if live_pairs.iter().any(|(s, _)| s.is_subagent) {
+            let parent_lookup: HashMap<(AgentFamily, String), (String, String)> = live_pairs
                 .iter()
-                .map(|s| {
+                .map(|(s, _)| {
                     (
                         (s.source.agent_family(), s.conversation_id.clone()),
                         (s.title.clone(), s.workspace.clone()),
                     )
                 })
                 .collect();
-            for s in &mut live_sessions {
-                if !s.is_subagent {
+            for (sess_arc, _) in &mut live_pairs {
+                if !sess_arc.is_subagent {
                     continue;
                 }
-                let Some(pid) = s.parent_id.clone() else { continue };
-                let family = s.source.agent_family();
-                let resolved = if let Some((ptitle, pws)) = parent_lookup.get(&(family, pid.clone())) {
+                let Some(pid) = sess_arc.parent_id.clone() else { continue };
+                let family = sess_arc.source.agent_family();
+                let resolved = if let Some((ptitle, pws)) = parent_lookup.get(&(family, pid.clone()))
+                {
                     Some((ptitle.clone(), pws.clone()))
                 } else {
                     let mut found = None;
@@ -1659,21 +2460,27 @@ impl IncrementalScanner {
                     found
                 };
                 if let Some((ptitle, pws)) = resolved {
-                    if !ptitle.is_empty() && s.parent_title.is_empty() {
-                        s.parent_title = ptitle.clone();
-                    }
-                    if (s.workspace.is_empty()
-                        || s.workspace == "(未知工作区)"
-                        || s.workspace == "(unknown)")
+                    let need_pt = !ptitle.is_empty() && sess_arc.parent_title.is_empty();
+                    let need_ws = (sess_arc.workspace.is_empty()
+                        || sess_arc.workspace == "(未知工作区)"
+                        || sess_arc.workspace == "(unknown)")
                         && !pws.is_empty()
                         && pws != "(未知工作区)"
-                        && pws != "(unknown)"
-                    {
-                        s.workspace = pws;
-                    }
-                    if (s.title == "(子会话)" || s.title == "(未命名会话)") && !ptitle.is_empty()
-                    {
-                        s.title = format!("子任务 · {}", ptitle);
+                        && pws != "(unknown)";
+                    let need_title = (sess_arc.title == "(子会话)"
+                        || sess_arc.title == "(未命名会话)")
+                        && !ptitle.is_empty();
+                    if need_pt || need_ws || need_title {
+                        let s = Arc::make_mut(sess_arc);
+                        if need_pt {
+                            s.parent_title = ptitle.clone();
+                        }
+                        if need_ws {
+                            s.workspace = pws;
+                        }
+                        if need_title {
+                            s.title = format!("子任务 · {}", ptitle);
+                        }
                     }
                 }
             }
@@ -1681,19 +2488,39 @@ impl IncrementalScanner {
 
         // If any previously-live session disappeared from disk while debounced archive changes
         // were pending in memory, flush the previous live set first so zero turns are lost.
-        let any_vanished = if !self.last_live_sessions.is_empty() {
-            let new_keys: HashSet<(AgentFamily, &str)> = live_sessions
+        let any_vanished = if self.last_full_sessions.iter().any(|s| !s.is_archived) {
+            let new_keys: HashSet<(AgentFamily, &str)> = live_pairs
                 .iter()
-                .map(|s| (s.source.agent_family(), s.conversation_id.as_str()))
+                .map(|(s, _)| (s.source.agent_family(), s.conversation_id.as_str()))
                 .collect();
-            self.last_live_sessions
+            self.last_full_sessions
                 .iter()
+                .filter(|old| !old.is_archived)
                 .any(|old| !new_keys.contains(&(old.source.agent_family(), old.conversation_id.as_str())))
         } else {
             false
         };
         if any_vanished && self.archive.is_dirty() {
-            if self.archive.flush(&self.last_live_sessions, false) {
+            let flushed = if self.summary_only {
+                let prev_pairs: Vec<(&SessionInfo, Option<&SessionSummaryData>)> = self
+                    .last_full_sessions
+                    .iter()
+                    .zip(self.last_full_summaries.iter())
+                    .map(|(s, sum)| (s.as_ref(), sum.as_deref()))
+                    .collect();
+                let prev_lookup: HashMap<(AgentFamily, &str), &SessionInfo> = prev_pairs
+                    .iter()
+                    .filter(|(s, _)| !s.is_archived)
+                    .map(|(s, _)| ((s.source.agent_family(), s.conversation_id.as_str()), *s))
+                    .collect();
+                let adapters = &mut self.adapters;
+                self.archive.flush_summary(&prev_pairs, false, |fam, cid| {
+                    load_full_archived_session(adapters, &prev_lookup, fam, cid, scan_now_utc)
+                })
+            } else {
+                self.archive.flush(&self.last_full_sessions, false)
+            };
+            if flushed {
                 self.last_archive_persist = Some(Instant::now());
                 self.has_persisted_archive = true;
             }
@@ -1708,27 +2535,81 @@ impl IncrementalScanner {
                 .unwrap_or(true);
 
         let was_dirty_before = self.archive.is_dirty();
-        let archived_backfill = self.archive.sync_and_backfill_cached(
-            &live_sessions,
-            &self.pricing,
-            self.pricing_gen,
-            allow_persist,
-            false,
-            &self.archive_filter,
-        );
-        if allow_persist && (was_dirty_before || !self.has_persisted_archive) && !self.archive.is_dirty() {
+        let archived_sessions_count: usize;
+        let mut combined_pairs: Vec<(Arc<SessionInfo>, Option<Arc<SessionSummaryData>>)> =
+            live_pairs;
+
+        if self.summary_only {
+            let live_refs: Vec<(&SessionInfo, Option<&SessionSummaryData>)> = combined_pairs
+                .iter()
+                .map(|(s, sum)| (s.as_ref(), sum.as_deref()))
+                .collect();
+            let live_lookup: HashMap<(AgentFamily, &str), &SessionInfo> = live_refs
+                .iter()
+                .filter(|(s, _)| !s.is_archived)
+                .map(|(s, _)| ((s.source.agent_family(), s.conversation_id.as_str()), *s))
+                .collect();
+            let adapters = &mut self.adapters;
+            let archived_backfill = self.archive.sync_and_backfill_summary(
+                &live_refs,
+                &self.pricing,
+                self.pricing_gen,
+                allow_persist,
+                false,
+                &self.archive_filter,
+                |fam, cid| {
+                    load_full_archived_session(adapters, &live_lookup, fam, cid, scan_now_utc)
+                },
+            );
+            archived_sessions_count = archived_backfill.len();
+            for (s, sum) in archived_backfill {
+                combined_pairs.push((Arc::new(s), Some(sum)));
+            }
+        } else {
+            let live_arcs: Vec<Arc<SessionInfo>> =
+                combined_pairs.iter().map(|(s, _)| Arc::clone(s)).collect();
+            let archived_backfill = self.archive.sync_and_backfill_cached(
+                &live_arcs,
+                &self.pricing,
+                self.pricing_gen,
+                allow_persist,
+                false,
+                &self.archive_filter,
+            );
+            archived_sessions_count = archived_backfill.len();
+            for s in archived_backfill {
+                combined_pairs.push((Arc::new(s), None));
+            }
+        }
+
+        if allow_persist
+            && (was_dirty_before || !self.has_persisted_archive)
+            && !self.archive.is_dirty()
+        {
             self.last_archive_persist = Some(Instant::now());
             self.has_persisted_archive = true;
         }
 
-        let archived_sessions_count = archived_backfill.len();
-        self.last_live_sessions = live_sessions.clone();
+        combined_pairs.sort_by(|a, b| b.0.last_time.cmp(&a.0.last_time));
 
-        let mut sessions = live_sessions;
-        sessions.extend(archived_backfill);
-        sessions.sort_by(|a, b| b.last_time.cmp(&a.last_time));
+        let mut sessions: Vec<Arc<SessionInfo>> = Vec::with_capacity(combined_pairs.len());
+        let mut summaries: Vec<Option<Arc<SessionSummaryData>>> = if self.summary_only {
+            Vec::with_capacity(combined_pairs.len())
+        } else {
+            Vec::new()
+        };
+        for (s, sum) in combined_pairs {
+            sessions.push(s);
+            if self.summary_only {
+                summaries.push(sum);
+            }
+        }
 
-        let agg = aggregate_sessions(&sessions);
+        let agg = if self.summary_only {
+            aggregate_sessions_summary(&sessions, &summaries, &self.pricing)
+        } else {
+            aggregate_sessions_iter(sessions.iter().map(Arc::as_ref))
+        };
 
         let warning = if !found_any_root && archived_sessions_count == 0 {
             if self.sources.len() == 1
@@ -1753,6 +2634,7 @@ impl IncrementalScanner {
         };
 
         self.last_full_sessions = sessions;
+        self.last_full_summaries = summaries;
         self.last_agg = agg;
         self.active_running = active_running;
         self.last_archived_count = archived_sessions_count;
@@ -1795,7 +2677,27 @@ impl IncrementalScanner {
                 .map(|t| t.elapsed() >= ARCHIVE_PERSIST_DEBOUNCE)
                 .unwrap_or(true)
         {
-            if self.archive.flush(&self.last_live_sessions, false) {
+            let flushed = if self.summary_only {
+                let scan_now_utc = Utc::now();
+                let live_pairs: Vec<(&SessionInfo, Option<&SessionSummaryData>)> = self
+                    .last_full_sessions
+                    .iter()
+                    .zip(self.last_full_summaries.iter())
+                    .map(|(s, sum)| (s.as_ref(), sum.as_deref()))
+                    .collect();
+                let live_lookup: HashMap<(AgentFamily, &str), &SessionInfo> = live_pairs
+                    .iter()
+                    .filter(|(s, _)| !s.is_archived)
+                    .map(|(s, _)| ((s.source.agent_family(), s.conversation_id.as_str()), *s))
+                    .collect();
+                let adapters = &mut self.adapters;
+                self.archive.flush_summary(&live_pairs, false, |fam, cid| {
+                    load_full_archived_session(adapters, &live_lookup, fam, cid, scan_now_utc)
+                })
+            } else {
+                self.archive.flush(&self.last_full_sessions, false)
+            };
+            if flushed {
                 self.last_archive_persist = Some(Instant::now());
                 self.has_persisted_archive = true;
             }
@@ -1828,7 +2730,7 @@ impl IncrementalScanner {
                     && s.source.agent_family() == *family
                     && s.conversation_id == *cid
                 {
-                    s.is_running_hint = false;
+                    Arc::make_mut(s).is_running_hint = false;
                 }
             }
             if let Some(snap) = current.as_deref_mut() {
@@ -1857,7 +2759,7 @@ impl IncrementalScanner {
         ScanSnapshot {
             data_dir: self.sources[0].1.clone(),
             data_dirs: self.sources.clone(),
-            sessions: self.last_full_sessions.clone(),
+            sessions: self.last_full_sessions.iter().map(|s| (**s).clone()).collect(),
             agg: self.last_agg.clone(),
             statusline: self.statusline.snapshot().cloned(),
             statusline_changed,
@@ -1885,8 +2787,158 @@ impl IncrementalScanner {
     }
 }
 
+/// On-demand full-turn loader for a single dirty session during `summary_only` streaming archive
+/// flush. Overlays resolved parent-linked metadata from `live_lookup` and drops turns immediately
+/// after serialization.
+fn load_full_archived_session(
+    adapters: &mut [Box<dyn SourceAdapter>],
+    live_lookup: &HashMap<(AgentFamily, &str), &SessionInfo>,
+    family: AgentFamily,
+    cid: &str,
+    scan_now_utc: DateTime<Utc>,
+) -> Option<ArchivedSession> {
+    let live = live_lookup.get(&(family, cid)).copied();
+    let preferred_source = live.map(|s| s.source);
+
+    let mut loaded: Option<ParsedSession> = None;
+    if let Some(pref) = preferred_source {
+        for adapter in adapters.iter_mut() {
+            if adapter.kind() == pref {
+                if let Some(p) = adapter.load_full_session(cid, scan_now_utc) {
+                    loaded = Some(p);
+                    break;
+                }
+            }
+        }
+    }
+    if loaded.is_none() {
+        for adapter in adapters.iter_mut() {
+            if adapter.kind().agent_family() != family {
+                continue;
+            }
+            if let Some(p) = adapter.load_full_session(cid, scan_now_utc) {
+                loaded = Some(p);
+                break;
+            }
+        }
+    }
+
+    let parsed = loaded?;
+    if parsed.turns.is_empty() {
+        return None;
+    }
+    if let Some(s) = live {
+        Some(ArchivedSession {
+            conversation_id: s.conversation_id.clone(),
+            title: s.title.clone(),
+            workspace: s.workspace.clone(),
+            source: s.source,
+            is_subagent: s.is_subagent,
+            parent_id: s.parent_id.clone(),
+            parent_title: s.parent_title.clone(),
+            turns: parsed.turns,
+            tool_pool: parsed.tool_pool,
+        })
+    } else {
+        Some(ArchivedSession {
+            conversation_id: parsed.conversation_id,
+            title: parsed.title,
+            workspace: parsed.workspace,
+            source: parsed.source,
+            is_subagent: parsed.is_subagent,
+            parent_id: parsed.parent_id,
+            parent_title: parsed.parent_title,
+            turns: parsed.turns,
+            tool_pool: parsed.tool_pool,
+        })
+    }
+}
+
+/// Builds a priced `SessionInfo` directly from compact `SessionSummaryData` (~1–3 buckets)
+/// without retaining historical `TurnRecord` arrays.
+fn build_priced_session_summary(
+    mut parsed: ParsedSession,
+    summary: &SessionSummaryData,
+    pricing: &PricingCatalog,
+    tz_cache: &mut LocalTzCache,
+) -> SessionInfo {
+    let mut counts = TokenCounts::default();
+    for b in summary.buckets.iter() {
+        counts.merge(&b.to_token_counts(pricing));
+    }
+
+    // Price the single retained latest turn (for `latest_context()` / inspection parity).
+    if let Some(last_slice) = Arc::get_mut(&mut parsed.turns) {
+        if let Some(t) = last_slice.last_mut() {
+            let ms = t.model_str();
+            let eff = if !t.is_checkpoint() && !is_compaction_model(ms) && ms != "unknown" {
+                ms
+            } else {
+                summary.primary_model.as_ref()
+            };
+            let local_date = t.timestamp_utc().map(|u| tz_cache.to_local(u).date_naive());
+            let cost = price_turn_record(pricing, eff, t, local_date);
+            t.set_cost(cost);
+        }
+    }
+
+    let first_time = summary.first_time_utc.map(|u| tz_cache.to_local(u));
+    let last_time = summary.last_time_utc.map(|u| tz_cache.to_local(u));
+
+    SessionInfo {
+        conversation_id: parsed.conversation_id,
+        title: parsed.title,
+        workspace: parsed.workspace,
+        source: parsed.source,
+        is_archived: false,
+        is_subagent: parsed.is_subagent,
+        parent_id: parsed.parent_id,
+        parent_title: parsed.parent_title,
+        turns: parsed.turns,
+        tool_pool: Arc::from([]),
+        counts,
+        models: BTreeSet::new(),
+        first_time,
+        last_time,
+        last_file_mtime_utc: parsed.last_file_mtime_utc,
+        is_running_hint: parsed.is_running_hint,
+        primary_model: Arc::clone(&summary.primary_model),
+        active_duration_secs: summary.active_duration_secs,
+        compaction_count: summary.compaction_count,
+        thinking_turns: summary.thinking_turns,
+    }
+}
+
+fn reprice_session_summary(
+    sess: &mut SessionInfo,
+    summary: &SessionSummaryData,
+    pricing: &PricingCatalog,
+    tz_cache: &mut LocalTzCache,
+) {
+    let mut counts = TokenCounts::default();
+    for b in summary.buckets.iter() {
+        counts.merge(&b.to_token_counts(pricing));
+    }
+    sess.counts = counts;
+    if let Some(&last) = sess.turns.last() {
+        let mut updated = last;
+        let ms = updated.model_str();
+        let eff = if !updated.is_checkpoint() && !is_compaction_model(ms) && ms != "unknown" {
+            ms
+        } else {
+            summary.primary_model.as_ref()
+        };
+        let local_date = updated
+            .timestamp_utc()
+            .map(|u| tz_cache.to_local(u).date_naive());
+        let cost = price_turn_record(pricing, eff, &updated, local_date);
+        updated.set_cost(cost);
+        sess.turns = Arc::from([updated]);
+    }
+}
+
 fn build_priced_session(
-    parsed: ParsedSession,
+    mut parsed: ParsedSession,
     pricing: &PricingCatalog,
     tz_cache: &mut LocalTzCache,
 ) -> SessionInfo {
@@ -1898,39 +2950,46 @@ fn build_priced_session(
     let mut thinking_turns: u32 = 0;
 
     let fallback_model = dominant_real_model(&parsed.turns);
-    let mut last_real_model: Option<Arc<str>> = None;
-    let mut priced_turns: Vec<TurnRecord> = parsed.turns.to_vec();
+    let mut last_real_model: Option<StrId> = None;
 
-    for t in &mut priced_turns {
-        let eff_model: &str = if !t.is_checkpoint
-            && !is_compaction_model(&t.model)
-            && t.model.as_ref() != "unknown"
-        {
-            last_real_model = Some(Arc::clone(&t.model));
-            &t.model
-        } else if !is_compaction_model(&t.model) && t.model.as_ref() != "unknown" {
-            &t.model
-        } else if let Some(prev) = last_real_model.as_deref() {
-            prev
+    // Fast path: mutate `Arc<[TurnRecord]>` directly in place when uniquely owned (zero cloning);
+    // fall back cleanly to `to_vec()` if shared.
+    let mut owned_fallback: Option<Vec<TurnRecord>> = None;
+    let turns_slice: &mut [TurnRecord] = match Arc::get_mut(&mut parsed.turns) {
+        Some(slice) => slice,
+        None => owned_fallback.insert(parsed.turns.to_vec()).as_mut_slice(),
+    };
+
+    for t in turns_slice.iter_mut() {
+        let mid = t.model_id();
+        let ms = mid.as_str();
+        let eff_model: &str = if !t.is_checkpoint() && !is_compaction_model(ms) && ms != "unknown" {
+            last_real_model = Some(mid);
+            ms
+        } else if !is_compaction_model(ms) && ms != "unknown" {
+            ms
+        } else if let Some(prev) = last_real_model {
+            prev.as_str()
         } else {
-            fallback_model.as_deref().unwrap_or(&t.model)
+            fallback_model.map(StrId::as_str).unwrap_or(ms)
         };
 
-        let ts_local = t.timestamp_utc.map(|u| tz_cache.to_local(u));
+        let ts_local = t.timestamp_utc().map(|u| tz_cache.to_local(u));
         let local_date = ts_local.map(|dt| dt.date_naive());
-        t.cost = price_turn_record(pricing, eff_model, t, local_date);
+        let cost = price_turn_record(pricing, eff_model, t, local_date);
+        t.set_cost(cost);
 
         counts.add_call_with_cost(
-            t.input_tokens,
-            t.cache_read_tokens,
-            t.cache_write_tokens,
-            t.output_tokens,
-            t.cost,
+            t.input_tokens(),
+            t.cache_read_tokens(),
+            t.cache_write_tokens(),
+            t.output_tokens(),
+            cost,
         );
-        if !models.contains(t.model.as_ref()) {
-            models.insert(t.model.to_string());
+        if !models.contains(ms) {
+            models.insert(ms.to_string());
         }
-        if t.is_checkpoint {
+        if t.is_checkpoint() {
             compaction_count = compaction_count.saturating_add(1);
         }
         if t.has_thinking() {
@@ -1948,8 +3007,12 @@ fn build_priced_session(
         }
     }
 
-    let primary_model = compute_primary_model(&priced_turns);
-    let active_duration_secs = compute_active_duration_secs(&priced_turns);
+    let primary_model = compute_primary_model(turns_slice);
+    let active_duration_secs = compute_active_duration_secs(turns_slice);
+    let turns: Arc<[TurnRecord]> = match owned_fallback {
+        Some(v) => v.into(),
+        None => parsed.turns,
+    };
 
     SessionInfo {
         conversation_id: parsed.conversation_id,
@@ -1960,7 +3023,8 @@ fn build_priced_session(
         is_subagent: parsed.is_subagent,
         parent_id: parsed.parent_id,
         parent_title: parsed.parent_title,
-        turns: priced_turns.into(),
+        turns,
+        tool_pool: parsed.tool_pool,
         counts,
         models,
         first_time,
@@ -1980,32 +3044,32 @@ fn reprice_session_info(
     tz_cache: &mut LocalTzCache,
 ) {
     let fallback_model = dominant_real_model(&sess.turns);
-    let mut last_real_model: Option<Arc<str>> = None;
+    let mut last_real_model: Option<StrId> = None;
     let mut priced_turns: Vec<TurnRecord> = sess.turns.to_vec();
     let mut counts = TokenCounts::default();
 
     for t in &mut priced_turns {
-        let eff_model: &str = if !t.is_checkpoint
-            && !is_compaction_model(&t.model)
-            && t.model.as_ref() != "unknown"
-        {
-            last_real_model = Some(Arc::clone(&t.model));
-            &t.model
-        } else if !is_compaction_model(&t.model) && t.model.as_ref() != "unknown" {
-            &t.model
-        } else if let Some(prev) = last_real_model.as_deref() {
-            prev
+        let mid = t.model_id();
+        let ms = mid.as_str();
+        let eff_model: &str = if !t.is_checkpoint() && !is_compaction_model(ms) && ms != "unknown" {
+            last_real_model = Some(mid);
+            ms
+        } else if !is_compaction_model(ms) && ms != "unknown" {
+            ms
+        } else if let Some(prev) = last_real_model {
+            prev.as_str()
         } else {
-            fallback_model.as_deref().unwrap_or(&t.model)
+            fallback_model.map(StrId::as_str).unwrap_or(ms)
         };
-        let local_date = t.timestamp_utc.map(|u| tz_cache.to_local(u).date_naive());
-        t.cost = price_turn_record(pricing, eff_model, t, local_date);
+        let local_date = t.timestamp_utc().map(|u| tz_cache.to_local(u).date_naive());
+        let cost = price_turn_record(pricing, eff_model, t, local_date);
+        t.set_cost(cost);
         counts.add_call_with_cost(
-            t.input_tokens,
-            t.cache_read_tokens,
-            t.cache_write_tokens,
-            t.output_tokens,
-            t.cost,
+            t.input_tokens(),
+            t.cache_read_tokens(),
+            t.cache_write_tokens(),
+            t.output_tokens(),
+            cost,
         );
     }
 
@@ -2013,18 +3077,24 @@ fn reprice_session_info(
     sess.counts = counts;
 }
 
-fn dominant_real_model(turns: &[TurnRecord]) -> Option<Arc<str>> {
-    let mut by_m: HashMap<&str, u64> = HashMap::new();
+fn dominant_real_model(turns: &[TurnRecord]) -> Option<StrId> {
+    let mut by_m: Vec<(StrId, u64)> = Vec::with_capacity(4);
     for t in turns {
-        if t.is_checkpoint || is_compaction_model(&t.model) || t.model.as_ref() == "unknown" {
+        let mid = t.model_id();
+        let ms = mid.as_str();
+        if t.is_checkpoint() || is_compaction_model(ms) || ms == "unknown" {
             continue;
         }
-        let entry = by_m.entry(t.model.as_ref()).or_insert(0);
-        *entry = entry.saturating_add(t.total_input() + t.output_tokens);
+        let tok = t.total_tokens();
+        if let Some(entry) = by_m.iter_mut().find(|(m, _)| *m == mid) {
+            entry.1 = entry.1.saturating_add(tok);
+        } else {
+            by_m.push((mid, tok));
+        }
     }
     by_m.into_iter()
-        .max_by(|(na, ta), (nb, tb)| ta.cmp(tb).then_with(|| na.cmp(nb)))
-        .map(|(m, _)| intern_str(m))
+        .max_by(|(a, ta), (b, tb)| ta.cmp(tb).then_with(|| a.as_str().cmp(b.as_str())))
+        .map(|(m, _)| m)
 }
 
 pub fn filter_snapshot(snapshot: &ScanSnapshot, scope: DateScope) -> (Vec<SessionInfo>, AggregatedStats) {
@@ -2068,7 +3138,7 @@ pub fn filter_snapshot_range(
         // O(1) whole-session Arc reuse when the entire session lies within [since, until].
         let wholly_in_range = since.map_or(true, |min_d| first_d >= min_d)
             && until.map_or(true, |max_d| last_d <= max_d);
-        if wholly_in_range && s.turns.iter().all(|t| t.timestamp_utc.is_some()) {
+        if wholly_in_range && s.turns.iter().all(|t| t.timestamp_ms().is_some()) {
             filtered.push(s.clone());
             continue;
         }
@@ -2082,7 +3152,7 @@ pub fn filter_snapshot_range(
         let mut thinking_turns: u32 = 0;
 
         for t in s.turns.iter() {
-            let Some(ts_utc) = t.timestamp_utc else { continue };
+            let Some(ts_utc) = t.timestamp_utc() else { continue };
             let ts_local = tz_cache.to_local(ts_utc);
             let d = ts_local.date_naive();
             if let Some(min_d) = since {
@@ -2096,16 +3166,17 @@ pub fn filter_snapshot_range(
                 }
             }
             counts.add_call_with_cost(
-                t.input_tokens,
-                t.cache_read_tokens,
-                t.cache_write_tokens,
-                t.output_tokens,
-                t.cost,
+                t.input_tokens(),
+                t.cache_read_tokens(),
+                t.cache_write_tokens(),
+                t.output_tokens(),
+                t.cost_breakdown(),
             );
-            if !models.contains(t.model.as_ref()) {
-                models.insert(t.model.to_string());
+            let ms = t.model_str();
+            if !models.contains(ms) {
+                models.insert(ms.to_string());
             }
-            if t.is_checkpoint {
+            if t.is_checkpoint() {
                 compaction_count = compaction_count.saturating_add(1);
             }
             if t.has_thinking() {
@@ -2119,7 +3190,7 @@ pub fn filter_snapshot_range(
                 Some(prev) if prev >= ts_local => prev,
                 _ => ts_local,
             });
-            turns.push(t.clone());
+            turns.push(*t);
         }
         if !turns.is_empty() {
             let primary_model = compute_primary_model(&turns);
@@ -2134,6 +3205,7 @@ pub fn filter_snapshot_range(
                 parent_id: s.parent_id.clone(),
                 parent_title: s.parent_title.clone(),
                 turns: turns.into(),
+                tool_pool: Arc::clone(&s.tool_pool),
                 counts,
                 models,
                 first_time,
@@ -2153,9 +3225,28 @@ pub fn filter_snapshot_range(
 }
 
 pub fn aggregate_sessions(sessions: &[SessionInfo]) -> AggregatedStats {
+    aggregate_sessions_iter(sessions.iter())
+}
+
+fn aggregate_sessions_iter<'a, I: IntoIterator<Item = &'a SessionInfo>>(
+    sessions: I,
+) -> AggregatedStats {
     let mut agg = AggregatedStats::default();
     let mut tz_cache = LocalTzCache::new();
     let mut by_date: BTreeMap<NaiveDate, TokenCounts> = BTreeMap::new();
+
+    // Compact StrId-keyed tables avoid 60K+ BTreeMap<String> tool lookups and 44K+ model lookups
+    // in the inner turn loop (u16 direct array increment for IDs < 512 + HashMap overflow).
+    let mut models_vec: Vec<(StrId, TokenCounts, ModelCacheStats)> = Vec::with_capacity(16);
+    let mut last_model_id: StrId = StrId::OVERFLOW;
+    let mut last_model_idx: usize = usize::MAX;
+
+    const FAST_TOOL_SLOTS: usize = 512;
+    let mut fast_tool_counts: Vec<u64> = Vec::with_capacity(64);
+    let mut slow_tool_counts: HashMap<StrId, u64> = HashMap::new();
+
+    let mut last_date: Option<NaiveDate> = None;
+    let mut last_date_tc = TokenCounts::default();
 
     for s in sessions {
         agg.total.merge(&s.counts);
@@ -2179,88 +3270,229 @@ pub fn aggregate_sessions(sessions: &[SessionInfo]) -> AggregatedStats {
         ag.0 += 1;
         ag.1.merge(&s.counts);
 
+        let tool_pool = s.tool_pool.as_ref();
         for (idx, t) in s.turns.iter().enumerate() {
             if t.has_thinking() {
                 agg.total_thinking_turns += 1;
             }
-            for tool in t.tool_names.iter() {
-                if let Some(cnt) = agg.by_tool.get_mut(tool.as_ref()) {
-                    *cnt += 1;
+            for &tool_id in turn_tool_ids_from_pool(tool_pool, t) {
+                let tid = tool_id.0 as usize;
+                if tid < FAST_TOOL_SLOTS {
+                    if tid >= fast_tool_counts.len() {
+                        fast_tool_counts.resize(tid + 1, 0);
+                    }
+                    fast_tool_counts[tid] += 1;
                 } else {
-                    agg.by_tool.insert(tool.to_string(), 1);
+                    *slow_tool_counts.entry(tool_id).or_insert(0) += 1;
                 }
             }
-            let model_str = t.model.as_ref();
-            if let Some(mc) = agg.by_model.get_mut(model_str) {
-                mc.add_call_with_cost(
-                    t.input_tokens,
-                    t.cache_read_tokens,
-                    t.cache_write_tokens,
-                    t.output_tokens,
-                    t.cost,
-                );
-            } else {
-                let mut tc = TokenCounts::default();
-                tc.add_call_with_cost(
-                    t.input_tokens,
-                    t.cache_read_tokens,
-                    t.cache_write_tokens,
-                    t.output_tokens,
-                    t.cost,
-                );
-                agg.by_model.insert(model_str.to_string(), tc);
-            }
 
-            let mcs = if let Some(m) = agg.by_model_cache.get_mut(model_str) {
-                m
+            let mid = t.model_id();
+            let m_idx = if mid == last_model_id && last_model_idx < models_vec.len() {
+                last_model_idx
             } else {
-                agg.by_model_cache
-                    .entry(model_str.to_string())
-                    .or_default()
+                let i = match models_vec.iter().position(|(m, _, _)| *m == mid) {
+                    Some(existing) => existing,
+                    None => {
+                        let new_i = models_vec.len();
+                        models_vec.push((
+                            mid,
+                            TokenCounts::default(),
+                            ModelCacheStats::default(),
+                        ));
+                        new_i
+                    }
+                };
+                last_model_id = mid;
+                last_model_idx = i;
+                i
             };
+
+            let cost = t.cost_breakdown();
+            let in_tok = t.input_tokens();
+            let cr_tok = t.cache_read_tokens();
+            let cw_tok = t.cache_write_tokens();
+            let out_tok = t.output_tokens();
+
+            let (_, mc, mcs) = &mut models_vec[m_idx];
+            mc.add_call_with_cost(in_tok, cr_tok, cw_tok, out_tok, cost);
             if t.output_tps().is_some() {
                 mcs.speed_calls += 1;
-                mcs.speed_output_tokens = mcs.speed_output_tokens.saturating_add(t.output_tokens);
+                mcs.speed_output_tokens = mcs.speed_output_tokens.saturating_add(out_tok);
                 mcs.speed_gen_secs =
-                    mcs.speed_gen_secs.saturating_add(t.gen_secs.unwrap_or(0) as u64);
+                    mcs.speed_gen_secs.saturating_add(t.gen_secs().unwrap_or(0) as u64);
             }
-            if idx > 0 && !t.is_checkpoint {
+            if idx > 0 && !t.is_checkpoint() {
                 let ctx = t.total_input();
                 mcs.multi_turn_calls += 1;
                 mcs.multi_turn_input = mcs.multi_turn_input.saturating_add(ctx);
-                mcs.multi_turn_cache_read =
-                    mcs.multi_turn_cache_read.saturating_add(t.cache_read_tokens);
+                mcs.multi_turn_cache_read = mcs.multi_turn_cache_read.saturating_add(cr_tok);
                 if ctx >= 30_000 && t.cache_hit_rate() < 50.0 {
                     mcs.miss_count += 1;
-                    mcs.miss_uncached_tokens =
-                        mcs.miss_uncached_tokens.saturating_add(t.input_tokens);
+                    mcs.miss_uncached_tokens = mcs.miss_uncached_tokens.saturating_add(in_tok);
                 }
             }
 
-            if let Some(ts_utc) = t.timestamp_utc {
+            if let Some(ts_utc) = t.timestamp_utc() {
                 let ts = tz_cache.to_local(ts_utc);
                 let d = ts.date_naive();
                 let hour = (ts.hour() as usize).min(23);
 
-                by_date.entry(d).or_default().add_call_with_cost(
-                    t.input_tokens,
-                    t.cache_read_tokens,
-                    t.cache_write_tokens,
-                    t.output_tokens,
-                    t.cost,
-                );
-                agg.by_hour[hour].add_call_with_cost(
-                    t.input_tokens,
-                    t.cache_read_tokens,
-                    t.cache_write_tokens,
-                    t.output_tokens,
-                    t.cost,
-                );
+                if last_date == Some(d) {
+                    last_date_tc.add_call_with_cost(in_tok, cr_tok, cw_tok, out_tok, cost);
+                } else {
+                    if let Some(prev_d) = last_date {
+                        by_date.entry(prev_d).or_default().merge(&last_date_tc);
+                    }
+                    last_date = Some(d);
+                    last_date_tc = TokenCounts::default();
+                    last_date_tc.add_call_with_cost(in_tok, cr_tok, cw_tok, out_tok, cost);
+                }
+                agg.by_hour[hour].add_call_with_cost(in_tok, cr_tok, cw_tok, out_tok, cost);
             }
         }
     }
 
+    if let Some(prev_d) = last_date {
+        by_date.entry(prev_d).or_default().merge(&last_date_tc);
+    }
+
+    for (tid, cnt) in fast_tool_counts.into_iter().enumerate() {
+        if cnt > 0 {
+            *agg.by_tool
+                .entry(StrId(tid as u16).as_str().to_string())
+                .or_insert(0) += cnt;
+        }
+    }
+    for (tool_id, cnt) in slow_tool_counts {
+        *agg.by_tool
+            .entry(tool_id.as_str().to_string())
+            .or_insert(0) += cnt;
+    }
+    for (model_id, tc, mcs) in models_vec {
+        let key = model_id.as_str().to_string();
+        agg.by_model.insert(key.clone(), tc);
+        agg.by_model_cache.insert(key, mcs);
+    }
+
     // Format day / ISO-week / month strings once per unique NaiveDate (~30 vs 50,000+ allocs).
+    for (d, day_tc) in by_date {
+        let day_key = format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day());
+        let wk_key = iso_week_key(d);
+        let month_key = format!("{:04}-{:02}", d.year(), d.month());
+
+        agg.by_day.insert(day_key, day_tc);
+        if let Some(wk) = agg.by_week.get_mut(&wk_key) {
+            wk.merge(&day_tc);
+        } else {
+            agg.by_week.insert(wk_key.clone(), day_tc);
+        }
+        *agg.week_active_days.entry(wk_key).or_insert(0) += 1;
+        if let Some(mo) = agg.by_month.get_mut(&month_key) {
+            mo.merge(&day_tc);
+        } else {
+            agg.by_month.insert(month_key, day_tc);
+        }
+    }
+
+    agg
+}
+
+/// Fast summary-mode aggregator (~0.05 ms across 234 sessions): aggregates `by_day`, `by_week`,
+/// `by_month`, `total`, `by_model`, `by_workspace`, `by_source`, `by_agent`, `total_thinking_turns`,
+/// and `total_active_secs` directly from compact `SummaryBucket`s with exact parity against full scan.
+fn aggregate_sessions_summary(
+    sessions: &[Arc<SessionInfo>],
+    summaries: &[Option<Arc<SessionSummaryData>>],
+    pricing: &PricingCatalog,
+) -> AggregatedStats {
+    let mut agg = AggregatedStats::default();
+    let mut by_date: BTreeMap<NaiveDate, TokenCounts> = BTreeMap::new();
+    let mut models_vec: Vec<(Arc<str>, TokenCounts)> = Vec::with_capacity(16);
+    let mut tz_cache: Option<LocalTzCache> = None;
+
+    for (idx, sess_arc) in sessions.iter().enumerate() {
+        let s = sess_arc.as_ref();
+        agg.total.merge(&s.counts);
+        agg.total_active_secs = agg.total_active_secs.saturating_add(s.active_duration_secs());
+        agg.total_thinking_turns = agg.total_thinking_turns.saturating_add(s.thinking_turns as u64);
+
+        if let Some(ws) = agg.by_workspace.get_mut(s.workspace.as_str()) {
+            ws.0 += 1;
+            ws.1.merge(&s.counts);
+        } else {
+            agg.by_workspace.insert(s.workspace.clone(), (1, s.counts));
+        }
+        let src = agg
+            .by_source
+            .entry(s.source)
+            .or_insert((0, TokenCounts::default()));
+        src.0 += 1;
+        src.1.merge(&s.counts);
+        let ag = agg
+            .by_agent
+            .entry(s.source.agent_family())
+            .or_insert((0, TokenCounts::default()));
+        ag.0 += 1;
+        ag.1.merge(&s.counts);
+
+        if let Some(Some(sum)) = summaries.get(idx) {
+            for b in sum.buckets.iter() {
+                let tc = b.to_token_counts(pricing);
+                if let Some((_, mc)) = models_vec
+                    .iter_mut()
+                    .find(|(m, _)| Arc::ptr_eq(m, &b.model) || m.as_ref() == b.model.as_ref())
+                {
+                    mc.merge(&tc);
+                } else {
+                    models_vec.push((Arc::clone(&b.model), tc));
+                }
+                if let Some(d) = b.local_date {
+                    by_date.entry(d).or_default().merge(&tc);
+                }
+            }
+        } else {
+            let tz = tz_cache.get_or_insert_with(LocalTzCache::new);
+            for t in s.turns.iter() {
+                let ms = t.model_str();
+                let cost = t.cost_breakdown();
+                if let Some((_, mc)) = models_vec.iter_mut().find(|(m, _)| m.as_ref() == ms) {
+                    mc.add_call_with_cost(
+                        t.input_tokens(),
+                        t.cache_read_tokens(),
+                        t.cache_write_tokens(),
+                        t.output_tokens(),
+                        cost,
+                    );
+                } else {
+                    let mut tc = TokenCounts::default();
+                    tc.add_call_with_cost(
+                        t.input_tokens(),
+                        t.cache_read_tokens(),
+                        t.cache_write_tokens(),
+                        t.output_tokens(),
+                        cost,
+                    );
+                    models_vec.push((t.model_arc(), tc));
+                }
+                if let Some(ts_utc) = t.timestamp_utc() {
+                    let d = tz.to_local(ts_utc).date_naive();
+                    by_date.entry(d).or_default().add_call_with_cost(
+                        t.input_tokens(),
+                        t.cache_read_tokens(),
+                        t.cache_write_tokens(),
+                        t.output_tokens(),
+                        cost,
+                    );
+                }
+            }
+        }
+    }
+
+    for (model_arc, tc) in models_vec {
+        agg.by_model.insert(model_arc.to_string(), tc);
+    }
+
     for (d, day_tc) in by_date {
         let day_key = format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day());
         let wk_key = iso_week_key(d);
@@ -2415,21 +3647,24 @@ mod tests {
 
     #[test]
     fn test_reasoning_tokens_has_thinking_and_by_agent_aggregation() {
-        let mk_turn = |model: &str, cw: u64, cw1h: u64, out: u64, rt: u64, th: u64| TurnRecord {
-            step_index: 1,
-            timestamp_utc: None,
-            model: intern_str(model),
-            is_checkpoint: false,
-            input_tokens: 1_000,
-            cache_read_tokens: 0,
-            cache_write_tokens: cw,
-            cache_write_1h_tokens: cw1h,
-            output_tokens: out,
-            reasoning_tokens: rt,
-            tool_names: Box::new([]),
-            thinking_chars: th,
-            gen_secs: None,
-            cost: CostBreakdown::default(),
+        let mk_turn = |model: &str, cw: u64, cw1h: u64, out: u64, rt: u64, th: u64| {
+            TurnRecord::new(
+                1,
+                None,
+                intern_str_id(model),
+                false,
+                1_000,
+                0,
+                cw,
+                cw1h,
+                out,
+                rt,
+                0,
+                0,
+                th,
+                None,
+                CostBreakdown::default(),
+            )
         };
 
         let t_codex = mk_turn("gpt-5", 0, 0, 800, 500, 0);
@@ -2453,6 +3688,7 @@ mod tests {
             parent_id: None,
             parent_title: String::new(),
             turns: vec![t_plain].into(),
+            tool_pool: Arc::from([]),
             counts: TokenCounts::default(),
             models: BTreeSet::new(),
             first_time: None,
@@ -2477,6 +3713,7 @@ mod tests {
             parent_id: None,
             parent_title: String::new(),
             turns: vec![t_codex].into(),
+            tool_pool: Arc::from([]),
             counts: TokenCounts::default(),
             models: BTreeSet::new(),
             first_time: None,
@@ -2502,6 +3739,8 @@ mod tests {
 
     #[test]
     fn test_primary_model_and_workspace_short() {
+        let mut tool_pool = Vec::new();
+        let (ts2, tl2) = push_tools_into_pool(&mut tool_pool, &[intern_str_id("read_file")]);
         let mut s = SessionInfo {
             conversation_id: "abc".into(),
             title: "t".into(),
@@ -2512,56 +3751,60 @@ mod tests {
             parent_id: None,
             parent_title: String::new(),
             turns: vec![
-                TurnRecord {
-                    step_index: 1,
-                    timestamp_utc: None,
-                    model: intern_str("(上下文压缩)"),
-                    is_checkpoint: true,
-                    input_tokens: 5_000,
-                    cache_read_tokens: 500_000,
-                    cache_write_tokens: 0,
-                    cache_write_1h_tokens: 0,
-                    output_tokens: 6_000,
-                    reasoning_tokens: 0,
-                    tool_names: Box::new([]),
-                    thinking_chars: 0,
-                    gen_secs: None,
-                    cost: CostBreakdown::default(),
-                },
-                TurnRecord {
-                    step_index: 2,
-                    timestamp_utc: None,
-                    model: intern_str("gemini-4-neon-xhigh"),
-                    is_checkpoint: false,
-                    input_tokens: 1_000,
-                    cache_read_tokens: 100_000,
-                    cache_write_tokens: 0,
-                    cache_write_1h_tokens: 0,
-                    output_tokens: 500,
-                    reasoning_tokens: 0,
-                    tool_names: vec![intern_str("read_file")].into_boxed_slice(),
-                    thinking_chars: 80,
-                    gen_secs: None,
-                    cost: CostBreakdown::default(),
-                },
-                TurnRecord {
-                    step_index: 3,
-                    timestamp_utc: None,
-                    model: intern_str("gemini-4-neon-high"),
-                    is_checkpoint: false,
-                    input_tokens: 500,
-                    cache_read_tokens: 10_000,
-                    cache_write_tokens: 0,
-                    cache_write_1h_tokens: 0,
-                    output_tokens: 200,
-                    reasoning_tokens: 0,
-                    tool_names: Box::new([]),
-                    thinking_chars: 0,
-                    gen_secs: None,
-                    cost: CostBreakdown::default(),
-                },
+                TurnRecord::new(
+                    1,
+                    None,
+                    intern_str_id("(上下文压缩)"),
+                    true,
+                    5_000,
+                    500_000,
+                    0,
+                    0,
+                    6_000,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    CostBreakdown::default(),
+                ),
+                TurnRecord::new(
+                    2,
+                    None,
+                    intern_str_id("gemini-4-neon-xhigh"),
+                    false,
+                    1_000,
+                    100_000,
+                    0,
+                    0,
+                    500,
+                    0,
+                    ts2,
+                    tl2,
+                    80,
+                    None,
+                    CostBreakdown::default(),
+                ),
+                TurnRecord::new(
+                    3,
+                    None,
+                    intern_str_id("gemini-4-neon-high"),
+                    false,
+                    500,
+                    10_000,
+                    0,
+                    0,
+                    200,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    CostBreakdown::default(),
+                ),
             ]
             .into(),
+            tool_pool: tool_pool.into(),
             counts: TokenCounts::default(),
             models: BTreeSet::new(),
             first_time: None,
@@ -2596,58 +3839,62 @@ mod tests {
             parent_title: String::new(),
             turns: vec![
                 // Turn 0 cold start is not counted as a multi-turn miss
-                TurnRecord {
-                    step_index: 1,
-                    timestamp_utc: None,
-                    model: intern_str("m"),
-                    is_checkpoint: false,
-                    input_tokens: 40_000,
-                    cache_read_tokens: 0,
-                    cache_write_tokens: 0,
-                    cache_write_1h_tokens: 0,
-                    output_tokens: 500,
-                    reasoning_tokens: 0,
-                    tool_names: Box::new([]),
-                    thinking_chars: 0,
-                    gen_secs: None,
-                    cost: CostBreakdown::default(),
-                },
+                TurnRecord::new(
+                    1,
+                    None,
+                    intern_str_id("m"),
+                    false,
+                    40_000,
+                    0,
+                    0,
+                    0,
+                    500,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    CostBreakdown::default(),
+                ),
                 // Normal high hit
-                TurnRecord {
-                    step_index: 2,
-                    timestamp_utc: None,
-                    model: intern_str("m"),
-                    is_checkpoint: false,
-                    input_tokens: 2_000,
-                    cache_read_tokens: 40_000,
-                    cache_write_tokens: 0,
-                    cache_write_1h_tokens: 0,
-                    output_tokens: 500,
-                    reasoning_tokens: 0,
-                    tool_names: Box::new([]),
-                    thinking_chars: 0,
-                    gen_secs: None,
-                    cost: CostBreakdown::default(),
-                },
+                TurnRecord::new(
+                    2,
+                    None,
+                    intern_str_id("m"),
+                    false,
+                    2_000,
+                    40_000,
+                    0,
+                    0,
+                    500,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    CostBreakdown::default(),
+                ),
                 // Big cache miss (>=30K ctx, <50% hit)
-                TurnRecord {
-                    step_index: 3,
-                    timestamp_utc: None,
-                    model: intern_str("m"),
-                    is_checkpoint: false,
-                    input_tokens: 180_000,
-                    cache_read_tokens: 5_000,
-                    cache_write_tokens: 0,
-                    cache_write_1h_tokens: 0,
-                    output_tokens: 800,
-                    reasoning_tokens: 0,
-                    tool_names: Box::new([]),
-                    thinking_chars: 0,
-                    gen_secs: None,
-                    cost: CostBreakdown::default(),
-                },
+                TurnRecord::new(
+                    3,
+                    None,
+                    intern_str_id("m"),
+                    false,
+                    180_000,
+                    5_000,
+                    0,
+                    0,
+                    800,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    CostBreakdown::default(),
+                ),
             ]
             .into(),
+            tool_pool: Arc::from([]),
             counts: TokenCounts::default(),
             models: BTreeSet::new(),
             first_time: None,
@@ -2744,13 +3991,13 @@ mod tests {
         let mut scanner = IncrementalScanner::new_with_pricing(base.clone(), None);
         let snap = scanner.scan();
         let turns = &snap.sessions[0].turns;
-        let by_step = |s: i64| turns.iter().find(|t| t.step_index == s).unwrap();
-        assert_eq!(by_step(1).gen_secs, Some(10));
+        let by_step = |s: i64| turns.iter().find(|t| t.step_index() == s).unwrap();
+        assert_eq!(by_step(1).gen_secs(), Some(10));
         assert_eq!(by_step(1).output_tps(), Some(100.0));
-        assert_eq!(by_step(4).gen_secs, Some(2));
+        assert_eq!(by_step(4).gen_secs(), Some(2));
         assert_eq!(by_step(4).output_tps(), None);
-        assert_eq!(by_step(6).gen_secs, None);
-        assert_eq!(by_step(8).gen_secs, None);
+        assert_eq!(by_step(6).gen_secs(), None);
+        assert_eq!(by_step(8).gen_secs(), None);
 
         // Per-model speed is token-weighted over measurable calls only
         let mcs = snap.agg.by_model_cache.get("m-fast").unwrap();
@@ -3543,6 +4790,489 @@ mod tests {
         );
         assert!(!d_ov.changed);
         assert_eq!(d_ov.files_reparsed, 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_fast_aggregate_non_interned_dups_many_tools_and_tls_intern_identity() {
+        // Verify TLS-cached `intern_str` returns globally identical `Arc::ptr_eq` pointers across threads.
+        let main_ptr = intern_str("tls-parity-model-v1");
+        let worker_ptr = std::thread::spawn(|| intern_str("tls-parity-model-v1"))
+            .join()
+            .unwrap();
+        assert!(Arc::ptr_eq(&main_ptr, &worker_ptr));
+
+        // Build >70 distinct tools AND repeated tool names to verify exact StrId deduplication.
+        let ts1 = DateTime::parse_from_rfc3339("2026-11-26T02:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ts2 = DateTime::parse_from_rfc3339("2026-11-27T02:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let mut pool: Vec<StrId> = Vec::new();
+        let mut many_tools: Vec<StrId> = (0..75)
+            .map(|i| intern_str_id(&format!("tool_{i:02}")))
+            .collect();
+        many_tools.push(intern_str_id("tool_00"));
+        let (ts_1, tl_1) = push_tools_into_pool(&mut pool, &many_tools);
+        let (ts_2, tl_2) = push_tools_into_pool(&mut pool, &[intern_str_id("tool_00")]);
+
+        let t1 = TurnRecord::new(
+            1,
+            Some(ts1),
+            intern_str_id("dup-model-a"),
+            false,
+            1000,
+            5000,
+            0,
+            0,
+            200,
+            0,
+            ts_1,
+            tl_1,
+            10,
+            Some(4),
+            CostBreakdown::default(),
+        );
+        let t2 = TurnRecord::new(
+            2,
+            Some(ts2),
+            intern_str_id("dup-model-a"),
+            false,
+            50_000,
+            10_000,
+            0,
+            0,
+            300,
+            0,
+            ts_2,
+            tl_2,
+            0,
+            Some(6),
+            CostBreakdown::default(),
+        );
+
+        let mut counts = TokenCounts::default();
+        counts.add_call(1000, 5000, 0, 200);
+        counts.add_call(50_000, 10_000, 0, 300);
+
+        let s = SessionInfo {
+            conversation_id: "agg-edge".into(),
+            title: "agg".into(),
+            workspace: "C:/repo".into(),
+            source: SourceKind::Cli,
+            is_archived: false,
+            is_subagent: false,
+            parent_id: None,
+            parent_title: String::new(),
+            turns: vec![t1, t2].into(),
+            tool_pool: pool.into(),
+            counts,
+            models: BTreeSet::new(),
+            first_time: None,
+            last_time: None,
+            last_file_mtime_utc: None,
+            is_running_hint: false,
+            primary_model: intern_str("dup-model-a"),
+            active_duration_secs: 600,
+            compaction_count: 0,
+            thinking_turns: 1,
+        };
+
+        let agg = aggregate_sessions(&[s]);
+        assert_eq!(agg.by_model.len(), 1);
+        assert_eq!(agg.by_model["dup-model-a"].calls, 2);
+        assert_eq!(agg.by_model["dup-model-a"].input_tokens, 51_000);
+        assert_eq!(agg.by_tool.len(), 75);
+        assert_eq!(agg.by_tool["tool_00"], 3);
+        assert_eq!(agg.by_tool["tool_74"], 1);
+        assert_eq!(agg.by_day.len(), 2);
+        assert_eq!(agg.total_thinking_turns, 1);
+        let mcs = &agg.by_model_cache["dup-model-a"];
+        assert_eq!(mcs.miss_count, 1);
+        assert_eq!(mcs.speed_calls, 2);
+        assert_eq!(mcs.speed_gen_secs, 10);
+        assert_eq!(mcs.speed_output_tokens, 500);
+    }
+
+    #[test]
+    fn test_compact_turn_record_size_copy_str_id_and_tool_pool_bounds() {
+        assert!(
+            std::mem::size_of::<TurnRecord>() <= 72,
+            "TurnRecord grew to {} bytes (budget <= 72 B)",
+            std::mem::size_of::<TurnRecord>()
+        );
+        assert!(
+            !std::mem::needs_drop::<TurnRecord>(),
+            "TurnRecord must be Copy with zero drop glue"
+        );
+        assert_eq!(std::mem::size_of::<StrId>(), 2);
+
+        // Concurrent cross-thread interning & resolution identity
+        let a = intern_str_id("phase5-concurrent-model");
+        let b = std::thread::spawn(|| {
+            let id = intern_str_id("phase5-concurrent-model");
+            assert_eq!(id.as_str(), "phase5-concurrent-model");
+            id
+        })
+        .join()
+        .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.as_str(), "phase5-concurrent-model");
+        assert_eq!(StrId::EMPTY.as_str(), "");
+        assert_eq!(StrId::UNKNOWN.as_str(), "unknown");
+        assert_eq!(StrId::OVERFLOW.as_str(), "other");
+
+        // Oversized UTF-8 string truncation safety (multi-byte CJK boundary)
+        let giant = "测".repeat(150); // 450 bytes > STR_ID_MAX_BYTES (256)
+        let gid = intern_str_id(&giant);
+        assert!(gid.as_str().len() <= STR_ID_MAX_BYTES);
+        assert!(giant.starts_with(gid.as_str()));
+
+        // Out-of-bounds tool span safely yields empty slice without panicking
+        let mut bad_turn = TurnRecord::default();
+        bad_turn.set_tool_span(999, 5);
+        assert!(turn_tool_ids_from_pool(&[a], &bad_turn).is_empty());
+
+        let mut pool = Vec::new();
+        let (start, len) = push_tools_into_pool(
+            &mut pool,
+            &[intern_str_id("read_file"), intern_str_id("edit_file")],
+        );
+        let mut good_turn = TurnRecord::default();
+        good_turn.set_tool_span(start, len);
+        let sess = SessionInfo {
+            conversation_id: "bounds".into(),
+            title: String::new(),
+            workspace: String::new(),
+            source: SourceKind::Cli,
+            is_archived: false,
+            is_subagent: false,
+            parent_id: None,
+            parent_title: String::new(),
+            turns: vec![good_turn, bad_turn].into(),
+            tool_pool: pool.into(),
+            counts: TokenCounts::default(),
+            models: BTreeSet::new(),
+            first_time: None,
+            last_time: None,
+            last_file_mtime_utc: None,
+            is_running_hint: false,
+            primary_model: intern_str("-"),
+            active_duration_secs: 0,
+            compaction_count: 0,
+            thinking_turns: 0,
+        };
+        assert_eq!(sess.join_turn_tools(&sess.turns[0], ", "), "read_file, edit_file");
+        assert_eq!(sess.join_turn_tools(&sess.turns[1], ", "), "");
+    }
+
+    #[test]
+    fn test_summary_only_full_parity_tail_and_reprice() {
+        let base = std::env::temp_dir().join(format!(
+            "agy_gauge_summary_parity_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // Session 1: multi-day, tiered >200K gemini-3.1-pro, checkpoint inheriting model, tools + GENERIC gen_secs, thinking
+        let s1_logs = base
+            .join("brain")
+            .join("sess-parent-1")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&s1_logs).unwrap();
+        let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let s1_tpath = s1_logs.join("transcript.jsonl");
+        let s1_body = format!(
+            concat!(
+                "{{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-26T02:00:00Z\",\"content\":\"Build feature\"}}\n",
+                "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-11-26T02:00:10Z\",\"model\":\"gemini-3.1-pro\",\"input_tokens\":50000,\"cache_read_tokens\":100000,\"output_tokens\":800,\"thinking\":\"think-a\",\"tool_calls\":[{{\"name\":\"read_file\",\"args\":{{\"p\":\"a\"}}}}]}}\n",
+                "{{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-11-26T02:00:16Z\",\"content\":\"ok\"}}\n",
+                "{{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-11-26T02:05:10Z\",\"model\":\"gemini-3.1-pro\",\"input_tokens\":60000,\"cache_read_tokens\":190000,\"output_tokens\":1200,\"tool_calls\":[{{\"name\":\"edit_file\",\"args\":{{}}}},{{\"name\":\"run_command\",\"args\":{{}}}}]}}\n",
+                "{{\"step_index\":4,\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-11-26T02:05:15Z\"}}\n",
+                "{{\"step_index\":5,\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-11-26T02:05:22Z\"}}\n",
+                "{{\"step_index\":6,\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"created_at\":\"2026-11-27T03:00:00Z\",\"model\":null,\"input_tokens\":12000,\"cache_read_tokens\":30000,\"output_tokens\":500}}\n",
+                "{{\"step_index\":7,\"type\":\"PLANNER_RESPONSE\",\"status\":\"RUNNING\",\"created_at\":\"{now}\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":8000,\"cache_read_tokens\":140000,\"output_tokens\":600,\"thinking\":\"deep\",\"tool_calls\":[{{\"name\":\"write_file\",\"args\":{{}}}}]}}\n"
+            ),
+            now = now_iso
+        );
+        fs::write(&s1_tpath, &s1_body).unwrap();
+
+        // Session 2: subagent linked to sess-parent-1
+        let s2_logs = base
+            .join("brain")
+            .join("sess-sub-2")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&s2_logs).unwrap();
+        let s2_body = concat!(
+            "{\"step_index\":0,\"type\":\"SYSTEM_MESSAGE\",\"created_at\":\"2026-11-26T02:01:00Z\",\"content\":\"[Message] sender=sess-parent-1 content=Investigate module\"}\n",
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-11-26T02:01:10Z\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":2000,\"cache_read_tokens\":10000,\"output_tokens\":300}\n",
+        );
+        fs::write(s2_logs.join("transcript.jsonl"), s2_body).unwrap();
+
+        // Annotations + metadata
+        fs::create_dir_all(base.join("annotations")).unwrap();
+        fs::write(
+            base.join("annotations").join("sess-parent-1.pbtxt"),
+            "title:\"Parent Feature Title\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(base.join("cache")).unwrap();
+        fs::write(
+            base.join("cache").join("conversation_metadata.json"),
+            r#"{"sess-parent-1":{"title":"Meta Title","workspace":"C:/work/demo"}}"#,
+        )
+        .unwrap();
+
+        let pricing_path = base.join("pricing_override.json");
+        let mut full_scanner = IncrementalScanner::new_multi(
+            vec![(SourceKind::Cli, base.clone())],
+            Some(pricing_path.clone()),
+            None,
+            None,
+            None,
+            false,
+        );
+        let mut sum_scanner = IncrementalScanner::new_multi(
+            vec![(SourceKind::Cli, base.clone())],
+            Some(pricing_path),
+            None,
+            None,
+            None,
+            false,
+        );
+        sum_scanner.set_summary_only(true);
+        assert!(sum_scanner.is_summary_only());
+
+        let mut full_snap = full_scanner.scan();
+        let mut sum_snap = sum_scanner.scan();
+
+        let assert_parity = |a: &ScanSnapshot, b: &ScanSnapshot| {
+            assert_eq!(a.sessions.len(), b.sessions.len());
+            assert_eq!(a.agg.total.calls, b.agg.total.calls);
+            assert_eq!(a.agg.total.input_tokens, b.agg.total.input_tokens);
+            assert_eq!(a.agg.total.cache_read_tokens, b.agg.total.cache_read_tokens);
+            assert_eq!(a.agg.total.cache_write_tokens, b.agg.total.cache_write_tokens);
+            assert_eq!(a.agg.total.output_tokens, b.agg.total.output_tokens);
+            assert_eq!(a.agg.total.peak_context, b.agg.total.peak_context);
+            assert!(
+                (a.agg.total.cost.total_usd() - b.agg.total.cost.total_usd()).abs() < 1e-9,
+                "total USD mismatch: full={} sum={}",
+                a.agg.total.cost.total_usd(),
+                b.agg.total.cost.total_usd()
+            );
+            assert_eq!(a.agg.by_day.len(), b.agg.by_day.len());
+            for (day, tc_a) in &a.agg.by_day {
+                let tc_b = &b.agg.by_day[day];
+                assert_eq!(tc_a.calls, tc_b.calls, "day {day} calls");
+                assert_eq!(tc_a.total_tokens(), tc_b.total_tokens(), "day {day} tokens");
+                assert!(
+                    (tc_a.cost.total_usd() - tc_b.cost.total_usd()).abs() < 1e-6,
+                    "day {day} cost: full={} sum={}",
+                    tc_a.cost.total_usd(),
+                    tc_b.cost.total_usd()
+                );
+            }
+            assert_eq!(a.agg.by_week.len(), b.agg.by_week.len());
+            for (wk, tc_a) in &a.agg.by_week {
+                let tc_b = &b.agg.by_week[wk];
+                assert_eq!(tc_a.total_tokens(), tc_b.total_tokens(), "week {wk} tokens");
+                assert!((tc_a.cost.total_usd() - tc_b.cost.total_usd()).abs() < 1e-6);
+            }
+            assert_eq!(a.agg.by_model.len(), b.agg.by_model.len());
+            assert_eq!(a.agg.total_thinking_turns, b.agg.total_thinking_turns);
+            assert_eq!(a.agg.total_active_secs, b.agg.total_active_secs);
+
+            for (sa, sb) in a.sessions.iter().zip(b.sessions.iter()) {
+                assert_eq!(sa.conversation_id, sb.conversation_id);
+                assert_eq!(sa.title, sb.title);
+                assert_eq!(sa.workspace, sb.workspace);
+                assert_eq!(sa.is_subagent, sb.is_subagent);
+                assert_eq!(sa.parent_id, sb.parent_id);
+                assert_eq!(sa.parent_title, sb.parent_title);
+                assert_eq!(sa.primary_model, sb.primary_model);
+                assert_eq!(sa.first_time, sb.first_time);
+                assert_eq!(sa.last_time, sb.last_time);
+                assert_eq!(sa.latest_context(), sb.latest_context());
+                assert_eq!(sa.is_running_hint, sb.is_running_hint);
+                assert_eq!(sa.compaction_count, sb.compaction_count);
+                assert_eq!(sa.thinking_turns, sb.thinking_turns);
+                assert_eq!(sa.active_duration_secs, sb.active_duration_secs);
+                assert_eq!(sa.counts.calls, sb.counts.calls);
+                assert!((sa.counts.cost.total_usd() - sb.counts.cost.total_usd()).abs() < 1e-9);
+                // Crucial memory invariant: summary_only keeps at most 1 turn with empty tool span!
+                assert!(sb.turns.len() <= 1);
+                assert!(sb.tool_pool.is_empty());
+                if let Some(last) = sb.turns.last() {
+                    assert!(!last.has_tools());
+                }
+            }
+        };
+
+        assert_parity(&full_snap, &sum_snap);
+        assert!(sum_snap.sessions.iter().any(|s| s.conversation_id == "sess-parent-1" && s.is_running_hint));
+
+        // Incremental tail append on active transcript
+        let appended = format!(
+            "{s1_body}{{\"step_index\":8,\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"{now}\"}}\n{{\"step_index\":9,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{now}\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":4000,\"cache_read_tokens\":160000,\"output_tokens\":900}}\n",
+            now = now_iso
+        );
+        fs::write(&s1_tpath, appended).unwrap();
+        let d_full = full_scanner.scan_if_changed(&mut full_snap);
+        let d_sum = sum_scanner.scan_if_changed(&mut sum_snap);
+        assert!(d_full.changed);
+        assert!(d_sum.changed);
+        assert_parity(&full_snap, &sum_snap);
+
+        // Live custom pricing rule update must reprice summary_only identically!
+        let custom_rate = ModelRate::new(10.0, 1.0, 10.0, 40.0);
+        full_scanner
+            .upsert_pricing_rule("gemini-4-neon-xhigh", custom_rate)
+            .unwrap();
+        sum_scanner
+            .upsert_pricing_rule("gemini-4-neon-xhigh", custom_rate)
+            .unwrap();
+        let _ = full_scanner.scan_if_changed(&mut full_snap);
+        let _ = sum_scanner.scan_if_changed(&mut sum_snap);
+        assert_parity(&full_snap, &sum_snap);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_summary_only_streaming_archive_passthrough_lossless() {
+        let base = std::env::temp_dir().join(format!(
+            "agy_gauge_summary_arch_pt_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        let hist_logs = base
+            .join("brain")
+            .join("hist-1")
+            .join(".system_generated")
+            .join("logs");
+        let active_logs = base
+            .join("brain")
+            .join("active-2")
+            .join(".system_generated")
+            .join("logs");
+        let pruned_logs = base
+            .join("brain")
+            .join("pruned-3")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&hist_logs).unwrap();
+        fs::create_dir_all(&active_logs).unwrap();
+        fs::create_dir_all(&pruned_logs).unwrap();
+
+        fs::write(
+            hist_logs.join("transcript.jsonl"),
+            concat!(
+                "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-11-25T01:00:00Z\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":1000,\"cache_read_tokens\":5000,\"output_tokens\":200,\"thinking\":\"abcde\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{}},{\"name\":\"edit_file\",\"args\":{}}]}\n",
+                "{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-11-25T01:00:04Z\"}\n",
+                "{\"step_index\":3,\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-11-25T01:00:09Z\"}\n",
+                "{\"step_index\":4,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-11-25T01:01:00Z\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":1500,\"cache_read_tokens\":8000,\"output_tokens\":350,\"tool_calls\":[{\"name\":\"run_command\",\"args\":{}}]}\n",
+                "{\"step_index\":5,\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-11-25T01:01:06Z\"}\n",
+            ),
+        )
+        .unwrap();
+        let active_path = active_logs.join("transcript.jsonl");
+        let active_v1 = "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-11-27T02:00:00Z\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":500,\"cache_read_tokens\":2000,\"output_tokens\":100,\"tool_calls\":[{\"name\":\"read_file\",\"args\":{}}]}\n";
+        fs::write(&active_path, active_v1).unwrap();
+        fs::write(
+            pruned_logs.join("transcript.jsonl"),
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-11-20T01:00:00Z\",\"model\":\"claude-opus-5-5\",\"input_tokens\":3000,\"cache_read_tokens\":9000,\"output_tokens\":400,\"tool_calls\":[{\"name\":\"search_web\",\"args\":{}}]}\n",
+        )
+        .unwrap();
+
+        let archive_path = base.join("archive.json");
+        // Seed initial archive.json using full-turn scanner, then prune `pruned-3` from disk.
+        {
+            let mut seed = IncrementalScanner::new_multi(
+                vec![(SourceKind::Cli, base.clone())],
+                None,
+                None,
+                None,
+                Some(archive_path.clone()),
+                true,
+            );
+            let _ = seed.scan();
+            seed.flush_archive();
+        }
+        fs::remove_dir_all(base.join("brain").join("pruned-3")).unwrap();
+
+        // Now run in `summary_only` pill mode: verify backfill + clean initial state + dirty append flush!
+        {
+            let mut pill = IncrementalScanner::new_multi(
+                vec![(SourceKind::Cli, base.clone())],
+                None,
+                None,
+                None,
+                Some(archive_path.clone()),
+                true,
+            );
+            pill.set_summary_only(true);
+            let mut snap = pill.scan();
+            assert_eq!(snap.sessions.len(), 3);
+            assert_eq!(snap.archived_sessions_count, 1);
+            for s in &snap.sessions {
+                assert!(s.turns.len() <= 1, "summary_only must not retain historical turns");
+                assert!(s.tool_pool.is_empty());
+                if let Some(t) = s.turns.last() {
+                    assert!(!t.has_tools());
+                }
+            }
+            // Append a second turn with a tool call to `active-2`, scan, and flush via streaming pass-through!
+            let active_v2 = format!(
+                "{active_v1}{{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-11-27T02:02:00Z\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":700,\"cache_read_tokens\":4000,\"output_tokens\":250,\"tool_calls\":[{{\"name\":\"write_file\",\"args\":{{}}}}]}}\n"
+            );
+            fs::write(&active_path, active_v2).unwrap();
+            let delta = pill.scan_if_changed(&mut snap);
+            assert!(delta.changed);
+            pill.flush_archive();
+        }
+
+        // Verify the resulting `archive.json` in a full-turn UsageArchive (empty live set -> loads ALL 3!)
+        let pricing = PricingCatalog::new(None);
+        let mut verify_arch = UsageArchive::new(Some(archive_path), true);
+        let all = verify_arch.sync_and_backfill(&[], &pricing, false);
+        assert_eq!(all.len(), 3);
+
+        let h1 = all.iter().find(|s| s.conversation_id == "hist-1").unwrap();
+        assert_eq!(h1.turns.len(), 2);
+        assert_eq!(h1.turns[0].thinking_chars(), 5);
+        assert_eq!(h1.turns[0].gen_secs(), Some(9));
+        assert_eq!(h1.turns[0].tool_count(), 2);
+        assert_eq!(h1.turns[1].gen_secs(), Some(6));
+        assert_eq!(
+            h1.turn_tool_names(&h1.turns[1]).collect::<Vec<_>>(),
+            vec!["run_command"]
+        );
+
+        let p3 = all.iter().find(|s| s.conversation_id == "pruned-3").unwrap();
+        assert_eq!(p3.turns.len(), 1);
+        assert_eq!(
+            p3.turn_tool_names(&p3.turns[0]).collect::<Vec<_>>(),
+            vec!["search_web"]
+        );
+        assert_eq!(p3.turns[0].output_tokens(), 400);
+
+        let a2 = all.iter().find(|s| s.conversation_id == "active-2").unwrap();
+        assert_eq!(a2.turns.len(), 2);
+        assert_eq!(
+            a2.turn_tool_names(&a2.turns[0]).collect::<Vec<_>>(),
+            vec!["read_file"]
+        );
+        assert_eq!(
+            a2.turn_tool_names(&a2.turns[1]).collect::<Vec<_>>(),
+            vec!["write_file"]
+        );
+        assert_eq!(a2.turns[1].output_tokens(), 250);
 
         let _ = fs::remove_dir_all(&base);
     }

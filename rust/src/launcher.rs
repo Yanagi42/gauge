@@ -2554,6 +2554,7 @@ mod tests {
             parent_id: parent_id.map(String::from),
             parent_title: String::new(),
             turns: Vec::new().into(),
+            tool_pool: Vec::new().into(),
             counts: TokenCounts::default(),
             models: BTreeSet::new(),
             primary_model: intern_str("-"),

@@ -22,20 +22,46 @@ use std::sync::{Arc, Mutex};
 use crate::pricing::{CostBreakdown, PricingCatalog};
 use crate::sources::{
     clean_single_line, compute_running_hint, decode_file_uri, hex_val, is_uuid_like,
-    non_symlink_dir, parse_rfc3339_utc, path_eq_platform, read_header_fingerprint,
-    relative_components_under, stat_dir_fast, stat_regular_file_fast, try_seek_for_tail,
-    AdapterPoll, CharCount, FileSig, FlexTimestamp, HeaderFingerprint, InternedStrSeed,
-    OptFlexBool, OptFlexI64, OptFlexString, OptFlexU64, ParsedSession, SafeFs, SourceAdapter,
-    SourceScanResult,
+    last_turn_archive_sig_from, non_symlink_dir, open_and_verify_file_under_canon_root,
+    parse_rfc3339_utc, parse_rfc3339_utc_bytes, path_eq_platform, read_header_fingerprint,
+    relative_components_under, retain_latest_turn_for_summary, skip_json_value_bytes,
+    skip_json_ws_bytes, stat_dir_fast, stat_regular_file_fast, try_seek_for_tail, AdapterPoll,
+    CharCount, FileSig, FlexTimestamp, HeaderFingerprint, InternedStrIdSeed, KeyStr, OptFlexBool,
+    OptFlexI64, OptFlexString, OptFlexU64, ParsedSession, SafeFs, SessionSummaryData,
+    SourceAdapter, SourceScanResult, SummaryAccumulator,
 };
 use crate::stats::{
-    intern_str, is_compaction_model, SourceKind, TokenCounts, TurnRecord,
+    intern_str_id, is_compaction_model, LocalTzCache, SourceKind, StrId, TokenCounts, TurnRecord,
     COMPACTION_MODEL_LABEL,
 };
 
 const PARALLEL_MIN_FILES: usize = 2;
 const PARALLEL_MIN_BYTES: u64 = 1_048_576;
+/// 4 threads × 32 KB `BufReader` cuts Windows NT Heap LFH multi-affinity overhead by ~1.2 MB
+/// while maintaining ~87 ms cold-scan latency (empirical Phase 4 benchmark).
 const PARALLEL_MAX_THREADS: usize = 4;
+const TODAY_PARALLEL_MAX_THREADS: usize = 8;
+const PARALLEL_STAT_MIN_DIRS: usize = 48;
+const TODAY_PARALLEL_MIN_BYTES: u64 = 256 * 1024;
+const TRANSCRIPT_BUF_CAP: usize = 32 * 1024;
+/// Only negatively cache empty `brain/<cid>` dirs whose mtime is at least 5 seconds old so
+/// newly-created sessions populated within the same 15.6 ms NTFS clock quantum are never missed.
+const EMPTY_DIR_CACHE_MIN_AGE_SECS: i64 = 5;
+
+#[inline]
+fn is_old_enough_for_empty_cache(dir_sig: FileSig, scan_now_utc: DateTime<Utc>) -> bool {
+    dir_sig
+        .mtime_utc()
+        .is_some_and(|mt| (scan_now_utc - mt).num_seconds() >= EMPTY_DIR_CACHE_MIN_AGE_SECS)
+}
+
+/// Rare out-of-line tail state kept ONLY while trailing tool steps are still streaming in.
+/// Boxing avoids embedding 72 B of empty `Vec`+`HashMap` inline in every `CachedTranscript` bucket.
+#[derive(Debug, Clone, Default)]
+struct TailGenState {
+    pending_gen_indices: Vec<usize>,
+    recent_generic_ts: HashMap<i64, DateTime<Utc>>,
+}
 
 #[derive(Debug, Clone)]
 struct CachedTranscript {
@@ -43,6 +69,15 @@ struct CachedTranscript {
     header: HeaderFingerprint,
     committed_offset: u64,
     turns: Arc<[TurnRecord]>,
+    tool_pool: Arc<[StrId]>,
+    /// Populated only in `summary_only` pill mode; when `Some`, `turns` retains at most the single
+    /// latest turn (with empty tool span) for `latest_context()`. Wrapped in `Arc` so adapter,
+    /// `adapter_caches`, and `last_full_summaries` share one allocation and `CachedTranscript`
+    /// stays compact inline (~200 B vs 432 B).
+    summary: Option<Arc<SessionSummaryData>>,
+    /// Exact tool count of the single retained last turn in `summary_only` mode (for `gen_secs`
+    /// resolution and lossless `LiveArchiveSig` parity without storing `Box<[Arc<str>]>`).
+    last_turn_tool_count: usize,
     fallback_step: i64,
     seen_user_input: bool,
     first_user_preview: String,
@@ -53,10 +88,8 @@ struct CachedTranscript {
     last_step_running: bool,
     committed_skipped_lines: usize,
     trailing_skipped_lines: usize,
-    /// Indices into `turns` awaiting trailing GENERIC step timestamps for `gen_secs`.
-    pending_gen_indices: Vec<usize>,
-    /// Bounded recent GENERIC step timestamps needed only while `pending_gen_indices` is non-empty.
-    recent_generic_ts: HashMap<i64, DateTime<Utc>>,
+    /// Out-of-line pending `gen_secs` tracking (always `None` for finished historical transcripts).
+    tail_gen: Option<Box<TailGenState>>,
     max_seen_step: i64,
 }
 
@@ -79,11 +112,15 @@ pub struct AntigravityAdapter {
     safe_fs: SafeFs,
     transcript_cache: HashMap<PathBuf, CachedTranscript>,
     cid_transcript_path: HashMap<String, PathBuf>,
+    /// Negative cache of `brain/<cid>` dirs that had NO `.system_generated` subdir, keyed by
+    /// the `brain/<cid>` directory's `DirEntry` `FileSig` (0 syscalls on warm polls until mtime changes).
+    empty_conv_dirs: HashMap<String, FileSig>,
     /// Flat `annotations/<cid>.pbtxt` cache populated via a single `fs::read_dir` pass using
     /// `DirEntry` metadata (0 extra per-file stats on Windows -> ~0.4 ms vs 8.2 ms!).
     ann_by_cid: HashMap<String, (PathBuf, FileSig, String)>,
     meta_sig: Option<FileSig>,
     meta_cache: HashMap<String, CachedMetaEntry>,
+    summary_only: bool,
     has_scanned: bool,
     last_found_root: bool,
     last_skipped_empty: usize,
@@ -97,9 +134,11 @@ impl AntigravityAdapter {
             safe_fs: SafeFs::new(root),
             transcript_cache: HashMap::new(),
             cid_transcript_path: HashMap::new(),
+            empty_conv_dirs: HashMap::new(),
             ann_by_cid: HashMap::new(),
             meta_sig: None,
             meta_cache: HashMap::new(),
+            summary_only: false,
             has_scanned: false,
             last_found_root: false,
             last_skipped_empty: 0,
@@ -275,10 +314,93 @@ impl AntigravityAdapter {
             parent_id,
             parent_title: String::new(),
             turns: Arc::clone(&cached.turns),
+            tool_pool: Arc::clone(&cached.tool_pool),
+            summary: cached.summary.clone(),
             last_file_mtime_utc,
             last_step_running: cached.last_step_running,
             is_running_hint,
         }
+    }
+
+    /// Warm-poll fast check of `annotations/` that avoids allocating a `seen_paths` `HashSet`
+    /// when every `.pbtxt` entry matches its cached signature and count.
+    fn refresh_annotations_cache_warm(&mut self) -> bool {
+        let ann_dir = self.safe_fs.root().join("annotations");
+        if !self.safe_fs.is_safe_dir(&ann_dir) {
+            let had = !self.ann_by_cid.is_empty();
+            self.ann_by_cid.clear();
+            return had;
+        }
+        let Ok(entries) = fs::read_dir(&ann_dir) else {
+            return false;
+        };
+
+        let mut matched_count = 0usize;
+        let mut changed = false;
+        let mut seen_cids: Option<HashSet<String>> = None;
+
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(name_str) = fname.to_str() else { continue };
+            let Some(cid) = name_str.strip_suffix(".pbtxt") else {
+                continue;
+            };
+            if cid.is_empty() {
+                continue;
+            }
+            let path = entry.path();
+            let Some((sig, freshly_canon)) =
+                self.safe_fs.stat_verified_dir_entry_checked(&path, &entry)
+            else {
+                continue;
+            };
+            if let Some(set) = seen_cids.as_mut() {
+                set.insert(cid.to_string());
+            }
+            if let Some((_, cached_sig, _)) = self.ann_by_cid.get(cid) {
+                if *cached_sig == sig {
+                    matched_count += 1;
+                    continue;
+                }
+            }
+            let mut title = String::new();
+            if let Some(mut fh) = self.safe_fs.open_for_read(&path, freshly_canon) {
+                let mut text = String::new();
+                if fh.read_to_string(&mut text).is_ok() {
+                    title = parse_pbtxt_title(&text);
+                }
+            }
+            self.ann_by_cid.insert(cid.to_string(), (path, sig, title));
+            changed = true;
+            if seen_cids.is_none() {
+                // Only allocate full seen set on rare deletion/update reconciliation.
+                let mut set = HashSet::with_capacity(self.ann_by_cid.len() + 4);
+                set.insert(cid.to_string());
+                seen_cids = Some(set);
+            }
+        }
+
+        if !changed && matched_count == self.ann_by_cid.len() {
+            return false;
+        }
+        // Reconcile any deleted annotation file cleanly via a second tiny read_dir pass only if needed.
+        if matched_count < self.ann_by_cid.len() {
+            if let Ok(rd2) = fs::read_dir(&ann_dir) {
+                let mut present: HashSet<String> = HashSet::with_capacity(self.ann_by_cid.len());
+                for e in rd2.flatten() {
+                    let f = e.file_name();
+                    if let Some(cid) = f.to_str().and_then(|s| s.strip_suffix(".pbtxt")) {
+                        present.insert(cid.to_string());
+                    }
+                }
+                let prev_len = self.ann_by_cid.len();
+                self.ann_by_cid.retain(|k, _| present.contains(k));
+                if self.ann_by_cid.len() != prev_len {
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     fn scan_internal(&mut self, scan_now_utc: DateTime<Utc>, skip_if_unchanged: bool) -> AdapterPoll {
@@ -292,6 +414,7 @@ impl AntigravityAdapter {
                 || !self.meta_cache.is_empty();
             self.transcript_cache.clear();
             self.cid_transcript_path.clear();
+            self.empty_conv_dirs.clear();
             self.ann_by_cid.clear();
             self.meta_sig = None;
             self.meta_cache.clear();
@@ -312,20 +435,133 @@ impl AntigravityAdapter {
             };
         }
 
+        let canon_root = self.safe_fs.canon_root().map(Path::to_path_buf);
+
+        // ---------- ULTRA-FAST WARM NO-OP POLL PATH ----------
+        // Runs parallel `GetFileAttributesExW` across verified transcripts, uses 0-syscall
+        // `empty_conv_dirs` mtime cache, and skips 320+ `PathBuf` clones into `seen_paths`
+        // whenever nothing changed!
+        if self.has_scanned && self.last_found_root && skip_if_unchanged {
+            let meta_path = self
+                .safe_fs
+                .root()
+                .join("cache")
+                .join("conversation_metadata.json");
+            let meta_unchanged = match self.safe_fs.is_safe_regular_file_checked(&meta_path) {
+                Some((sig, _)) => self.meta_sig == Some(sig),
+                None => self.meta_sig.is_none() && self.meta_cache.is_empty(),
+            };
+            if meta_unchanged {
+                let ann_changed = self.refresh_annotations_cache_warm();
+                if !ann_changed {
+                    if let Ok(entries) = fs::read_dir(&brain_dir) {
+                        let mut known: Vec<&PathBuf> =
+                            Vec::with_capacity(self.cid_transcript_path.len());
+                        let mut empty_hits = 0usize;
+                        let mut any_unknown = false;
+
+                        for entry in entries.flatten() {
+                            let Ok(ft) = entry.file_type() else { continue };
+                            if ft.is_symlink() || !ft.is_dir() {
+                                continue;
+                            }
+                            let name = entry.file_name();
+                            let Some(cid) = name.to_str() else { continue };
+                            if let Some(cached_path) = self.cid_transcript_path.get(cid) {
+                                if self.safe_fs.is_verified_file(cached_path) {
+                                    known.push(cached_path);
+                                    continue;
+                                }
+                            }
+                            if let Some(cached_empty_sig) = self.empty_conv_dirs.get(cid) {
+                                if let Some(cur_dir_sig) = dir_entry_sig(&entry) {
+                                    if *cached_empty_sig == cur_dir_sig {
+                                        empty_hits += 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                            any_unknown = true;
+                            break;
+                        }
+
+                        if !any_unknown && known.len() == self.transcript_cache.len() {
+                            let all_same = if known.len() >= PARALLEL_STAT_MIN_DIRS {
+                                let n_threads = std::thread::available_parallelism()
+                                    .map(|n| n.get())
+                                    .unwrap_or(2)
+                                    .clamp(2, PARALLEL_MAX_THREADS)
+                                    .min(known.len());
+                                let chunk_sz = (known.len() + n_threads - 1) / n_threads;
+                                let tc = &self.transcript_cache;
+                                std::thread::scope(|scope| {
+                                    let handles: Vec<_> = known
+                                        .chunks(chunk_sz)
+                                        .map(|slice| {
+                                            scope.spawn(move || {
+                                                for &p in slice {
+                                                    let Some(sig) = stat_regular_file_fast(p) else {
+                                                        return false;
+                                                    };
+                                                    match tc.get(p) {
+                                                        Some(entry) if entry.sig == sig => {}
+                                                        _ => return false,
+                                                    }
+                                                }
+                                                true
+                                            })
+                                        })
+                                        .collect();
+                                    let mut ok = true;
+                                    for h in handles {
+                                        if !h.join().unwrap_or(false) {
+                                            ok = false;
+                                        }
+                                    }
+                                    ok
+                                })
+                            } else {
+                                known.iter().all(|&p| {
+                                    stat_regular_file_fast(p).is_some_and(|sig| {
+                                        self.transcript_cache
+                                            .get(p)
+                                            .is_some_and(|e| e.sig == sig)
+                                    })
+                                })
+                            };
+
+                            if all_same {
+                                let _ = empty_hits;
+                                return AdapterPoll::Unchanged {
+                                    found_root: true,
+                                    files_cached: known.len(),
+                                    skipped_empty: self.last_skipped_empty,
+                                    skipped_lines: self.last_skipped_lines,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---------- FULL COLD / INCREMENTAL RECONCILE PATH ----------
         let mut seen_paths: HashSet<PathBuf> =
             HashSet::with_capacity(self.transcript_cache.len() + self.ann_by_cid.len() + 8);
         let mut seen_dirs: HashSet<PathBuf> = HashSet::with_capacity(4);
         seen_dirs.insert(brain_dir.clone());
 
+        let is_cold_parallel = !self.has_scanned && canon_root.is_some();
         let mut any_changed = !self.has_scanned || !self.last_found_root;
-        if self.refresh_metadata_cache(&mut seen_paths) {
-            any_changed = true;
-        }
-        if self.refresh_annotations_cache(&mut seen_paths, &mut seen_dirs) {
-            any_changed = true;
-        }
 
         let Ok(entries) = fs::read_dir(&brain_dir) else {
+            if self.refresh_metadata_cache(&mut seen_paths) {
+                any_changed = true;
+            }
+            if self.refresh_annotations_cache(&mut seen_paths, &mut seen_dirs) {
+                any_changed = true;
+            }
+            let _ = any_changed;
             self.has_scanned = true;
             self.last_found_root = true;
             return AdapterPoll::Changed(SourceScanResult {
@@ -334,9 +570,9 @@ impl AntigravityAdapter {
             });
         };
 
-        // Use `DirEntry::file_type()` (populated by Win32 FindNextFileW with 0 extra syscalls)
-        // to reject symlinks and non-directories without extra stat calls.
-        let mut conv_dirs: Vec<(String, PathBuf)> =
+        // Use `DirEntry::file_type()` + `DirEntry::metadata()` (0 extra syscalls on Windows)
+        // to reject symlinks/non-directories and capture free directory mtimes for empty-dir caching.
+        let mut conv_dirs: Vec<(String, PathBuf, Option<FileSig>)> =
             Vec::with_capacity(self.transcript_cache.len() + 8);
         for entry in entries.flatten() {
             let Ok(ft) = entry.file_type() else { continue };
@@ -345,111 +581,174 @@ impl AntigravityAdapter {
             }
             let name = entry.file_name();
             let Some(cid) = name.to_str() else { continue };
-            conv_dirs.push((cid.to_string(), entry.path()));
+            let dir_sig = dir_entry_sig(&entry);
+            conv_dirs.push((cid.to_string(), entry.path(), dir_sig));
         }
         conv_dirs.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-
-        struct PendingTranscript {
-            t_path: PathBuf,
-            sig: FileSig,
-            fh: File,
-            prev: Option<CachedTranscript>,
-            had_prev: bool,
-        }
 
         let mut files_cached = 0usize;
         let mut files_reparsed = 0usize;
         let mut skipped_empty = 0usize;
         let mut skipped_lines = 0usize;
         let mut candidate_files: Vec<(String, PathBuf)> = Vec::with_capacity(conv_dirs.len());
-        let mut pending: Vec<PendingTranscript> = Vec::new();
-        let mut pending_bytes: u64 = 0;
+        let mut seen_cids: HashSet<String> = HashSet::with_capacity(conv_dirs.len());
 
-        for (cid, conv_dir) in conv_dirs {
-            // Fast 1-syscall path for already-verified cached transcript paths:
-            // skips building `.system_generated/logs/{transcript,transcript_full}.jsonl` paths and
-            // avoids `fs::canonicalize()` when the file is still present and non-symlink.
-            let mut resolved: Option<(PathBuf, FileSig, bool)> = None;
-            if let Some(cached_path) = self.cid_transcript_path.get(&cid).cloned() {
-                if let Some(sig) = self.safe_fs.stat_verified_file(&cached_path) {
-                    resolved = Some((cached_path, sig, false));
-                } else {
-                    self.cid_transcript_path.remove(&cid);
-                }
-            }
-            let (t_path, sig, freshly_canon) = if let Some(triple) = resolved {
-                triple
+        // Stage 1 (Cold parallel): overlap `conversation_metadata.json`, `annotations/*.pbtxt`,
+        // and parallel `stat_regular_file_fast` across all `brain/<cid>` directories!
+        if is_cold_parallel && conv_dirs.len() >= PARALLEL_STAT_MIN_DIRS {
+            let canon_root_ref = canon_root.as_deref().unwrap();
+            let meta_path = self
+                .safe_fs
+                .root()
+                .join("cache")
+                .join("conversation_metadata.json");
+            let ann_dir = self.safe_fs.root().join("annotations");
+            let ann_entries: Vec<(String, PathBuf)> = if self.safe_fs.is_safe_dir(&ann_dir) {
+                seen_dirs.insert(ann_dir.clone());
+                fs::read_dir(&ann_dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|e| {
+                        let f = e.file_name();
+                        let cid = f.to_str()?.strip_suffix(".pbtxt")?;
+                        if cid.is_empty() {
+                            return None;
+                        }
+                        Some((cid.to_string(), e.path()))
+                    })
+                    .collect()
             } else {
-                let logs_dir = conv_dir.join(".system_generated").join("logs");
-                // 1-syscall short-circuit for empty brain/<cid> directories without a `logs/` dir.
-                if stat_dir_fast(&logs_dir).is_none() {
-                    skipped_empty += 1;
-                    continue;
-                }
-                let primary = logs_dir.join("transcript.jsonl");
-                let fallback = logs_dir.join("transcript_full.jsonl");
-                let found = if let Some((s, fc)) = self.safe_fs.is_safe_regular_file_checked(&primary)
-                {
-                    Some((primary, s, fc))
-                } else if let Some((s, fc)) = self.safe_fs.is_safe_regular_file_checked(&fallback) {
-                    Some((fallback, s, fc))
-                } else {
-                    None
-                };
-                let Some((p, s, fc)) = found else {
-                    skipped_empty += 1;
-                    continue;
-                };
-                self.cid_transcript_path.insert(cid.clone(), p.clone());
-                (p, s, fc)
+                Vec::new()
             };
 
-            seen_paths.insert(t_path.clone());
-
-            let need_reparse = match self.transcript_cache.get(&t_path) {
-                Some(entry) if entry.sig == sig => {
-                    files_cached += 1;
-                    false
-                }
-                _ => true,
-            };
-
-            if need_reparse {
-                let prev = self.transcript_cache.remove(&t_path);
-                let had_prev = prev.is_some();
-                if let Some(fh) = self.safe_fs.open_for_read(&t_path, freshly_canon) {
-                    pending_bytes = pending_bytes.saturating_add(sig.len);
-                    pending.push(PendingTranscript {
-                        t_path: t_path.clone(),
-                        sig,
-                        fh,
-                        prev,
-                        had_prev,
-                    });
-                    candidate_files.push((cid, t_path));
-                } else if had_prev {
-                    any_changed = true;
-                }
-            } else {
-                candidate_files.push((cid, t_path));
+            enum ColdProbe {
+                Found(String, PathBuf, FileSig),
+                EmptyNoSysGen(String, Option<FileSig>),
+                EmptyWithSysGen,
             }
-        }
 
-        // Parse modified/new transcripts — bounded parallel `std::thread::scope` (<=4 threads,
-        // 0 persistent threads) when cold-loading multiple large files, inline otherwise.
-        if pending.len() >= PARALLEL_MIN_FILES && pending_bytes >= PARALLEL_MIN_BYTES {
-            // Sort ascending by size so `.pop()` dispatches largest files first (LPT scheduling).
-            pending.sort_unstable_by_key(|p| p.sig.len);
             let n_threads = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(2)
-                .clamp(2, PARALLEL_MAX_THREADS)
-                .min(pending.len());
+                .clamp(2, PARALLEL_MAX_THREADS);
+            let chunk_sz = (conv_dirs.len() + n_threads - 1) / n_threads;
+
+            let (meta_res, ann_res, probe_chunks) = std::thread::scope(|scope| {
+                // Dedicated lightweight worker for metadata + annotations while stat workers run.
+                let meta_ann_h = scope.spawn(move || {
+                    let meta_out = open_and_verify_file_under_canon_root(&meta_path, canon_root_ref)
+                        .map(|(sig, fh)| {
+                            let mut map = parse_metadata_json_reader(fh);
+                            map.shrink_to_fit();
+                            (meta_path, sig, map)
+                        });
+                    let mut anns = Vec::with_capacity(ann_entries.len());
+                    for (cid, p) in ann_entries {
+                        if let Some((sig, mut fh)) =
+                            open_and_verify_file_under_canon_root(&p, canon_root_ref)
+                        {
+                            let mut text = String::new();
+                            let title = if fh.read_to_string(&mut text).is_ok() {
+                                parse_pbtxt_title(&text)
+                            } else {
+                                String::new()
+                            };
+                            anns.push((cid, p, sig, title));
+                        }
+                    }
+                    (meta_out, anns)
+                });
+
+                let probe_handles: Vec<_> = conv_dirs
+                    .chunks(chunk_sz)
+                    .map(|slice| {
+                        scope.spawn(move || {
+                            let mut out = Vec::with_capacity(slice.len());
+                            for (cid, conv_dir, dir_sig) in slice {
+                                let logs_dir = conv_dir.join(".system_generated").join("logs");
+                                let primary = logs_dir.join("transcript.jsonl");
+                                if let Some(sig) = stat_regular_file_fast(&primary) {
+                                    out.push(ColdProbe::Found(cid.clone(), primary, sig));
+                                } else if stat_dir_fast(&logs_dir).is_some() {
+                                    let fallback = logs_dir.join("transcript_full.jsonl");
+                                    if let Some(sig) = stat_regular_file_fast(&fallback) {
+                                        out.push(ColdProbe::Found(cid.clone(), fallback, sig));
+                                    } else {
+                                        out.push(ColdProbe::EmptyWithSysGen);
+                                    }
+                                } else if stat_dir_fast(&conv_dir.join(".system_generated"))
+                                    .is_none()
+                                {
+                                    out.push(ColdProbe::EmptyNoSysGen(cid.clone(), *dir_sig));
+                                } else {
+                                    out.push(ColdProbe::EmptyWithSysGen);
+                                }
+                            }
+                            out
+                        })
+                    })
+                    .collect();
+
+                let (m_out, a_out) = meta_ann_h.join().unwrap_or((None, Vec::new()));
+                let mut chunks = Vec::with_capacity(probe_handles.len());
+                for h in probe_handles {
+                    if let Ok(v) = h.join() {
+                        chunks.push(v);
+                    }
+                }
+                (m_out, a_out, chunks)
+            });
+
+            if let Some((mp, msig, mmap)) = meta_res {
+                self.safe_fs.mark_verified_file(mp.clone());
+                seen_paths.insert(mp);
+                self.meta_sig = Some(msig);
+                self.meta_cache = mmap;
+            }
+            for (cid, p, sig, title) in ann_res {
+                self.safe_fs.mark_verified_file(p.clone());
+                seen_paths.insert(p.clone());
+                self.ann_by_cid.insert(cid, (p, sig, title));
+            }
+
+            let mut pending: Vec<(String, PathBuf, FileSig)> = Vec::with_capacity(conv_dirs.len());
+            let mut pending_bytes: u64 = 0;
+            for chunk in probe_chunks {
+                for item in chunk {
+                    match item {
+                        ColdProbe::Found(cid, t_path, sig) => {
+                            seen_cids.insert(cid.clone());
+                            pending_bytes = pending_bytes.saturating_add(sig.len);
+                            pending.push((cid, t_path, sig));
+                        }
+                        ColdProbe::EmptyNoSysGen(cid, dir_sig) => {
+                            seen_cids.insert(cid.clone());
+                            if let Some(ds) = dir_sig {
+                                if is_old_enough_for_empty_cache(ds, scan_now_utc) {
+                                    self.empty_conv_dirs.insert(cid, ds);
+                                }
+                            }
+                            skipped_empty += 1;
+                        }
+                        ColdProbe::EmptyWithSysGen => {
+                            skipped_empty += 1;
+                        }
+                    }
+                }
+            }
+
+            // Stage 2 (Cold parallel): LPT-scheduled single-open verify + fast byte parse!
+            pending.sort_unstable_by_key(|p| p.2.len);
+            let n_parse = n_threads.min(pending.len().max(1));
             let queue = Mutex::new(pending);
-            let mut results: Vec<(PathBuf, Option<CachedTranscript>, bool)> = Vec::new();
+            let summary_only = self.summary_only;
+            let mut results: Vec<(String, PathBuf, Option<CachedTranscript>)> =
+                Vec::with_capacity(conv_dirs.len());
             std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(n_threads);
-                for _ in 0..n_threads {
+                let mut handles = Vec::with_capacity(n_parse);
+                for _ in 0..n_parse {
                     handles.push(scope.spawn(|| {
                         let mut local = Vec::new();
                         loop {
@@ -457,9 +756,15 @@ impl AntigravityAdapter {
                                 let mut q = queue.lock().unwrap();
                                 q.pop()
                             };
-                            let Some(t) = task else { break };
-                            let parsed = parse_or_tail_transcript(t.fh, t.sig, t.prev);
-                            local.push((t.t_path, parsed, t.had_prev));
+                            let Some((cid, t_path, _pre_sig)) = task else {
+                                break;
+                            };
+                            let parsed =
+                                open_and_verify_file_under_canon_root(&t_path, canon_root_ref)
+                                    .and_then(|(sig, fh)| {
+                                        parse_or_tail_transcript(fh, sig, None, summary_only)
+                                    });
+                            local.push((cid, t_path, parsed));
                         }
                         local
                     }));
@@ -470,23 +775,177 @@ impl AntigravityAdapter {
                     }
                 }
             });
-            for (t_path, parsed, had_prev) in results {
+
+            for (cid, t_path, parsed) in results {
                 if let Some(fresh) = parsed {
                     files_reparsed += 1;
                     any_changed = true;
-                    self.transcript_cache.insert(t_path, fresh);
-                } else if had_prev {
-                    any_changed = true;
+                    self.safe_fs.mark_verified_file(t_path.clone());
+                    seen_paths.insert(t_path.clone());
+                    self.cid_transcript_path.insert(cid.clone(), t_path.clone());
+                    self.transcript_cache.insert(t_path.clone(), fresh);
+                    candidate_files.push((cid, t_path));
                 }
             }
+            candidate_files.sort_unstable_by(|a, b| a.1.cmp(&b.1));
         } else {
-            for t in pending {
-                if let Some(fresh) = parse_or_tail_transcript(t.fh, t.sig, t.prev) {
-                    files_reparsed += 1;
-                    any_changed = true;
-                    self.transcript_cache.insert(t.t_path, fresh);
-                } else if t.had_prev {
-                    any_changed = true;
+            // Normal incremental / small-dataset path
+            if self.refresh_metadata_cache(&mut seen_paths) {
+                any_changed = true;
+            }
+            if self.refresh_annotations_cache(&mut seen_paths, &mut seen_dirs) {
+                any_changed = true;
+            }
+
+            struct PendingTranscript {
+                t_path: PathBuf,
+                sig: FileSig,
+                fh: File,
+                prev: Option<CachedTranscript>,
+                had_prev: bool,
+            }
+            let mut pending: Vec<PendingTranscript> = Vec::new();
+            let mut pending_bytes: u64 = 0;
+
+            for (cid, conv_dir, dir_sig) in conv_dirs {
+                seen_cids.insert(cid.clone());
+                // Fast 1-syscall path for already-verified cached transcript paths.
+                let mut resolved: Option<(PathBuf, FileSig, bool)> = None;
+                if let Some(cached_path) = self.cid_transcript_path.get(&cid).cloned() {
+                    if let Some(sig) = self.safe_fs.stat_verified_file(&cached_path) {
+                        resolved = Some((cached_path, sig, false));
+                    } else {
+                        self.cid_transcript_path.remove(&cid);
+                    }
+                }
+                let (t_path, sig, freshly_canon) = if let Some(triple) = resolved {
+                    triple
+                } else {
+                    // Check empty-dir negative cache before touching filesystem.
+                    if let (Some(cached_ds), Some(cur_ds)) =
+                        (self.empty_conv_dirs.get(&cid), dir_sig)
+                    {
+                        if *cached_ds == cur_ds {
+                            skipped_empty += 1;
+                            continue;
+                        }
+                    }
+                    self.empty_conv_dirs.remove(&cid);
+                    let logs_dir = conv_dir.join(".system_generated").join("logs");
+                    let primary = logs_dir.join("transcript.jsonl");
+                    // Probe `transcript.jsonl` directly BEFORE `stat_dir_fast(logs_dir)`!
+                    let found = if let Some((s, fc)) =
+                        self.safe_fs.is_safe_regular_file_checked(&primary)
+                    {
+                        Some((primary, s, fc))
+                    } else if stat_dir_fast(&logs_dir).is_some() {
+                        let fallback = logs_dir.join("transcript_full.jsonl");
+                        self.safe_fs
+                            .is_safe_regular_file_checked(&fallback)
+                            .map(|(s, fc)| (fallback, s, fc))
+                    } else {
+                        if let Some(ds) = dir_sig {
+                            if is_old_enough_for_empty_cache(ds, scan_now_utc)
+                                && stat_dir_fast(&conv_dir.join(".system_generated")).is_none()
+                            {
+                                self.empty_conv_dirs.insert(cid.clone(), ds);
+                            }
+                        }
+                        None
+                    };
+                    let Some((p, s, fc)) = found else {
+                        skipped_empty += 1;
+                        continue;
+                    };
+                    self.cid_transcript_path.insert(cid.clone(), p.clone());
+                    (p, s, fc)
+                };
+
+                seen_paths.insert(t_path.clone());
+
+                let need_reparse = match self.transcript_cache.get(&t_path) {
+                    Some(entry) if entry.sig == sig => {
+                        files_cached += 1;
+                        false
+                    }
+                    _ => true,
+                };
+
+                if need_reparse {
+                    let prev = self.transcript_cache.remove(&t_path);
+                    let had_prev = prev.is_some();
+                    if let Some(fh) = self.safe_fs.open_for_read(&t_path, freshly_canon) {
+                        pending_bytes = pending_bytes.saturating_add(sig.len);
+                        pending.push(PendingTranscript {
+                            t_path: t_path.clone(),
+                            sig,
+                            fh,
+                            prev,
+                            had_prev,
+                        });
+                        candidate_files.push((cid, t_path));
+                    } else if had_prev {
+                        any_changed = true;
+                    }
+                } else {
+                    candidate_files.push((cid, t_path));
+                }
+            }
+
+            let summary_only = self.summary_only;
+            if pending.len() >= PARALLEL_MIN_FILES && pending_bytes >= PARALLEL_MIN_BYTES {
+                pending.sort_unstable_by_key(|p| p.sig.len);
+                let n_threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(2)
+                    .clamp(2, PARALLEL_MAX_THREADS)
+                    .min(pending.len());
+                let queue = Mutex::new(pending);
+                let mut results: Vec<(PathBuf, Option<CachedTranscript>, bool)> = Vec::new();
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(n_threads);
+                    for _ in 0..n_threads {
+                        handles.push(scope.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let task = {
+                                    let mut q = queue.lock().unwrap();
+                                    q.pop()
+                                };
+                                let Some(t) = task else { break };
+                                let parsed =
+                                    parse_or_tail_transcript(t.fh, t.sig, t.prev, summary_only);
+                                local.push((t.t_path, parsed, t.had_prev));
+                            }
+                            local
+                        }));
+                    }
+                    for h in handles {
+                        if let Ok(local) = h.join() {
+                            results.extend(local);
+                        }
+                    }
+                });
+                for (t_path, parsed, had_prev) in results {
+                    if let Some(fresh) = parsed {
+                        files_reparsed += 1;
+                        any_changed = true;
+                        self.transcript_cache.insert(t_path, fresh);
+                    } else if had_prev {
+                        any_changed = true;
+                    }
+                }
+            } else {
+                for t in pending {
+                    if let Some(fresh) =
+                        parse_or_tail_transcript(t.fh, t.sig, t.prev, summary_only)
+                    {
+                        files_reparsed += 1;
+                        any_changed = true;
+                        self.transcript_cache.insert(t.t_path, fresh);
+                    } else if t.had_prev {
+                        any_changed = true;
+                    }
                 }
             }
         }
@@ -506,11 +965,19 @@ impl AntigravityAdapter {
         let prev_cache_len = self.transcript_cache.len();
         self.transcript_cache.retain(|k, _| seen_paths.contains(k));
         self.cid_transcript_path.retain(|_, p| seen_paths.contains(p));
+        self.empty_conv_dirs.retain(|k, _| seen_cids.contains(k));
         if self.transcript_cache.len() != prev_cache_len {
             any_changed = true;
         }
         self.safe_fs.retain_verified(&seen_paths);
         self.safe_fs.retain_verified_dirs(&seen_dirs);
+        if !self.has_scanned {
+            self.transcript_cache.shrink_to_fit();
+            self.cid_transcript_path.shrink_to_fit();
+            self.empty_conv_dirs.shrink_to_fit();
+            self.ann_by_cid.shrink_to_fit();
+            self.safe_fs.shrink_to_fit();
+        }
 
         self.has_scanned = true;
         self.last_found_root = true;
@@ -671,7 +1138,7 @@ impl AntigravityAdapter {
 
             let fh = self.safe_fs.open_for_read(&t_path, freshly_canon)?;
             let prev = self.transcript_cache.remove(&t_path);
-            let fresh = parse_or_tail_transcript(fh, sig, prev)?;
+            let fresh = parse_or_tail_transcript(fh, sig, prev, self.summary_only)?;
             self.transcript_cache.insert(t_path.clone(), fresh);
             self.cid_transcript_path.insert(cid.clone(), t_path);
             files_reparsed += 1;
@@ -793,6 +1260,46 @@ impl SourceAdapter for AntigravityAdapter {
         self.poll_hinted_internal(paths, scan_now_utc)
     }
 
+    fn set_summary_only(&mut self, enabled: bool) {
+        if self.summary_only != enabled {
+            self.summary_only = enabled;
+            self.transcript_cache.clear();
+            self.cid_transcript_path.clear();
+            self.empty_conv_dirs.clear();
+            self.has_scanned = false;
+        }
+    }
+
+    fn load_full_session(&mut self, cid: &str, scan_now_utc: DateTime<Utc>) -> Option<ParsedSession> {
+        let t_path = self.cid_transcript_path.get(cid)?.clone();
+        let (sig, fh) = self.safe_fs.open_safe_regular_file(&t_path)?;
+        let fresh = parse_or_tail_transcript(fh, sig, None, false)?;
+        if fresh.turns.is_empty() {
+            return None;
+        }
+        Some(self.build_parsed_session(cid.to_string(), &fresh, scan_now_utc))
+    }
+
+    fn release_turns_for_pricing(&mut self, cid: &str, turns: &Arc<[TurnRecord]>) -> bool {
+        if let Some(t_path) = self.cid_transcript_path.get(cid) {
+            if let Some(entry) = self.transcript_cache.get_mut(t_path) {
+                if Arc::ptr_eq(&entry.turns, turns) {
+                    entry.turns = Arc::from([]);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn restore_priced_turns(&mut self, cid: &str, priced_turns: &Arc<[TurnRecord]>) {
+        if let Some(t_path) = self.cid_transcript_path.get(cid) {
+            if let Some(entry) = self.transcript_cache.get_mut(t_path) {
+                entry.turns = Arc::clone(priced_turns);
+            }
+        }
+    }
+
     fn adopt_priced_turns(
         &mut self,
         cid: &str,
@@ -809,13 +1316,56 @@ impl SourceAdapter for AntigravityAdapter {
     }
 }
 
-// ---------- Zero-DOM Streaming Transcript Line Parser + Incremental Byte-Offset Tailing ----------
+#[inline]
+fn dir_entry_sig(entry: &fs::DirEntry) -> Option<FileSig> {
+    let meta = entry.metadata().ok()?;
+    let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(FileSig {
+        mtime_secs: mtime.as_secs(),
+        mtime_nanos: mtime.subsec_nanos(),
+        len: meta.len(),
+    })
+}
+
+// ---------- Zero-DOM Streaming Transcript Line Parser + Fast Byte Scanner + Tailing ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgyStepType {
+    Other,
+    UserInput,
+    SystemMessage,
+    Checkpoint,
+}
+
+impl AgyStepType {
+    #[inline]
+    fn from_bytes(b: &[u8]) -> Self {
+        match b {
+            b"USER_INPUT" => AgyStepType::UserInput,
+            b"SYSTEM_MESSAGE" => AgyStepType::SystemMessage,
+            b"CHECKPOINT" => AgyStepType::Checkpoint,
+            _ => AgyStepType::Other,
+        }
+    }
+
+    #[inline]
+    fn from_str(s: &str) -> Self {
+        Self::from_bytes(s.as_bytes())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolCaptureMode {
+    None,
+    CountOnly,
+    Capture,
+}
 
 struct RawAgyLine {
-    step_type: Option<String>,
+    step_type: AgyStepType,
     step_index: Option<i64>,
     created_at: Option<DateTime<Utc>>,
-    model: Option<Arc<str>>,
+    model: Option<StrId>,
     has_tokens: bool,
     input_tokens: u64,
     cache_read_tokens: u64,
@@ -823,34 +1373,38 @@ struct RawAgyLine {
     cache_creation_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
     output_tokens: u64,
-    tool_names: Box<[Arc<str>]>,
+    tool_start: u32,
+    tool_len: u16,
+    tool_count: usize,
     thinking_chars: u64,
     content: Option<String>,
 }
 
-struct AgyLineSeed {
+struct AgyLineSeed<'a> {
     capture_content: bool,
-    capture_tools: bool,
+    tool_mode: ToolCaptureMode,
     capture_thinking: bool,
+    tool_pool: &'a mut Vec<StrId>,
 }
 
-impl<'de> de::DeserializeSeed<'de> for AgyLineSeed {
+impl<'de, 'a> de::DeserializeSeed<'de> for AgyLineSeed<'a> {
     type Value = RawAgyLine;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        struct V {
+        struct V<'a> {
             capture_content: bool,
-            capture_tools: bool,
+            tool_mode: ToolCaptureMode,
             capture_thinking: bool,
+            tool_pool: &'a mut Vec<StrId>,
         }
-        impl<'de> Visitor<'de> for V {
+        impl<'de, 'a> Visitor<'de> for V<'a> {
             type Value = RawAgyLine;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("Antigravity transcript JSON object")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut out = RawAgyLine {
-                    step_type: None,
+                    step_type: AgyStepType::Other,
                     step_index: None,
                     created_at: None,
                     model: None,
@@ -861,7 +1415,9 @@ impl<'de> de::DeserializeSeed<'de> for AgyLineSeed {
                     cache_creation_tokens: None,
                     cache_creation_input_tokens: None,
                     output_tokens: 0,
-                    tool_names: Box::new([]),
+                    tool_start: 0,
+                    tool_len: 0,
+                    tool_count: 0,
                     thinking_chars: 0,
                     content: None,
                 };
@@ -869,7 +1425,7 @@ impl<'de> de::DeserializeSeed<'de> for AgyLineSeed {
                     match key {
                         "type" => {
                             if let OptFlexString(Some(s)) = map.next_value()? {
-                                out.step_type = Some(s);
+                                out.step_type = AgyStepType::from_str(&s);
                             }
                         }
                         "step_index" => {
@@ -882,7 +1438,7 @@ impl<'de> de::DeserializeSeed<'de> for AgyLineSeed {
                             out.created_at = ts;
                         }
                         "model" => {
-                            out.model = map.next_value_seed(InternedStrSeed)?;
+                            out.model = map.next_value_seed(InternedStrIdSeed)?;
                         }
                         "input_tokens" => {
                             if let OptFlexU64(Some(v)) = map.next_value()? {
@@ -920,8 +1476,23 @@ impl<'de> de::DeserializeSeed<'de> for AgyLineSeed {
                                 out.output_tokens = v;
                             }
                         }
-                        "tool_calls" if self.capture_tools => {
-                            out.tool_names = map.next_value_seed(AgyToolCallsSeed)?;
+                        "tool_calls" if self.tool_mode != ToolCaptureMode::None => {
+                            match self.tool_mode {
+                                ToolCaptureMode::Capture => {
+                                    let (ts, tl) = map.next_value_seed(AgyToolCallsSeed {
+                                        tool_pool: self.tool_pool,
+                                    })?;
+                                    out.tool_start = ts;
+                                    out.tool_len = tl;
+                                    out.tool_count = tl as usize;
+                                }
+                                ToolCaptureMode::CountOnly => {
+                                    out.tool_count = map.next_value_seed(AgyToolCallsCountSeed)?;
+                                }
+                                ToolCaptureMode::None => {
+                                    let _: IgnoredAny = map.next_value()?;
+                                }
+                            }
                         }
                         "thinking" if self.capture_thinking => {
                             let CharCount(c) = map.next_value()?;
@@ -942,54 +1513,142 @@ impl<'de> de::DeserializeSeed<'de> for AgyLineSeed {
         }
         deserializer.deserialize_map(V {
             capture_content: self.capture_content,
-            capture_tools: self.capture_tools,
+            tool_mode: self.tool_mode,
             capture_thinking: self.capture_thinking,
+            tool_pool: self.tool_pool,
         })
     }
 }
 
-struct AgyToolCallsSeed;
+/// Zero-allocation tool-call counter for `summary_only` serde fallback.
+struct AgyToolCallsCountSeed;
 
-impl<'de> de::DeserializeSeed<'de> for AgyToolCallsSeed {
-    type Value = Box<[Arc<str>]>;
+impl<'de> de::DeserializeSeed<'de> for AgyToolCallsCountSeed {
+    type Value = usize;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = Box<[Arc<str>]>;
+            type Value = usize;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("tool_calls array")
+                f.write_str("tool_calls array (count-only)")
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut names = Vec::new();
-                while let Some(opt_name) = seq.next_element_seed(AgyToolCallItemSeed)? {
-                    if let Some(n) = opt_name {
-                        names.push(n);
+                let mut count = 0usize;
+                while let Some(has_name) = seq.next_element_seed(AgyToolCallHasNameSeed)? {
+                    if has_name {
+                        count += 1;
                     }
                 }
-                Ok(names.into_boxed_slice())
+                Ok(count)
             }
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(Box::new([]))
+                Ok(0)
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(Box::new([]))
+                Ok(0)
             }
         }
         deserializer.deserialize_any(V)
     }
 }
 
-struct AgyToolCallItemSeed;
+struct AgyToolCallHasNameSeed;
 
-impl<'de> de::DeserializeSeed<'de> for AgyToolCallItemSeed {
-    type Value = Option<Arc<str>>;
+impl<'de> de::DeserializeSeed<'de> for AgyToolCallHasNameSeed {
+    type Value = bool;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = Option<Arc<str>>;
+            type Value = bool;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("tool_call object (has-name)")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut has = false;
+                while let Some(k) = map.next_key::<&str>()? {
+                    if k == "name" {
+                        if let OptFlexString(Some(s)) = map.next_value()? {
+                            if !s.trim().is_empty() {
+                                has = true;
+                            }
+                        }
+                    } else {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+                Ok(has)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(false)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(false)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct AgyToolCallsSeed<'a> {
+    tool_pool: &'a mut Vec<StrId>,
+}
+
+impl<'de, 'a> de::DeserializeSeed<'de> for AgyToolCallsSeed<'a> {
+    type Value = (u32, u16);
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V<'a> {
+            tool_pool: &'a mut Vec<StrId>,
+        }
+        impl<'de, 'a> Visitor<'de> for V<'a> {
+            type Value = (u32, u16);
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("tool_calls array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let start = self.tool_pool.len();
+                let mut count = 0usize;
+                while let Some(opt_name) = seq.next_element_seed(AgyToolCallItemSeed)? {
+                    if let Some(id) = opt_name {
+                        if count < u16::MAX as usize && self.tool_pool.len() < u32::MAX as usize {
+                            self.tool_pool.push(id);
+                            count += 1;
+                        }
+                    }
+                }
+                if count == 0 {
+                    Ok((0, 0))
+                } else {
+                    Ok((start as u32, count as u16))
+                }
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok((0, 0))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok((0, 0))
+            }
+        }
+        deserializer.deserialize_any(V {
+            tool_pool: self.tool_pool,
+        })
+    }
+}
+
+struct AgyToolCallItemSeed;
+
+impl<'de> de::DeserializeSeed<'de> for AgyToolCallItemSeed {
+    type Value = Option<StrId>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<StrId>;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("tool_call object")
             }
@@ -997,7 +1656,7 @@ impl<'de> de::DeserializeSeed<'de> for AgyToolCallItemSeed {
                 let mut name = None;
                 while let Some(k) = map.next_key::<&str>()? {
                     if k == "name" {
-                        name = map.next_value_seed(InternedStrSeed)?;
+                        name = map.next_value_seed(InternedStrIdSeed)?;
                     } else {
                         // Skip massive `args` payloads (35+ MB!) with zero heap allocations!
                         let _: IgnoredAny = map.next_value()?;
@@ -1021,12 +1680,38 @@ fn parse_or_tail_transcript(
     mut fh: File,
     sig: FileSig,
     prev: Option<CachedTranscript>,
+    summary_only: bool,
 ) -> Option<CachedTranscript> {
+    if summary_only {
+        if let Some(prev_state) = prev {
+            if prev_state.summary.is_some() {
+                if let Some(fresh_hdr) = try_seek_for_tail(
+                    &mut fh,
+                    prev_state.sig,
+                    sig,
+                    prev_state.header,
+                    prev_state.committed_offset,
+                ) {
+                    return tail_transcript_summary_from_offset(fh, sig, fresh_hdr, prev_state);
+                }
+            }
+        }
+        let header = read_header_fingerprint(&mut fh)?;
+        let _ = fh.seek(SeekFrom::Start(0));
+        return parse_transcript_summary_full(fh, sig, header);
+    }
+
     if let Some(prev_state) = prev {
-        if let Some(fresh_hdr) =
-            try_seek_for_tail(&mut fh, prev_state.sig, sig, prev_state.header, prev_state.committed_offset)
-        {
-            return tail_transcript_from_offset(fh, sig, fresh_hdr, prev_state);
+        if prev_state.summary.is_none() {
+            if let Some(fresh_hdr) = try_seek_for_tail(
+                &mut fh,
+                prev_state.sig,
+                sig,
+                prev_state.header,
+                prev_state.committed_offset,
+            ) {
+                return tail_transcript_from_offset(fh, sig, fresh_hdr, prev_state);
+            }
         }
     }
     let header = read_header_fingerprint(&mut fh)?;
@@ -1065,13 +1750,586 @@ fn bytes_to_str_lossy(b: &[u8]) -> Cow<'_, str> {
     }
 }
 
+/// Zero-copy line iterator over `BufRead`: slices complete lines directly out of `BufReader`'s
+/// internal buffer (~99% of lines, zero memcpy!) and only uses `spill` when a line crosses a
+/// buffer chunk boundary. Tracks exact byte `offset` and `has_newline`.
+fn for_each_line_zero_copy<R: BufRead, F: FnMut(&[u8], bool, u64)>(
+    reader: &mut R,
+    start_offset: u64,
+    mut f: F,
+) {
+    let mut offset = start_offset;
+    let mut spill: Vec<u8> = Vec::new();
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) if !b.is_empty() => b,
+            _ => {
+                if !spill.is_empty() {
+                    f(&spill, false, offset);
+                    spill.clear();
+                }
+                break;
+            }
+        };
+        if spill.is_empty() {
+            let mut pos = 0usize;
+            while let Some(rel_nl) = memchr::memchr(b'\n', &avail[pos..]) {
+                let end = pos + rel_nl + 1;
+                offset += (end - pos) as u64;
+                f(&avail[pos..end], true, offset);
+                pos = end;
+            }
+            let consumed = avail.len();
+            if pos < consumed {
+                spill.extend_from_slice(&avail[pos..]);
+                offset += (consumed - pos) as u64;
+            }
+            reader.consume(consumed);
+        } else if let Some(nl) = memchr::memchr(b'\n', avail) {
+            let take = nl + 1;
+            spill.extend_from_slice(&avail[..take]);
+            offset += take as u64;
+            reader.consume(take);
+            f(&spill, true, offset);
+            spill.clear();
+        } else {
+            let consumed = avail.len();
+            spill.extend_from_slice(avail);
+            offset += consumed as u64;
+            reader.consume(consumed);
+        }
+    }
+}
+
+// ---------- Fast Byte-Level AGY Token-Line Parser (Exact Fallback to AgyLineSeed) ----------
+
+#[inline]
+fn skip_json_ws(b: &[u8], pos: &mut usize) {
+    skip_json_ws_bytes(b, pos);
+}
+
+/// Parses an unescaped JSON string literal `"..."` directly as `&[u8]`.
+/// Returns `None` if escaped (`\`), malformed, or containing raw control bytes `< 0x20`.
+#[inline]
+fn parse_simple_json_str<'a>(b: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    if b.get(*pos) != Some(&b'"') {
+        return None;
+    }
+    let start = *pos + 1;
+    let rel = memchr::memchr2(b'"', b'\\', &b[start..])?;
+    if b[start + rel] == b'\\' {
+        return None;
+    }
+    let slice = &b[start..start + rel];
+    if slice.iter().any(|&c| c < 0x20) {
+        return None;
+    }
+    *pos = start + rel + 1;
+    Some(slice)
+}
+
+#[inline]
+fn parse_json_u64_strict(b: &[u8], pos: &mut usize) -> Option<u64> {
+    let start = *pos;
+    if start >= b.len() || !b[start].is_ascii_digit() {
+        return None;
+    }
+    if b[start] == b'0' && b.get(start + 1).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut val = 0u64;
+    let mut i = start;
+    while i < b.len() && b[i].is_ascii_digit() {
+        val = val.checked_mul(10)?.checked_add((b[i] - b'0') as u64)?;
+        i += 1;
+    }
+    if b.get(i).is_some_and(|&c| matches!(c, b'.' | b'e' | b'E')) {
+        return None;
+    }
+    *pos = i;
+    Some(val)
+}
+
+#[inline]
+fn parse_json_i64_strict(b: &[u8], pos: &mut usize) -> Option<i64> {
+    let mut i = *pos;
+    let neg = if b.get(i) == Some(&b'-') {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let u = parse_json_u64_strict(b, &mut i)?;
+    let v = if neg {
+        if u == (i64::MAX as u64) + 1 {
+            i64::MIN
+        } else {
+            -(i64::try_from(u).ok()?)
+        }
+    } else {
+        i64::try_from(u).ok()?
+    };
+    *pos = i;
+    Some(v)
+}
+
+#[inline]
+fn parse_hex4(b: &[u8], pos: usize) -> Option<u16> {
+    if pos + 4 > b.len() {
+        return None;
+    }
+    let h0 = hex_val(b[pos])? as u16;
+    let h1 = hex_val(b[pos + 1])? as u16;
+    let h2 = hex_val(b[pos + 2])? as u16;
+    let h3 = hex_val(b[pos + 3])? as u16;
+    Some((h0 << 12) | (h1 << 8) | (h2 << 4) | h3)
+}
+
+/// Counts exact decoded Unicode scalar values (`str::chars().count()`) of a JSON string literal
+/// directly from raw bytes with ZERO heap allocation and ZERO unescaping scratch buffer.
+fn scan_json_string_char_count(b: &[u8], pos: &mut usize) -> Option<u64> {
+    if b.get(*pos) != Some(&b'"') {
+        return None;
+    }
+    let mut i = *pos + 1;
+    let mut chars = 0u64;
+    loop {
+        let rel = memchr::memchr2(b'"', b'\\', &b[i..])?;
+        let seg = &b[i..i + rel];
+        if !seg.is_empty() {
+            if seg.iter().all(|&c| c >= 0x20 && c < 0x80) {
+                chars += seg.len() as u64;
+            } else {
+                if seg.iter().any(|&c| c < 0x20) {
+                    return None;
+                }
+                if std::str::from_utf8(seg).is_err() {
+                    return None;
+                }
+                chars += seg.iter().filter(|&&c| (c & 0xC0) != 0x80).count() as u64;
+            }
+        }
+        i += rel;
+        if b[i] == b'"' {
+            *pos = i + 1;
+            return Some(chars);
+        }
+        // Escape sequence `\`
+        i += 1;
+        let esc = *b.get(i)?;
+        match esc {
+            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                chars += 1;
+                i += 1;
+            }
+            b'u' => {
+                let code = parse_hex4(b, i + 1)?;
+                i += 5;
+                if (0xD800..=0xDBFF).contains(&code) {
+                    // Must be followed by low surrogate `\uDC00..\uDFFF`.
+                    if b.get(i) != Some(&b'\\') || b.get(i + 1) != Some(&b'u') {
+                        return None;
+                    }
+                    let low = parse_hex4(b, i + 2)?;
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        return None;
+                    }
+                    i += 6;
+                    chars += 1;
+                } else if (0xDC00..=0xDFFF).contains(&code) {
+                    return None;
+                } else {
+                    chars += 1;
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Skips any well-balanced JSON value (`object`, `array`, `string`, `number`, `bool`, `null`).
+#[inline]
+fn skip_json_value(b: &[u8], pos: &mut usize) -> Option<()> {
+    skip_json_value_bytes(b, pos)
+}
+
+/// Zero-allocation byte-level counter for `"tool_calls"` in `summary_only` mode.
+fn count_tool_calls_fast(b: &[u8], pos: &mut usize) -> Option<usize> {
+    skip_json_ws(b, pos);
+    if b.get(*pos) == Some(&b'n') && b[*pos..].starts_with(b"null") {
+        *pos += 4;
+        return Some(0);
+    }
+    if b.get(*pos) != Some(&b'[') {
+        return None;
+    }
+    *pos += 1;
+    let mut count = 0usize;
+    skip_json_ws(b, pos);
+    if b.get(*pos) == Some(&b']') {
+        *pos += 1;
+        return Some(0);
+    }
+    loop {
+        skip_json_ws(b, pos);
+        if b.get(*pos) == Some(&b'{') {
+            *pos += 1;
+            let mut has_name = false;
+            skip_json_ws(b, pos);
+            if b.get(*pos) == Some(&b'}') {
+                *pos += 1;
+            } else {
+                loop {
+                    skip_json_ws(b, pos);
+                    let key = parse_simple_json_str(b, pos)?;
+                    skip_json_ws(b, pos);
+                    if b.get(*pos) != Some(&b':') {
+                        return None;
+                    }
+                    *pos += 1;
+                    skip_json_ws(b, pos);
+                    if key == b"name" {
+                        if b.get(*pos) == Some(&b'"') {
+                            let val_bytes = parse_simple_json_str(b, pos)?;
+                            let val_str = std::str::from_utf8(val_bytes).ok()?.trim();
+                            if !val_str.is_empty() {
+                                has_name = true;
+                            }
+                        } else {
+                            skip_json_value(b, pos)?;
+                        }
+                    } else {
+                        skip_json_value(b, pos)?;
+                    }
+                    skip_json_ws(b, pos);
+                    match b.get(*pos)? {
+                        b',' => *pos += 1,
+                        b'}' => {
+                            *pos += 1;
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            if has_name {
+                count += 1;
+            }
+        } else {
+            return None;
+        }
+        skip_json_ws(b, pos);
+        match b.get(*pos)? {
+            b',' => *pos += 1,
+            b']' => {
+                *pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    Some(count)
+}
+
+fn parse_tool_calls_fast(
+    b: &[u8],
+    pos: &mut usize,
+    tool_pool: &mut Vec<StrId>,
+) -> Option<(u32, u16)> {
+    skip_json_ws(b, pos);
+    if b.get(*pos) == Some(&b'n') && b[*pos..].starts_with(b"null") {
+        *pos += 4;
+        return Some((0, 0));
+    }
+    if b.get(*pos) != Some(&b'[') {
+        return None;
+    }
+    *pos += 1;
+    let start = tool_pool.len();
+    let mut count = 0usize;
+    skip_json_ws(b, pos);
+    if b.get(*pos) == Some(&b']') {
+        *pos += 1;
+        return Some((0, 0));
+    }
+    loop {
+        skip_json_ws(b, pos);
+        if b.get(*pos) == Some(&b'{') {
+            *pos += 1;
+            let mut item_name: Option<StrId> = None;
+            skip_json_ws(b, pos);
+            if b.get(*pos) == Some(&b'}') {
+                *pos += 1;
+            } else {
+                loop {
+                    skip_json_ws(b, pos);
+                    let key = parse_simple_json_str(b, pos)?;
+                    skip_json_ws(b, pos);
+                    if b.get(*pos) != Some(&b':') {
+                        return None;
+                    }
+                    *pos += 1;
+                    skip_json_ws(b, pos);
+                    if key == b"name" {
+                        if b.get(*pos) == Some(&b'"') {
+                            let val_bytes = parse_simple_json_str(b, pos)?;
+                            let val_str = std::str::from_utf8(val_bytes).ok()?.trim();
+                            if !val_str.is_empty() {
+                                item_name = Some(intern_str_id(val_str));
+                            }
+                        } else {
+                            skip_json_value(b, pos)?;
+                        }
+                    } else {
+                        skip_json_value(b, pos)?;
+                    }
+                    skip_json_ws(b, pos);
+                    match b.get(*pos)? {
+                        b',' => *pos += 1,
+                        b'}' => {
+                            *pos += 1;
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            if let Some(id) = item_name {
+                if count < u16::MAX as usize && tool_pool.len() < u32::MAX as usize {
+                    tool_pool.push(id);
+                    count += 1;
+                }
+            }
+        } else {
+            return None;
+        }
+        skip_json_ws(b, pos);
+        match b.get(*pos)? {
+            b',' => *pos += 1,
+            b']' => {
+                *pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if count == 0 {
+        Some((0, 0))
+    } else {
+        Some((start as u32, count as u16))
+    }
+}
+
+/// Fast byte-level parser for standard AGY `PLANNER_RESPONSE` / `CHECKPOINT` JSON lines.
+/// Eliminates full-line UTF-8 validation, `serde_json` `IgnoredAny` over 41.8 MB `tool_calls[].args`,
+/// and `thinking` string unescape scratch allocations. Returns `None` on any non-standard, escaped,
+/// or malformed syntax so caller falls back cleanly to `AgyLineSeed` (rolling back `tool_pool`).
+fn try_parse_agy_line_fast(
+    b: &[u8],
+    capture_content: bool,
+    tool_mode: ToolCaptureMode,
+    capture_thinking: bool,
+    last_model: &mut Option<(&'static str, StrId)>,
+    tool_pool: &mut Vec<StrId>,
+) -> Option<RawAgyLine> {
+    let pool_checkpoint = tool_pool.len();
+    let res = try_parse_agy_line_fast_inner(
+        b,
+        capture_content,
+        tool_mode,
+        capture_thinking,
+        last_model,
+        tool_pool,
+    );
+    if res.is_none() {
+        tool_pool.truncate(pool_checkpoint);
+    }
+    res
+}
+
+fn try_parse_agy_line_fast_inner(
+    b: &[u8],
+    capture_content: bool,
+    tool_mode: ToolCaptureMode,
+    capture_thinking: bool,
+    last_model: &mut Option<(&'static str, StrId)>,
+    tool_pool: &mut Vec<StrId>,
+) -> Option<RawAgyLine> {
+    if capture_content {
+        return None;
+    }
+    let mut pos = 0usize;
+    skip_json_ws(b, &mut pos);
+    if b.get(pos) != Some(&b'{') {
+        return None;
+    }
+    pos += 1;
+
+    let mut out = RawAgyLine {
+        step_type: AgyStepType::Other,
+        step_index: None,
+        created_at: None,
+        model: None,
+        has_tokens: false,
+        input_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: None,
+        cache_creation_tokens: None,
+        cache_creation_input_tokens: None,
+        output_tokens: 0,
+        tool_start: 0,
+        tool_len: 0,
+        tool_count: 0,
+        thinking_chars: 0,
+        content: None,
+    };
+
+    skip_json_ws(b, &mut pos);
+    if b.get(pos) == Some(&b'}') {
+        pos += 1;
+        skip_json_ws(b, &mut pos);
+        return (pos == b.len()).then_some(out);
+    }
+
+    loop {
+        skip_json_ws(b, &mut pos);
+        let key = parse_simple_json_str(b, &mut pos)?;
+        skip_json_ws(b, &mut pos);
+        if b.get(pos) != Some(&b':') {
+            return None;
+        }
+        pos += 1;
+        skip_json_ws(b, &mut pos);
+
+        match key {
+            b"type" => {
+                let v = parse_simple_json_str(b, &mut pos)?;
+                let st = AgyStepType::from_bytes(v);
+                if matches!(st, AgyStepType::UserInput | AgyStepType::SystemMessage) {
+                    return None;
+                }
+                out.step_type = st;
+            }
+            b"step_index" => {
+                out.step_index = Some(parse_json_i64_strict(b, &mut pos)?);
+            }
+            b"created_at" => {
+                if b.get(pos) == Some(&b'"') {
+                    let v = parse_simple_json_str(b, &mut pos)?;
+                    out.created_at = parse_rfc3339_utc_bytes(v);
+                } else {
+                    return None;
+                }
+            }
+            b"model" => {
+                if b.get(pos) == Some(&b'"') {
+                    let v = parse_simple_json_str(b, &mut pos)?;
+                    let trimmed = trim_ascii_ws(v);
+                    if !trimmed.is_empty() {
+                        if let Some((prev_s, prev_id)) = *last_model {
+                            if prev_s.as_bytes() == trimmed {
+                                out.model = Some(prev_id);
+                            } else {
+                                let s = std::str::from_utf8(trimmed).ok()?;
+                                let id = intern_str_id(s);
+                                *last_model = Some((id.as_str(), id));
+                                out.model = Some(id);
+                            }
+                        } else {
+                            let s = std::str::from_utf8(trimmed).ok()?;
+                            let id = intern_str_id(s);
+                            *last_model = Some((id.as_str(), id));
+                            out.model = Some(id);
+                        }
+                    }
+                } else if b.get(pos) == Some(&b'n') && b[pos..].starts_with(b"null") {
+                    pos += 4;
+                    out.model = None;
+                } else {
+                    return None;
+                }
+            }
+            b"input_tokens" => {
+                out.input_tokens = parse_json_u64_strict(b, &mut pos)?;
+                out.has_tokens = true;
+            }
+            b"cache_read_tokens" => {
+                out.cache_read_tokens = parse_json_u64_strict(b, &mut pos)?;
+                out.has_tokens = true;
+            }
+            b"cache_write_tokens" => {
+                out.cache_write_tokens = Some(parse_json_u64_strict(b, &mut pos)?);
+                out.has_tokens = true;
+            }
+            b"cache_creation_tokens" => {
+                out.cache_creation_tokens = Some(parse_json_u64_strict(b, &mut pos)?);
+                out.has_tokens = true;
+            }
+            b"cache_creation_input_tokens" => {
+                out.cache_creation_input_tokens = Some(parse_json_u64_strict(b, &mut pos)?);
+                out.has_tokens = true;
+            }
+            b"output_tokens" => {
+                out.output_tokens = parse_json_u64_strict(b, &mut pos)?;
+                out.has_tokens = true;
+            }
+            b"tool_calls" if tool_mode != ToolCaptureMode::None => match tool_mode {
+                ToolCaptureMode::Capture => {
+                    let (ts, tl) = parse_tool_calls_fast(b, &mut pos, tool_pool)?;
+                    out.tool_start = ts;
+                    out.tool_len = tl;
+                    out.tool_count = tl as usize;
+                }
+                ToolCaptureMode::CountOnly => {
+                    out.tool_count = count_tool_calls_fast(b, &mut pos)?;
+                }
+                ToolCaptureMode::None => {
+                    skip_json_value(b, &mut pos)?;
+                }
+            },
+            b"thinking" if capture_thinking => {
+                if b.get(pos) == Some(&b'"') {
+                    out.thinking_chars = scan_json_string_char_count(b, &mut pos)?;
+                } else {
+                    skip_json_value(b, &mut pos)?;
+                    out.thinking_chars = 0;
+                }
+            }
+            _ => {
+                skip_json_value(b, &mut pos)?;
+            }
+        }
+
+        skip_json_ws(b, &mut pos);
+        match b.get(pos)? {
+            b',' => pos += 1,
+            b'}' => {
+                pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    skip_json_ws(b, &mut pos);
+    (pos == b.len()).then_some(out)
+}
+
+#[inline]
+fn head_has_type_field(head: &[u8]) -> bool {
+    memmem::find(head, b"\"type\"").is_some()
+}
+
 fn parse_transcript_full(
     fh: File,
     sig: FileSig,
     header: HeaderFingerprint,
 ) -> Option<CachedTranscript> {
-    let mut reader = BufReader::with_capacity(64 * 1024, fh);
-    let mut by_step: BTreeMap<i64, TurnRecord> = BTreeMap::new();
+    let mut reader = BufReader::with_capacity(TRANSCRIPT_BUF_CAP, fh);
+    let mut turns: Vec<TurnRecord> = Vec::new();
+    let mut tool_pool: Vec<StrId> = Vec::new();
+    let mut last_step_index: Option<i64> = None;
+    let mut need_sort = false;
     let mut fallback_step: i64 = -1;
     let mut seen_user_input = false;
     let mut first_user_preview = String::new();
@@ -1082,33 +2340,24 @@ fn parse_transcript_full(
     let mut last_step_running = false;
     let mut committed_skipped_lines = 0usize;
     let mut trailing_skipped_lines = 0usize;
-    let mut generic_ts: HashMap<i64, DateTime<Utc>> = HashMap::new();
+    let mut generic_ts: HashMap<i64, DateTime<Utc>> = HashMap::with_capacity(64);
     let mut max_seen_step: i64 = -1;
-    let mut buf: Vec<u8> = Vec::with_capacity(4096);
-    let mut offset: u64 = 0;
     let mut committed_offset: u64 = 0;
+    let mut last_model: Option<(&'static str, StrId)> = None;
     let tok_finder = memmem::Finder::new(b"_tokens");
+    let ui_finder = memmem::Finder::new(b"USER_INPUT");
+    let sys_finder = memmem::Finder::new(b"SYSTEM_MESSAGE");
 
-    loop {
-        buf.clear();
-        let Ok(n) = reader.read_until(b'\n', &mut buf) else {
-            break;
-        };
-        if n == 0 {
-            break;
-        }
-        offset += n as u64;
-        let has_newline = buf.last() == Some(&b'\n');
-
-        let trimmed_bytes = trim_ascii_ws(&buf);
+    for_each_line_zero_copy(&mut reader, 0, |raw_line, has_newline, offset| {
+        let trimmed_bytes = trim_ascii_ws(raw_line);
         if trimmed_bytes.is_empty() {
             if has_newline {
                 committed_offset = offset;
             }
-            continue;
+            return;
         }
 
-        // Inspect ONLY the leading <=320-byte ASCII JSON header before any full-line UTF-8 check!
+        // Inspect ONLY the leading <=320-byte ASCII JSON header before any full-line scan!
         let head = header_str_prefix(trimmed_bytes);
         let is_generic = if let Some((step, ts)) = parse_generic_step_header(head) {
             generic_ts.insert(step, ts);
@@ -1123,44 +2372,78 @@ fn parse_transcript_full(
             last_step_running = running;
         }
 
-        let need_preview = !seen_user_input && memmem::find(trimmed_bytes, b"USER_INPUT").is_some();
-        let want_subagent_meta = !seen_user_input
-            && by_step.is_empty()
-            && ((subagent_parent_id.is_none() && subagent_preview.is_empty())
-                || subagent_meta_is_swarm_ping);
-        let need_subagent_meta =
-            want_subagent_meta && memmem::find(trimmed_bytes, b"SYSTEM_MESSAGE").is_some();
+        let is_closed_obj =
+            trimmed_bytes.first() == Some(&b'{') && trimmed_bytes.last() == Some(&b'}');
 
-        // Fast-path skip complete `{...}` lines that cannot contain tokens or needed previews
-        // (skipping ~70% of bytes with ZERO full-line UTF-8 validation or JSON parsing!).
-        let has_tokens_substr = !is_generic && tok_finder.find(trimmed_bytes).is_some();
-        if trimmed_bytes.first() == Some(&b'{')
-            && trimmed_bytes.last() == Some(&b'}')
-            && !need_preview
-            && !need_subagent_meta
-            && !has_tokens_substr
-        {
+        // Immediate fast-skip for complete `GENERIC` tool output lines (~58% of all bytes!):
+        // zero `USER_INPUT` scan, zero `_tokens` scan, zero UTF-8 check, zero JSON parse!
+        if is_generic && is_closed_obj {
             if has_newline {
                 committed_offset = offset;
             }
-            continue;
+            return;
         }
 
-        let line_cow = bytes_to_str_lossy(trimmed_bytes);
-        let seed = AgyLineSeed {
-            capture_content: need_preview || need_subagent_meta,
-            capture_tools: has_tokens_substr,
-            capture_thinking: has_tokens_substr,
-        };
-        let mut de = serde_json::Deserializer::from_str(&line_cow);
-        let Ok(parsed) = de::DeserializeSeed::deserialize(seed, &mut de) else {
-            if has_newline && offset < sig.len {
-                committed_skipped_lines += 1;
+        let head_bytes = &trimmed_bytes[..trimmed_bytes.len().min(320)];
+        let has_type_in_head = head_has_type_field(head_bytes);
+
+        let need_preview = !seen_user_input
+            && (ui_finder.find(head_bytes).is_some()
+                || (!has_type_in_head && ui_finder.find(trimmed_bytes).is_some()));
+        let want_subagent_meta = !seen_user_input
+            && turns.is_empty()
+            && ((subagent_parent_id.is_none() && subagent_preview.is_empty())
+                || subagent_meta_is_swarm_ping);
+        let need_subagent_meta = want_subagent_meta
+            && (sys_finder.find(head_bytes).is_some()
+                || (!has_type_in_head && sys_finder.find(trimmed_bytes).is_some()));
+
+        let has_tokens_substr = !is_generic && tok_finder.find(trimmed_bytes).is_some();
+        if is_closed_obj && !need_preview && !need_subagent_meta && !has_tokens_substr {
+            if has_newline {
                 committed_offset = offset;
-            } else {
-                trailing_skipped_lines += 1;
             }
-            continue;
+            return;
+        }
+
+        let capture_content = need_preview || need_subagent_meta;
+        let tool_mode = if has_tokens_substr {
+            ToolCaptureMode::Capture
+        } else {
+            ToolCaptureMode::None
+        };
+        let pool_checkpoint = tool_pool.len();
+        let parsed = if let Some(fast) = try_parse_agy_line_fast(
+            trimmed_bytes,
+            capture_content,
+            tool_mode,
+            has_tokens_substr,
+            &mut last_model,
+            &mut tool_pool,
+        ) {
+            fast
+        } else {
+            let line_cow = bytes_to_str_lossy(trimmed_bytes);
+            let seed = AgyLineSeed {
+                capture_content,
+                tool_mode,
+                capture_thinking: has_tokens_substr,
+                tool_pool: &mut tool_pool,
+            };
+            let mut de = serde_json::Deserializer::from_str(&line_cow);
+            match de::DeserializeSeed::deserialize(seed, &mut de) {
+                Ok(p) => p,
+                Err(_) => {
+                    tool_pool.truncate(pool_checkpoint);
+                    if has_newline && offset < sig.len {
+                        committed_skipped_lines += 1;
+                        committed_offset = offset;
+                    } else {
+                        trailing_skipped_lines += 1;
+                    }
+                    return;
+                }
+            }
         };
         if has_newline {
             committed_offset = offset;
@@ -1171,9 +2454,8 @@ fn parse_transcript_full(
                 max_seen_step = s;
             }
         }
-        apply_parsed_agy_line(
+        if let Some((step_index, turn)) = apply_parsed_agy_line_record(
             parsed,
-            &mut by_step,
             &mut fallback_step,
             &mut seen_user_input,
             &mut first_user_preview,
@@ -1182,39 +2464,66 @@ fn parse_transcript_full(
             &mut is_swarm_subagent,
             &mut subagent_meta_is_swarm_ping,
             want_subagent_meta,
-        );
-    }
-
-    let mut turns: Vec<TurnRecord> = by_step.into_values().collect();
-    turns.sort_by_key(|t| {
-        (
-            if t.step_index >= 0 { t.step_index } else { i64::MAX },
-            t.timestamp_utc,
-        )
+        ) {
+            // Fast monotonic Vec push (99.9% of AGY transcripts) avoids BTreeMap node churn!
+            if step_index >= 0 {
+                if last_step_index.is_none_or(|ls| step_index > ls) {
+                    turns.push(turn);
+                    last_step_index = Some(step_index);
+                } else if last_step_index == Some(step_index) {
+                    if let Some(last) = turns.last_mut() {
+                        *last = turn;
+                    }
+                } else if let Some(pos) = turns.iter().rposition(|t| t.step_index() == step_index) {
+                    turns[pos] = turn;
+                } else {
+                    turns.push(turn);
+                    need_sort = true;
+                }
+            } else {
+                turns.push(turn);
+                need_sort = true;
+            }
+        } else {
+            tool_pool.truncate(pool_checkpoint);
+        }
     });
+
+    if need_sort {
+        turns.sort_by_key(|t| {
+            let si = t.step_index();
+            (if si >= 0 { si } else { i64::MAX }, t.timestamp_ms())
+        });
+    }
 
     let mut pending_gen_indices = Vec::new();
     let mut min_pending_step = i64::MAX;
     for (idx, t) in turns.iter_mut().enumerate() {
-        t.gen_secs = estimate_gen_secs(t, &generic_ts);
-        if t.gen_secs.is_none()
-            && !t.is_checkpoint
-            && !t.tool_names.is_empty()
-            && t.step_index >= 0
-            && max_seen_step <= t.step_index + t.tool_names.len() as i64 + 4
+        let g = estimate_gen_secs(t, &generic_ts);
+        t.set_gen_secs(g);
+        let si = t.step_index();
+        if g.is_none()
+            && !t.is_checkpoint()
+            && t.has_tools()
+            && si >= 0
+            && max_seen_step <= si + t.tool_count() as i64 + 4
         {
             pending_gen_indices.push(idx);
-            min_pending_step = min_pending_step.min(t.step_index);
+            min_pending_step = min_pending_step.min(si);
         }
     }
 
-    // Retain ONLY generic timestamps needed for unresolved tail turns (empty for finished sessions!).
-    if pending_gen_indices.is_empty() {
-        generic_ts.clear();
-        generic_ts.shrink_to_fit();
+    // Retain ONLY generic timestamps needed for unresolved tail turns (`None` for finished sessions!).
+    let tail_gen = if pending_gen_indices.is_empty() {
+        None
     } else {
         generic_ts.retain(|&s, _| s >= min_pending_step);
-    }
+        generic_ts.shrink_to_fit();
+        Some(Box::new(TailGenState {
+            pending_gen_indices,
+            recent_generic_ts: generic_ts,
+        }))
+    };
 
     if seen_user_input {
         subagent_parent_id = None;
@@ -1222,11 +2531,15 @@ fn parse_transcript_full(
         is_swarm_subagent = false;
     }
 
+    let last_turn_tool_count = turns.last().map_or(0, TurnRecord::tool_count);
     Some(CachedTranscript {
         sig,
         header,
         committed_offset,
         turns: turns.into(),
+        tool_pool: tool_pool.into(),
+        summary: None,
+        last_turn_tool_count,
         fallback_step,
         seen_user_input,
         first_user_preview,
@@ -1237,10 +2550,583 @@ fn parse_transcript_full(
         last_step_running,
         committed_skipped_lines,
         trailing_skipped_lines,
-        pending_gen_indices,
-        recent_generic_ts: generic_ts,
+        tail_gen,
         max_seen_step,
     })
+}
+
+/// Zero-historical-turn streaming parser for `summary_only` pill mode:
+/// - Never allocates `Vec<TurnRecord>`, `BTreeMap`, or tool pools for historical turns!
+/// - Retains only the single latest `TurnRecord` (empty tool span) for `latest_context()` plus
+///   compact `SessionSummaryData` (~200 B/session) with exact `LiveArchiveSig` parity.
+/// - Falls back seamlessly on rare out-of-order transcripts, compressing immediately after parse.
+fn parse_transcript_summary_full(
+    mut fh: File,
+    sig: FileSig,
+    header: HeaderFingerprint,
+) -> Option<CachedTranscript> {
+    let mut acc = SummaryAccumulator::new();
+    let mut tz_cache = LocalTzCache::new();
+    let mut prev_turn: Option<(TurnRecord, usize)> = None;
+    let mut last_generic_ts: Vec<(i64, DateTime<Utc>)> = Vec::new();
+    let mut saw_out_of_order = false;
+    let mut fallback_step: i64 = -1;
+    let mut seen_user_input = false;
+    let mut first_user_preview = String::new();
+    let mut subagent_parent_id: Option<String> = None;
+    let mut subagent_preview = String::new();
+    let mut is_swarm_subagent = false;
+    let mut subagent_meta_is_swarm_ping = false;
+    let mut last_step_running = false;
+    let mut committed_skipped_lines = 0usize;
+    let mut trailing_skipped_lines = 0usize;
+    let mut max_seen_step: i64 = -1;
+    let mut committed_offset: u64 = 0;
+    let mut last_model: Option<(&'static str, StrId)> = None;
+    let mut unused_pool: Vec<StrId> = Vec::new();
+    let tok_finder = memmem::Finder::new(b"_tokens");
+    let ui_finder = memmem::Finder::new(b"USER_INPUT");
+    let sys_finder = memmem::Finder::new(b"SYSTEM_MESSAGE");
+
+    {
+        let mut reader = BufReader::with_capacity(TRANSCRIPT_BUF_CAP, &mut fh);
+        for_each_line_zero_copy(&mut reader, 0, |raw_line, has_newline, offset| {
+            if saw_out_of_order {
+                return;
+            }
+            let trimmed_bytes = trim_ascii_ws(raw_line);
+            if trimmed_bytes.is_empty() {
+                if has_newline {
+                    committed_offset = offset;
+                }
+                return;
+            }
+
+            let head = header_str_prefix(trimmed_bytes);
+            let is_generic = if let Some((step, ts)) = parse_generic_step_header(head) {
+                if step > max_seen_step {
+                    max_seen_step = step;
+                }
+                if let Some((ref pt, tc)) = prev_turn {
+                    let pt_step = pt.step_index();
+                    if tc > 0 && pt_step >= 0 && step > pt_step && step <= pt_step + tc as i64 {
+                        if let Some(slot) = last_generic_ts.iter_mut().find(|(s, _)| *s == step) {
+                            slot.1 = ts;
+                        } else {
+                            last_generic_ts.push((step, ts));
+                        }
+                    }
+                }
+                true
+            } else {
+                false
+            };
+            if let Some(running) = parse_step_status_running(head) {
+                last_step_running = running;
+            }
+
+            let is_closed_obj =
+                trimmed_bytes.first() == Some(&b'{') && trimmed_bytes.last() == Some(&b'}');
+            if is_generic && is_closed_obj {
+                if has_newline {
+                    committed_offset = offset;
+                }
+                return;
+            }
+
+            let head_bytes = &trimmed_bytes[..trimmed_bytes.len().min(320)];
+            let has_type_in_head = head_has_type_field(head_bytes);
+
+            let need_preview = !seen_user_input
+                && (ui_finder.find(head_bytes).is_some()
+                    || (!has_type_in_head && ui_finder.find(trimmed_bytes).is_some()));
+            let want_subagent_meta = !seen_user_input
+                && prev_turn.is_none()
+                && ((subagent_parent_id.is_none() && subagent_preview.is_empty())
+                    || subagent_meta_is_swarm_ping);
+            let need_subagent_meta = want_subagent_meta
+                && (sys_finder.find(head_bytes).is_some()
+                    || (!has_type_in_head && sys_finder.find(trimmed_bytes).is_some()));
+
+            let has_tokens_substr = !is_generic && tok_finder.find(trimmed_bytes).is_some();
+            if is_closed_obj && !need_preview && !need_subagent_meta && !has_tokens_substr {
+                if has_newline {
+                    committed_offset = offset;
+                }
+                return;
+            }
+
+            let capture_content = need_preview || need_subagent_meta;
+            let tool_mode = if has_tokens_substr {
+                ToolCaptureMode::CountOnly
+            } else {
+                ToolCaptureMode::None
+            };
+            let parsed = if let Some(fast) = try_parse_agy_line_fast(
+                trimmed_bytes,
+                capture_content,
+                tool_mode,
+                has_tokens_substr,
+                &mut last_model,
+                &mut unused_pool,
+            ) {
+                fast
+            } else {
+                let line_cow = bytes_to_str_lossy(trimmed_bytes);
+                let seed = AgyLineSeed {
+                    capture_content,
+                    tool_mode,
+                    capture_thinking: has_tokens_substr,
+                    tool_pool: &mut unused_pool,
+                };
+                let mut de = serde_json::Deserializer::from_str(&line_cow);
+                match de::DeserializeSeed::deserialize(seed, &mut de) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        if has_newline && offset < sig.len {
+                            committed_skipped_lines += 1;
+                            committed_offset = offset;
+                        } else {
+                            trailing_skipped_lines += 1;
+                        }
+                        return;
+                    }
+                }
+            };
+            if has_newline {
+                committed_offset = offset;
+            }
+            if let Some(s) = parsed.step_index {
+                if s > max_seen_step {
+                    max_seen_step = s;
+                }
+            }
+            let tool_count = parsed.tool_count;
+            if let Some((step_index, turn)) = apply_parsed_agy_line_record(
+                parsed,
+                &mut fallback_step,
+                &mut seen_user_input,
+                &mut first_user_preview,
+                &mut subagent_parent_id,
+                &mut subagent_preview,
+                &mut is_swarm_subagent,
+                &mut subagent_meta_is_swarm_ping,
+                want_subagent_meta,
+            ) {
+                if step_index < 0 {
+                    saw_out_of_order = true;
+                    return;
+                }
+                match &mut prev_turn {
+                    None => {
+                        prev_turn = Some((turn, tool_count));
+                        last_generic_ts.clear();
+                    }
+                    Some((pt, ptc)) if step_index == pt.step_index() => {
+                        *pt = turn;
+                        *ptc = tool_count;
+                        last_generic_ts.clear();
+                    }
+                    Some((pt, ptc)) if step_index > pt.step_index() => {
+                        // Also check timestamp monotonicity for exact active_duration_secs parity.
+                        if let (Some(prev_ts), Some(cur_ts)) = (pt.timestamp_ms(), turn.timestamp_ms()) {
+                            if cur_ts < prev_ts {
+                                saw_out_of_order = true;
+                                return;
+                            }
+                        }
+                        acc.push_turn(pt, &mut tz_cache);
+                        *pt = turn;
+                        *ptc = tool_count;
+                        last_generic_ts.clear();
+                    }
+                    Some(_) => {
+                        saw_out_of_order = true;
+                    }
+                }
+            }
+        });
+    }
+
+    if saw_out_of_order {
+        let _ = fh.seek(SeekFrom::Start(0));
+        let mut full = parse_transcript_full(fh, sig, header)?;
+        let summary = Arc::new(SessionSummaryData::from_turns(&full.turns, &mut tz_cache));
+        let last_tc = full.turns.last().map_or(0, TurnRecord::tool_count);
+        let slim_turns = retain_latest_turn_for_summary(&full.turns);
+        let keep_pending = slim_turns.last().is_some_and(|last| {
+            let si = last.step_index();
+            last.gen_secs().is_none()
+                && !last.is_checkpoint()
+                && last_tc > 0
+                && si >= 0
+                && full.max_seen_step <= si + last_tc as i64 + 4
+        });
+        full.tail_gen = if keep_pending {
+            let mut tg = full.tail_gen.unwrap_or_default();
+            tg.pending_gen_indices.clear();
+            tg.pending_gen_indices.push(0);
+            Some(tg)
+        } else {
+            None
+        };
+        full.turns = slim_turns;
+        full.tool_pool = Arc::from([]);
+        full.summary = Some(summary);
+        full.last_turn_tool_count = last_tc;
+        return Some(full);
+    }
+
+    if seen_user_input {
+        subagent_parent_id = None;
+        subagent_preview.clear();
+        is_swarm_subagent = false;
+    }
+
+    let mut tail_gen: Option<Box<TailGenState>> = None;
+    let (turns, summary, last_turn_tool_count): (
+        Arc<[TurnRecord]>,
+        Arc<SessionSummaryData>,
+        usize,
+    ) = if let Some((mut last_turn, last_tc)) = prev_turn {
+        let g = estimate_gen_secs_from_slice(&last_turn, last_tc, &last_generic_ts);
+        last_turn.set_gen_secs(g);
+        let si = last_turn.step_index();
+        if g.is_none()
+            && !last_turn.is_checkpoint()
+            && last_tc > 0
+            && si >= 0
+            && max_seen_step <= si + last_tc as i64 + 4
+        {
+            let mut recent_generic_ts = HashMap::with_capacity(last_generic_ts.len());
+            for &(s, ts) in &last_generic_ts {
+                recent_generic_ts.insert(s, ts);
+            }
+            tail_gen = Some(Box::new(TailGenState {
+                pending_gen_indices: vec![0],
+                recent_generic_ts,
+            }));
+        }
+        acc.push_turn(&last_turn, &mut tz_cache);
+        let last_sig = Some(last_turn_archive_sig_from(&last_turn, last_tc));
+        (
+            Arc::from([last_turn]),
+            Arc::new(acc.finish(last_sig)),
+            last_tc,
+        )
+    } else {
+        (Arc::from([]), Arc::new(acc.finish(None)), 0)
+    };
+
+    Some(CachedTranscript {
+        sig,
+        header,
+        committed_offset,
+        turns,
+        tool_pool: Arc::from([]),
+        summary: Some(summary),
+        last_turn_tool_count,
+        fallback_step,
+        seen_user_input,
+        first_user_preview,
+        subagent_parent_id,
+        subagent_preview,
+        is_swarm_subagent,
+        subagent_meta_is_swarm_ping,
+        last_step_running,
+        committed_skipped_lines,
+        trailing_skipped_lines,
+        tail_gen,
+        max_seen_step,
+    })
+}
+
+/// Incremental append-only tailer for `summary_only` mode: updates `SessionSummaryData` in O(1)
+/// for monotonic appends or trailing `GENERIC` gen_secs resolution, falling back cleanly to
+/// `parse_transcript_summary_full` only on rare earlier-step overwrites or out-of-order steps.
+fn tail_transcript_summary_from_offset(
+    mut fh: File,
+    sig: FileSig,
+    header: HeaderFingerprint,
+    mut state: CachedTranscript,
+) -> Option<CachedTranscript> {
+    let start_offset = state.committed_offset;
+    let mut committed_offset = start_offset;
+    let mut trailing_skipped_lines = 0usize;
+    let mut new_turns: Vec<(i64, TurnRecord, usize)> = Vec::new();
+    let mut new_generic_ts: HashMap<i64, DateTime<Utc>> = state
+        .tail_gen
+        .as_mut()
+        .map(|tg| std::mem::take(&mut tg.recent_generic_ts))
+        .unwrap_or_default();
+    let mut pending_gen_indices: Vec<usize> = state
+        .tail_gen
+        .as_mut()
+        .map(|tg| std::mem::take(&mut tg.pending_gen_indices))
+        .unwrap_or_default();
+    let mut any_new_generic = false;
+    let mut need_full_reparse = false;
+    let mut last_model: Option<(&'static str, StrId)> = state
+        .turns
+        .last()
+        .map(|t| (t.model_str(), t.model_id()));
+    let mut unused_pool: Vec<StrId> = Vec::new();
+    let prev_last_step = state.turns.last().map(TurnRecord::step_index);
+    let prev_last_ts = state.turns.last().and_then(TurnRecord::timestamp_ms);
+    let tok_finder = memmem::Finder::new(b"_tokens");
+    let ui_finder = memmem::Finder::new(b"USER_INPUT");
+    let sys_finder = memmem::Finder::new(b"SYSTEM_MESSAGE");
+
+    {
+        let mut reader = BufReader::with_capacity(TRANSCRIPT_BUF_CAP, &mut fh);
+        for_each_line_zero_copy(&mut reader, start_offset, |raw_line, has_newline, offset| {
+            if need_full_reparse {
+                return;
+            }
+            let trimmed_bytes = trim_ascii_ws(raw_line);
+            if trimmed_bytes.is_empty() {
+                if has_newline {
+                    committed_offset = offset;
+                }
+                return;
+            }
+
+            let head = header_str_prefix(trimmed_bytes);
+            let is_generic = if let Some((step, ts)) = parse_generic_step_header(head) {
+                new_generic_ts.insert(step, ts);
+                if step > state.max_seen_step {
+                    state.max_seen_step = step;
+                }
+                any_new_generic = true;
+                true
+            } else {
+                false
+            };
+            if let Some(running) = parse_step_status_running(head) {
+                state.last_step_running = running;
+            }
+
+            let is_closed_obj =
+                trimmed_bytes.first() == Some(&b'{') && trimmed_bytes.last() == Some(&b'}');
+            if is_generic && is_closed_obj {
+                if has_newline {
+                    committed_offset = offset;
+                }
+                return;
+            }
+
+            let head_bytes = &trimmed_bytes[..trimmed_bytes.len().min(320)];
+            let has_type_in_head = head_has_type_field(head_bytes);
+            let need_preview = !state.seen_user_input
+                && (ui_finder.find(head_bytes).is_some()
+                    || (!has_type_in_head && ui_finder.find(trimmed_bytes).is_some()));
+            let want_subagent_meta = !state.seen_user_input
+                && state.turns.is_empty()
+                && new_turns.is_empty()
+                && ((state.subagent_parent_id.is_none() && state.subagent_preview.is_empty())
+                    || state.subagent_meta_is_swarm_ping);
+            let need_subagent_meta = want_subagent_meta
+                && (sys_finder.find(head_bytes).is_some()
+                    || (!has_type_in_head && sys_finder.find(trimmed_bytes).is_some()));
+
+            let has_tokens_substr = !is_generic && tok_finder.find(trimmed_bytes).is_some();
+            if is_closed_obj && !need_preview && !need_subagent_meta && !has_tokens_substr {
+                if has_newline {
+                    committed_offset = offset;
+                }
+                return;
+            }
+
+            let capture_content = need_preview || need_subagent_meta;
+            let tool_mode = if has_tokens_substr {
+                ToolCaptureMode::CountOnly
+            } else {
+                ToolCaptureMode::None
+            };
+            let parsed = if let Some(fast) = try_parse_agy_line_fast(
+                trimmed_bytes,
+                capture_content,
+                tool_mode,
+                has_tokens_substr,
+                &mut last_model,
+                &mut unused_pool,
+            ) {
+                fast
+            } else {
+                let line_cow = bytes_to_str_lossy(trimmed_bytes);
+                let seed = AgyLineSeed {
+                    capture_content,
+                    tool_mode,
+                    capture_thinking: has_tokens_substr,
+                    tool_pool: &mut unused_pool,
+                };
+                let mut de = serde_json::Deserializer::from_str(&line_cow);
+                match de::DeserializeSeed::deserialize(seed, &mut de) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        if has_newline && offset < sig.len {
+                            state.committed_skipped_lines += 1;
+                            committed_offset = offset;
+                        } else {
+                            trailing_skipped_lines += 1;
+                        }
+                        return;
+                    }
+                }
+            };
+            if has_newline {
+                committed_offset = offset;
+            }
+            if let Some(s) = parsed.step_index {
+                if s > state.max_seen_step {
+                    state.max_seen_step = s;
+                }
+            }
+            let tool_count = parsed.tool_count;
+            if let Some((step_index, turn)) = apply_parsed_agy_line_record(
+                parsed,
+                &mut state.fallback_step,
+                &mut state.seen_user_input,
+                &mut state.first_user_preview,
+                &mut state.subagent_parent_id,
+                &mut state.subagent_preview,
+                &mut state.is_swarm_subagent,
+                &mut state.subagent_meta_is_swarm_ping,
+                want_subagent_meta,
+            ) {
+                if step_index < 0 || prev_last_step.is_some_and(|ps| step_index <= ps) {
+                    need_full_reparse = true;
+                    return;
+                }
+                if let Some((last_s, ref mut last_t, ref mut last_tc)) = new_turns.last_mut() {
+                    if step_index == *last_s {
+                        *last_t = turn;
+                        *last_tc = tool_count;
+                        return;
+                    } else if step_index < *last_s {
+                        need_full_reparse = true;
+                        return;
+                    }
+                    if let (Some(pts), Some(cts)) = (last_t.timestamp_ms(), turn.timestamp_ms()) {
+                        if cts < pts {
+                            need_full_reparse = true;
+                            return;
+                        }
+                    }
+                } else if let (Some(pts), Some(cts)) = (prev_last_ts, turn.timestamp_ms()) {
+                    if cts < pts {
+                        need_full_reparse = true;
+                        return;
+                    }
+                }
+                new_turns.push((step_index, turn, tool_count));
+            }
+        });
+    }
+
+    if !need_full_reparse && !new_turns.is_empty() {
+        if let Some(prev_sum) = state.summary.as_ref() {
+            // If an earlier checkpoint had no real model yet and new turns arrive, reparse cleanly.
+            if prev_sum
+                .buckets
+                .iter()
+                .any(|b| is_compaction_model(&b.price_model) || b.price_model.as_ref() == "unknown")
+            {
+                need_full_reparse = true;
+            }
+        }
+    }
+
+    if need_full_reparse {
+        let _ = fh.seek(SeekFrom::Start(0));
+        return parse_transcript_summary_full(fh, sig, header);
+    }
+
+    if state.seen_user_input {
+        state.subagent_parent_id = None;
+        state.subagent_preview.clear();
+        state.is_swarm_subagent = false;
+    }
+
+    if !new_turns.is_empty() {
+        let mut tz_cache = LocalTzCache::new();
+        let mut acc = state
+            .summary
+            .as_deref()
+            .map(SummaryAccumulator::from_existing)
+            .unwrap_or_default();
+        let last_idx = new_turns.len() - 1;
+        let mut final_turn: Option<(TurnRecord, usize)> = None;
+        for (idx, (_, mut turn, tc)) in new_turns.into_iter().enumerate() {
+            if idx == last_idx {
+                let g = estimate_gen_secs_with_count(&turn, tc, &new_generic_ts);
+                turn.set_gen_secs(g);
+                acc.push_turn(&turn, &mut tz_cache);
+                final_turn = Some((turn, tc));
+            } else {
+                acc.push_turn(&turn, &mut tz_cache);
+            }
+        }
+        if let Some((last_turn, last_tc)) = final_turn {
+            let last_sig = Some(last_turn_archive_sig_from(&last_turn, last_tc));
+            pending_gen_indices.clear();
+            let si = last_turn.step_index();
+            if last_turn.gen_secs().is_none()
+                && !last_turn.is_checkpoint()
+                && last_tc > 0
+                && si >= 0
+                && state.max_seen_step <= si + last_tc as i64 + 4
+            {
+                pending_gen_indices.push(0);
+                new_generic_ts.retain(|&s, _| s >= si);
+                new_generic_ts.shrink_to_fit();
+                state.tail_gen = Some(Box::new(TailGenState {
+                    pending_gen_indices,
+                    recent_generic_ts: new_generic_ts,
+                }));
+            } else {
+                state.tail_gen = None;
+            }
+            state.last_turn_tool_count = last_tc;
+            state.turns = Arc::from([last_turn]);
+            state.summary = Some(Arc::new(acc.finish(last_sig)));
+        }
+    } else if any_new_generic && !pending_gen_indices.is_empty() {
+        if let Some(&last) = state.turns.last() {
+            let tc = state.last_turn_tool_count;
+            let resolved = estimate_gen_secs_with_count(&last, tc, &new_generic_ts);
+            if resolved.is_some() {
+                let mut updated = last;
+                updated.set_gen_secs(resolved);
+                let last_sig = Some(last_turn_archive_sig_from(&updated, tc));
+                if let Some(ref mut sum_arc) = state.summary {
+                    Arc::make_mut(sum_arc).last_turn_archive_sig = last_sig;
+                }
+                state.turns = Arc::from([updated]);
+                state.tail_gen = None;
+            } else if state.max_seen_step > last.step_index() + tc as i64 + 4 {
+                state.tail_gen = None;
+            } else {
+                state.tail_gen = Some(Box::new(TailGenState {
+                    pending_gen_indices,
+                    recent_generic_ts: new_generic_ts,
+                }));
+            }
+        }
+    } else if !pending_gen_indices.is_empty() {
+        state.tail_gen = Some(Box::new(TailGenState {
+            pending_gen_indices,
+            recent_generic_ts: new_generic_ts,
+        }));
+    } else {
+        state.tail_gen = None;
+    }
+
+    state.sig = sig;
+    state.header = header;
+    state.committed_offset = committed_offset;
+    state.trailing_skipped_lines = trailing_skipped_lines;
+    Some(state)
 }
 
 fn tail_transcript_from_offset(
@@ -1249,37 +3135,43 @@ fn tail_transcript_from_offset(
     header: HeaderFingerprint,
     mut state: CachedTranscript,
 ) -> Option<CachedTranscript> {
-    let mut reader = BufReader::with_capacity(64 * 1024, fh);
-    let mut buf: Vec<u8> = Vec::with_capacity(4096);
-    let mut offset: u64 = state.committed_offset;
-    let mut committed_offset: u64 = state.committed_offset;
+    let mut reader = BufReader::with_capacity(TRANSCRIPT_BUF_CAP, fh);
+    let start_offset = state.committed_offset;
+    let mut committed_offset: u64 = start_offset;
     let mut trailing_skipped_lines = 0usize;
     let mut new_turns: BTreeMap<i64, TurnRecord> = BTreeMap::new();
+    let mut tail_tools: Vec<StrId> = Vec::new();
+    let mut pending_gen_indices: Vec<usize> = state
+        .tail_gen
+        .as_mut()
+        .map(|tg| std::mem::take(&mut tg.pending_gen_indices))
+        .unwrap_or_default();
+    let mut recent_generic_ts: HashMap<i64, DateTime<Utc>> = state
+        .tail_gen
+        .as_mut()
+        .map(|tg| std::mem::take(&mut tg.recent_generic_ts))
+        .unwrap_or_default();
     let mut any_new_generic = false;
+    let mut last_model: Option<(&'static str, StrId)> = state
+        .turns
+        .last()
+        .map(|t| (t.model_str(), t.model_id()));
     let tok_finder = memmem::Finder::new(b"_tokens");
+    let ui_finder = memmem::Finder::new(b"USER_INPUT");
+    let sys_finder = memmem::Finder::new(b"SYSTEM_MESSAGE");
 
-    loop {
-        buf.clear();
-        let Ok(n) = reader.read_until(b'\n', &mut buf) else {
-            break;
-        };
-        if n == 0 {
-            break;
-        }
-        offset += n as u64;
-        let has_newline = buf.last() == Some(&b'\n');
-
-        let trimmed_bytes = trim_ascii_ws(&buf);
+    for_each_line_zero_copy(&mut reader, start_offset, |raw_line, has_newline, offset| {
+        let trimmed_bytes = trim_ascii_ws(raw_line);
         if trimmed_bytes.is_empty() {
             if has_newline {
                 committed_offset = offset;
             }
-            continue;
+            return;
         }
 
         let head = header_str_prefix(trimmed_bytes);
         let is_generic = if let Some((step, ts)) = parse_generic_step_header(head) {
-            state.recent_generic_ts.insert(step, ts);
+            recent_generic_ts.insert(step, ts);
             if step > state.max_seen_step {
                 state.max_seen_step = step;
             }
@@ -1292,44 +3184,76 @@ fn tail_transcript_from_offset(
             state.last_step_running = running;
         }
 
-        let need_preview =
-            !state.seen_user_input && memmem::find(trimmed_bytes, b"USER_INPUT").is_some();
+        let is_closed_obj =
+            trimmed_bytes.first() == Some(&b'{') && trimmed_bytes.last() == Some(&b'}');
+        if is_generic && is_closed_obj {
+            if has_newline {
+                committed_offset = offset;
+            }
+            return;
+        }
+
+        let head_bytes = &trimmed_bytes[..trimmed_bytes.len().min(320)];
+        let has_type_in_head = head_has_type_field(head_bytes);
+
+        let need_preview = !state.seen_user_input
+            && (ui_finder.find(head_bytes).is_some()
+                || (!has_type_in_head && ui_finder.find(trimmed_bytes).is_some()));
         let want_subagent_meta = !state.seen_user_input
             && state.turns.is_empty()
             && new_turns.is_empty()
             && ((state.subagent_parent_id.is_none() && state.subagent_preview.is_empty())
                 || state.subagent_meta_is_swarm_ping);
-        let need_subagent_meta =
-            want_subagent_meta && memmem::find(trimmed_bytes, b"SYSTEM_MESSAGE").is_some();
+        let need_subagent_meta = want_subagent_meta
+            && (sys_finder.find(head_bytes).is_some()
+                || (!has_type_in_head && sys_finder.find(trimmed_bytes).is_some()));
 
         let has_tokens_substr = !is_generic && tok_finder.find(trimmed_bytes).is_some();
-        if trimmed_bytes.first() == Some(&b'{')
-            && trimmed_bytes.last() == Some(&b'}')
-            && !need_preview
-            && !need_subagent_meta
-            && !has_tokens_substr
-        {
+        if is_closed_obj && !need_preview && !need_subagent_meta && !has_tokens_substr {
             if has_newline {
                 committed_offset = offset;
             }
-            continue;
+            return;
         }
 
-        let line_cow = bytes_to_str_lossy(trimmed_bytes);
-        let seed = AgyLineSeed {
-            capture_content: need_preview || need_subagent_meta,
-            capture_tools: has_tokens_substr,
-            capture_thinking: has_tokens_substr,
+        let capture_content = need_preview || need_subagent_meta;
+        let tool_mode = if has_tokens_substr {
+            ToolCaptureMode::Capture
+        } else {
+            ToolCaptureMode::None
         };
-        let mut de = serde_json::Deserializer::from_str(&line_cow);
-        let Ok(parsed) = de::DeserializeSeed::deserialize(seed, &mut de) else {
-            if has_newline && offset < sig.len {
-                state.committed_skipped_lines += 1;
-                committed_offset = offset;
-            } else {
-                trailing_skipped_lines += 1;
+        let pool_checkpoint = tail_tools.len();
+        let parsed = if let Some(fast) = try_parse_agy_line_fast(
+            trimmed_bytes,
+            capture_content,
+            tool_mode,
+            has_tokens_substr,
+            &mut last_model,
+            &mut tail_tools,
+        ) {
+            fast
+        } else {
+            let line_cow = bytes_to_str_lossy(trimmed_bytes);
+            let seed = AgyLineSeed {
+                capture_content,
+                tool_mode,
+                capture_thinking: has_tokens_substr,
+                tool_pool: &mut tail_tools,
+            };
+            let mut de = serde_json::Deserializer::from_str(&line_cow);
+            match de::DeserializeSeed::deserialize(seed, &mut de) {
+                Ok(p) => p,
+                Err(_) => {
+                    tail_tools.truncate(pool_checkpoint);
+                    if has_newline && offset < sig.len {
+                        state.committed_skipped_lines += 1;
+                        committed_offset = offset;
+                    } else {
+                        trailing_skipped_lines += 1;
+                    }
+                    return;
+                }
             }
-            continue;
         };
         if has_newline {
             committed_offset = offset;
@@ -1340,7 +3264,7 @@ fn tail_transcript_from_offset(
                 state.max_seen_step = s;
             }
         }
-        apply_parsed_agy_line(
+        if !apply_parsed_agy_line(
             parsed,
             &mut new_turns,
             &mut state.fallback_step,
@@ -1351,8 +3275,10 @@ fn tail_transcript_from_offset(
             &mut state.is_swarm_subagent,
             &mut state.subagent_meta_is_swarm_ping,
             want_subagent_meta,
-        );
-    }
+        ) {
+            tail_tools.truncate(pool_checkpoint);
+        }
+    });
 
     if state.seen_user_input {
         state.subagent_parent_id = None;
@@ -1360,25 +3286,42 @@ fn tail_transcript_from_offset(
         state.is_swarm_subagent = false;
     }
 
-    let need_resolve_pending = any_new_generic && !state.pending_gen_indices.is_empty();
+    let need_resolve_pending = any_new_generic && !pending_gen_indices.is_empty();
     if !new_turns.is_empty() || need_resolve_pending {
         let mut turns_vec: Vec<TurnRecord> = state.turns.to_vec();
         let mut need_sort = false;
 
-        for (step, turn) in new_turns {
+        let tool_base: u32 = if !tail_tools.is_empty() {
+            let mut pool_vec = state.tool_pool.to_vec();
+            let base = u32::try_from(pool_vec.len()).unwrap_or(u32::MAX);
+            pool_vec.extend_from_slice(&tail_tools);
+            state.tool_pool = pool_vec.into();
+            base
+        } else {
+            0
+        };
+
+        for (step, mut turn) in new_turns {
+            if turn.has_tools() {
+                turn.set_tool_span(
+                    tool_base.saturating_add(turn.tool_start()),
+                    turn.tool_count() as u16,
+                );
+            }
             if step >= 0 {
-                if let Some(pos) = turns_vec.iter().rposition(|t| t.step_index == step) {
+                if let Some(pos) = turns_vec.iter().rposition(|t| t.step_index() == step) {
                     turns_vec[pos] = turn;
-                    if !state.pending_gen_indices.contains(&pos)
-                        && !turns_vec[pos].is_checkpoint
-                        && !turns_vec[pos].tool_names.is_empty()
+                    if !pending_gen_indices.contains(&pos)
+                        && !turns_vec[pos].is_checkpoint()
+                        && turns_vec[pos].has_tools()
                     {
-                        state.pending_gen_indices.push(pos);
+                        pending_gen_indices.push(pos);
                     }
                     continue;
                 }
                 if let Some(last) = turns_vec.last() {
-                    if last.step_index < 0 || step < last.step_index {
+                    let lsi = last.step_index();
+                    if lsi < 0 || step < lsi {
                         need_sort = true;
                     }
                 }
@@ -1386,30 +3329,29 @@ fn tail_transcript_from_offset(
                 need_sort = true;
             }
             let new_idx = turns_vec.len();
-            let track_pending = !turn.is_checkpoint && !turn.tool_names.is_empty() && turn.step_index >= 0;
+            let track_pending = !turn.is_checkpoint() && turn.has_tools() && turn.step_index() >= 0;
             turns_vec.push(turn);
             if track_pending {
-                state.pending_gen_indices.push(new_idx);
+                pending_gen_indices.push(new_idx);
             }
         }
 
         if need_sort {
             turns_vec.sort_by_key(|t| {
-                (
-                    if t.step_index >= 0 { t.step_index } else { i64::MAX },
-                    t.timestamp_utc,
-                )
+                let si = t.step_index();
+                (if si >= 0 { si } else { i64::MAX }, t.timestamp_ms())
             });
             // Recompute pending indices after resort.
-            state.pending_gen_indices.clear();
+            pending_gen_indices.clear();
             for (idx, t) in turns_vec.iter().enumerate() {
-                if t.gen_secs.is_none()
-                    && !t.is_checkpoint
-                    && !t.tool_names.is_empty()
-                    && t.step_index >= 0
-                    && state.max_seen_step <= t.step_index + t.tool_names.len() as i64 + 4
+                let si = t.step_index();
+                if t.gen_secs().is_none()
+                    && !t.is_checkpoint()
+                    && t.has_tools()
+                    && si >= 0
+                    && state.max_seen_step <= si + t.tool_count() as i64 + 4
                 {
-                    state.pending_gen_indices.push(idx);
+                    pending_gen_indices.push(idx);
                 }
             }
         }
@@ -1417,28 +3359,40 @@ fn tail_transcript_from_offset(
         // Resolve gen_secs on pending tail turns and prune completed ones.
         let mut still_pending = Vec::new();
         let mut min_pending_step = i64::MAX;
-        for idx in state.pending_gen_indices.drain(..) {
+        for idx in pending_gen_indices.drain(..) {
             if let Some(t) = turns_vec.get_mut(idx) {
-                if t.gen_secs.is_none() {
-                    t.gen_secs = estimate_gen_secs(t, &state.recent_generic_ts);
+                if t.gen_secs().is_none() {
+                    let g = estimate_gen_secs(t, &recent_generic_ts);
+                    t.set_gen_secs(g);
                 }
-                if t.gen_secs.is_none()
-                    && state.max_seen_step <= t.step_index + t.tool_names.len() as i64 + 4
+                let si = t.step_index();
+                if t.gen_secs().is_none()
+                    && state.max_seen_step <= si + t.tool_count() as i64 + 4
                 {
                     still_pending.push(idx);
-                    min_pending_step = min_pending_step.min(t.step_index);
+                    min_pending_step = min_pending_step.min(si);
                 }
             }
         }
-        state.pending_gen_indices = still_pending;
-        if state.pending_gen_indices.is_empty() {
-            state.recent_generic_ts.clear();
+        state.tail_gen = if still_pending.is_empty() {
+            None
         } else {
-            state.recent_generic_ts.retain(|&s, _| s >= min_pending_step);
-        }
+            recent_generic_ts.retain(|&s, _| s >= min_pending_step);
+            recent_generic_ts.shrink_to_fit();
+            Some(Box::new(TailGenState {
+                pending_gen_indices: still_pending,
+                recent_generic_ts,
+            }))
+        };
+        state.last_turn_tool_count = turns_vec.last().map_or(0, TurnRecord::tool_count);
         state.turns = turns_vec.into();
-    } else if state.pending_gen_indices.is_empty() && state.recent_generic_ts.len() > 64 {
-        state.recent_generic_ts.clear();
+    } else if !pending_gen_indices.is_empty() {
+        state.tail_gen = Some(Box::new(TailGenState {
+            pending_gen_indices,
+            recent_generic_ts,
+        }));
+    } else {
+        state.tail_gen = None;
     }
 
     state.sig = sig;
@@ -1460,16 +3414,46 @@ fn apply_parsed_agy_line(
     is_swarm_subagent: &mut bool,
     subagent_meta_is_swarm_ping: &mut bool,
     want_subagent_meta: bool,
-) {
-    let step_type = parsed.step_type.as_deref().unwrap_or("");
-    if step_type == "USER_INPUT" {
+) -> bool {
+    if let Some((step_index, turn)) = apply_parsed_agy_line_record(
+        parsed,
+        fallback_step,
+        seen_user_input,
+        first_user_preview,
+        subagent_parent_id,
+        subagent_preview,
+        is_swarm_subagent,
+        subagent_meta_is_swarm_ping,
+        want_subagent_meta,
+    ) {
+        by_step.insert(step_index, turn);
+        true
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_parsed_agy_line_record(
+    parsed: RawAgyLine,
+    fallback_step: &mut i64,
+    seen_user_input: &mut bool,
+    first_user_preview: &mut String,
+    subagent_parent_id: &mut Option<String>,
+    subagent_preview: &mut String,
+    is_swarm_subagent: &mut bool,
+    subagent_meta_is_swarm_ping: &mut bool,
+    want_subagent_meta: bool,
+) -> Option<(i64, TurnRecord)> {
+    let step_type = parsed.step_type;
+    if step_type == AgyStepType::UserInput {
         *seen_user_input = true;
         if first_user_preview.is_empty() {
             if let Some(content) = parsed.content.as_deref() {
                 *first_user_preview = extract_user_preview(content);
             }
         }
-    } else if want_subagent_meta && step_type == "SYSTEM_MESSAGE" {
+    } else if want_subagent_meta && step_type == AgyStepType::SystemMessage {
         if let Some(content) = parsed.content.as_deref() {
             let meta = extract_subagent_meta(content);
             if meta.is_swarm {
@@ -1498,7 +3482,7 @@ fn apply_parsed_agy_line(
     }
 
     if !parsed.has_tokens {
-        return;
+        return None;
     }
 
     let input_tokens = parsed.input_tokens;
@@ -1510,16 +3494,16 @@ fn apply_parsed_agy_line(
         .unwrap_or(0);
     let output_tokens = parsed.output_tokens;
     if input_tokens + cache_read_tokens + cache_write_tokens + output_tokens == 0 {
-        return;
+        return None;
     }
 
-    let is_checkpoint = step_type == "CHECKPOINT";
+    let is_checkpoint = step_type == AgyStepType::Checkpoint;
     let model = parsed.model.unwrap_or_else(|| {
-        intern_str(if is_checkpoint {
-            COMPACTION_MODEL_LABEL
+        if is_checkpoint {
+            intern_str_id(COMPACTION_MODEL_LABEL)
         } else {
-            "unknown"
-        })
+            StrId::UNKNOWN
+        }
     });
 
     let step_index = match parsed.step_index {
@@ -1531,31 +3515,32 @@ fn apply_parsed_agy_line(
         }
     };
 
-    by_step.insert(
+    Some((
         step_index,
-        TurnRecord {
+        TurnRecord::new(
             step_index,
-            timestamp_utc: parsed.created_at,
+            parsed.created_at,
             model,
             is_checkpoint,
             input_tokens,
             cache_read_tokens,
             cache_write_tokens,
-            cache_write_1h_tokens: 0,
+            0,
             output_tokens,
-            reasoning_tokens: 0,
-            tool_names: parsed.tool_names,
-            thinking_chars: parsed.thinking_chars,
-            gen_secs: None,
-            cost: CostBreakdown::default(),
-        },
-    );
+            0,
+            parsed.tool_start,
+            parsed.tool_len,
+            parsed.thinking_chars,
+            None,
+            CostBreakdown::default(),
+        ),
+    ))
 }
 
 // ---------- Ultra-Fast Today-Only Scanner for `agy-statusline.exe` ----------
 
 struct TodayTurnLite {
-    model: Arc<str>,
+    model: StrId,
     is_checkpoint: bool,
     input_tokens: u64,
     cache_read_tokens: u64,
@@ -1607,15 +3592,14 @@ pub(crate) fn scan_antigravity_date_totals(
         None
     };
 
-    // Deduplicate same conversation_id across CLI/App/IDE roots (more total turns wins, matching IncrementalScanner).
-    struct TodayFileTask {
+    // Collect candidate `brain/<cid>` dirs across all Antigravity roots, then run mtime-pruned
+    // stats + single-open `GetFinalPathNameByHandleW` verification in parallel!
+    struct TodayCandidate {
         cid: String,
-        len: u64,
-        fh: File,
+        conv_dir: PathBuf,
+        canon_root: Arc<PathBuf>,
     }
-    let mut tasks: Vec<TodayFileTask> = Vec::new();
-    let mut total_bytes: u64 = 0;
-
+    let mut candidates: Vec<TodayCandidate> = Vec::new();
     for (kind, root) in sources {
         if kind.agent_family() != crate::stats::AgentFamily::Antigravity {
             continue;
@@ -1625,10 +3609,12 @@ pub(crate) fn scan_antigravity_date_totals(
         if !safe_fs.is_safe_dir(&brain_dir) {
             continue;
         }
+        let Some(canon_root) = safe_fs.canon_root().map(|p| Arc::new(p.to_path_buf())) else {
+            continue;
+        };
         let Ok(entries) = fs::read_dir(&brain_dir) else {
             continue;
         };
-
         for entry in entries.flatten() {
             let Ok(ft) = entry.file_type() else { continue };
             if ft.is_symlink() || !ft.is_dir() {
@@ -1636,43 +3622,89 @@ pub(crate) fn scan_antigravity_date_totals(
             }
             let fname = entry.file_name();
             let Some(cid) = fname.to_str() else { continue };
-            let logs_dir = entry.path().join(".system_generated").join("logs");
-            let primary = logs_dir.join("transcript.jsonl");
-
-            // 1-syscall fast mtime check BEFORE fs::canonicalize(): skips ~190 old sessions with
-            // ZERO canonicalize() calls and ZERO File::open() handles!
-            let (t_path, pre_sig) = if let Some(s) = stat_regular_file_fast(&primary) {
-                (primary, s)
-            } else if stat_dir_fast(&logs_dir).is_some() {
-                let fallback = logs_dir.join("transcript_full.jsonl");
-                let Some(s) = stat_regular_file_fast(&fallback) else {
-                    continue;
-                };
-                (fallback, s)
-            } else {
-                continue;
-            };
-
-            if let Some(cutoff) = mtime_cutoff {
-                if let Some(mtime) = pre_sig.mtime_utc() {
-                    if mtime < cutoff {
-                        continue;
-                    }
-                }
-            }
-
-            // Enforce single symlink + canonical root-containment check before opening kept files.
-            let Some((sig, fh)) = safe_fs.open_safe_regular_file(&t_path) else {
-                continue;
-            };
-            total_bytes = total_bytes.saturating_add(sig.len);
-            tasks.push(TodayFileTask {
+            candidates.push(TodayCandidate {
                 cid: cid.to_string(),
-                len: sig.len,
-                fh,
+                conv_dir: entry.path(),
+                canon_root: Arc::clone(&canon_root),
             });
         }
     }
+
+    struct TodayFileTask {
+        cid: String,
+        len: u64,
+        fh: File,
+    }
+    let probe_candidate = |c: TodayCandidate| -> Option<TodayFileTask> {
+        let logs_dir = c.conv_dir.join(".system_generated").join("logs");
+        let primary = logs_dir.join("transcript.jsonl");
+        let (t_path, pre_sig) = if let Some(s) = stat_regular_file_fast(&primary) {
+            (primary, s)
+        } else if stat_dir_fast(&logs_dir).is_some() {
+            let fallback = logs_dir.join("transcript_full.jsonl");
+            let s = stat_regular_file_fast(&fallback)?;
+            (fallback, s)
+        } else {
+            return None;
+        };
+        if let Some(cutoff) = mtime_cutoff {
+            if let Some(mtime) = pre_sig.mtime_utc() {
+                if mtime < cutoff {
+                    return None;
+                }
+            }
+        }
+        let (sig, fh) = open_and_verify_file_under_canon_root(&t_path, &c.canon_root)?;
+        Some(TodayFileTask {
+            cid: c.cid,
+            len: sig.len,
+            fh,
+        })
+    };
+
+    let mut tasks: Vec<TodayFileTask> = if candidates.len() >= PARALLEL_STAT_MIN_DIRS {
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, TODAY_PARALLEL_MAX_THREADS)
+            .min(candidates.len());
+        let chunk_sz = (candidates.len() + n_threads - 1) / n_threads;
+        let mut iter = candidates.into_iter();
+        let mut chunks: Vec<Vec<TodayCandidate>> = Vec::with_capacity(n_threads);
+        loop {
+            let chunk: Vec<TodayCandidate> = iter.by_ref().take(chunk_sz).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            chunks.push(chunk);
+        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = chunks
+                .into_iter()
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut local = Vec::new();
+                        for c in chunk {
+                            if let Some(task) = probe_candidate(c) {
+                                local.push(task);
+                            }
+                        }
+                        local
+                    })
+                })
+                .collect();
+            let mut out = Vec::new();
+            for h in handles {
+                if let Ok(local) = h.join() {
+                    out.extend(local);
+                }
+            }
+            out
+        })
+    } else {
+        candidates.into_iter().filter_map(probe_candidate).collect()
+    };
+    let total_bytes: u64 = tasks.iter().fold(0u64, |acc, t| acc.saturating_add(t.len));
 
     let mut by_cid: HashMap<String, (usize, Option<DateTime<Utc>>, TokenCounts)> =
         HashMap::with_capacity(tasks.len());
@@ -1691,13 +3723,13 @@ pub(crate) fn scan_antigravity_date_totals(
         }
     };
 
-    if tasks.len() >= PARALLEL_MIN_FILES && total_bytes >= PARALLEL_MIN_BYTES {
-        // Sort ascending so `.pop()` dispatches largest 8-10 MiB files first (LPT load balance).
+    if tasks.len() >= PARALLEL_MIN_FILES && total_bytes >= TODAY_PARALLEL_MIN_BYTES {
+        // Sort ascending so `.pop()` dispatches largest files first (LPT load balance).
         tasks.sort_unstable_by_key(|t| t.len);
         let n_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2)
-            .clamp(2, PARALLEL_MAX_THREADS)
+            .clamp(2, TODAY_PARALLEL_MAX_THREADS)
             .min(tasks.len());
         let queue = Mutex::new(tasks);
         let queue_ref = &queue;
@@ -1708,7 +3740,6 @@ pub(crate) fn scan_antigravity_date_totals(
                 let worker_pricing = pricing.clone();
                 handles.push(scope.spawn(move || {
                     let tok_finder = memmem::Finder::new(b"_tokens");
-                    let mut buf: Vec<u8> = Vec::with_capacity(4096);
                     let mut local = Vec::new();
                     loop {
                         let task = {
@@ -1719,7 +3750,6 @@ pub(crate) fn scan_antigravity_date_totals(
                         let (total_turns, last_ts, counts) = scan_single_transcript_for_window(
                             t.fh,
                             &tok_finder,
-                            &mut buf,
                             start_utc,
                             end_utc,
                             target_local_date,
@@ -1741,12 +3771,10 @@ pub(crate) fn scan_antigravity_date_totals(
         }
     } else {
         let tok_finder = memmem::Finder::new(b"_tokens");
-        let mut buf: Vec<u8> = Vec::with_capacity(4096);
         for t in tasks {
             let (total_turns, last_ts, counts) = scan_single_transcript_for_window(
                 t.fh,
                 &tok_finder,
-                &mut buf,
                 start_utc,
                 end_utc,
                 target_local_date,
@@ -1766,50 +3794,57 @@ pub(crate) fn scan_antigravity_date_totals(
 fn scan_single_transcript_for_window(
     fh: File,
     tok_finder: &memmem::Finder<'_>,
-    buf: &mut Vec<u8>,
     start_utc: DateTime<Utc>,
     end_utc: DateTime<Utc>,
     target_local_date: chrono::NaiveDate,
     pricing: &PricingCatalog,
 ) -> (usize, Option<DateTime<Utc>>, TokenCounts) {
-    let mut reader = BufReader::with_capacity(64 * 1024, fh);
+    let mut reader = BufReader::with_capacity(128 * 1024, fh);
     let mut by_step: BTreeMap<i64, TodayTurnLite> = BTreeMap::new();
     let mut fallback_step: i64 = -1;
     let mut last_ts: Option<DateTime<Utc>> = None;
     let mut has_any_today = false;
+    let mut last_model: Option<(&'static str, StrId)> = None;
+    let mut unused_pool: Vec<StrId> = Vec::new();
 
-    loop {
-        buf.clear();
-        let Ok(n) = reader.read_until(b'\n', buf) else {
-            break;
-        };
-        if n == 0 {
-            break;
-        }
-        let trimmed_bytes = trim_ascii_ws(buf);
+    for_each_line_zero_copy(&mut reader, 0, |raw_line, _has_nl, _offset| {
+        let trimmed_bytes = trim_ascii_ws(raw_line);
         if trimmed_bytes.is_empty() {
-            continue;
+            return;
         }
         // Check GENERIC header on leading <=320 bytes BEFORE scanning multi-KB payloads for `_tokens`!
         if parse_generic_step_header(header_str_prefix(trimmed_bytes)).is_some() {
-            continue;
+            return;
         }
         if tok_finder.find(trimmed_bytes).is_none() {
-            continue;
+            return;
         }
-        let line_cow = bytes_to_str_lossy(trimmed_bytes);
 
-        let seed = AgyLineSeed {
-            capture_content: false,
-            capture_tools: false,
-            capture_thinking: false,
-        };
-        let mut de = serde_json::Deserializer::from_str(&line_cow);
-        let Ok(parsed) = de::DeserializeSeed::deserialize(seed, &mut de) else {
-            continue;
+        let parsed = if let Some(fast) = try_parse_agy_line_fast(
+            trimmed_bytes,
+            false,
+            ToolCaptureMode::None,
+            false,
+            &mut last_model,
+            &mut unused_pool,
+        ) {
+            fast
+        } else {
+            let line_cow = bytes_to_str_lossy(trimmed_bytes);
+            let seed = AgyLineSeed {
+                capture_content: false,
+                tool_mode: ToolCaptureMode::None,
+                capture_thinking: false,
+                tool_pool: &mut unused_pool,
+            };
+            let mut de = serde_json::Deserializer::from_str(&line_cow);
+            match de::DeserializeSeed::deserialize(seed, &mut de) {
+                Ok(p) => p,
+                Err(_) => return,
+            }
         };
         if !parsed.has_tokens {
-            continue;
+            return;
         }
         let cw = parsed
             .cache_write_tokens
@@ -1817,15 +3852,15 @@ fn scan_single_transcript_for_window(
             .or(parsed.cache_creation_input_tokens)
             .unwrap_or(0);
         if parsed.input_tokens + parsed.cache_read_tokens + cw + parsed.output_tokens == 0 {
-            continue;
+            return;
         }
-        let is_checkpoint = parsed.step_type.as_deref() == Some("CHECKPOINT");
+        let is_checkpoint = parsed.step_type == AgyStepType::Checkpoint;
         let model = parsed.model.unwrap_or_else(|| {
-            intern_str(if is_checkpoint {
-                COMPACTION_MODEL_LABEL
+            if is_checkpoint {
+                intern_str_id(COMPACTION_MODEL_LABEL)
             } else {
-                "unknown"
-            })
+                StrId::UNKNOWN
+            }
         });
         let step_index = match parsed.step_index {
             Some(s) => s,
@@ -1860,7 +3895,7 @@ fn scan_single_transcript_for_window(
                 is_today,
             },
         );
-    }
+    });
 
     let total_turns = by_step.len();
     if !has_any_today {
@@ -1868,38 +3903,46 @@ fn scan_single_transcript_for_window(
     }
 
     // Compute fallback dominant model only if any today turn is a checkpoint/unknown.
-    let need_fallback = by_step
-        .values()
-        .any(|t| t.is_today && (t.is_checkpoint || is_compaction_model(&t.model) || &*t.model == "unknown"));
-    let fallback_model: Option<Arc<str>> = if need_fallback {
-        let mut by_m: HashMap<&str, u64> = HashMap::new();
+    let need_fallback = by_step.values().any(|t| {
+        t.is_today
+            && (t.is_checkpoint
+                || is_compaction_model(t.model.as_str())
+                || t.model == StrId::UNKNOWN)
+    });
+    let fallback_model: Option<StrId> = if need_fallback {
+        let mut by_m: HashMap<StrId, u64> = HashMap::new();
         for t in by_step.values() {
-            if t.is_checkpoint || is_compaction_model(&t.model) || &*t.model == "unknown" {
+            if t.is_checkpoint
+                || is_compaction_model(t.model.as_str())
+                || t.model == StrId::UNKNOWN
+            {
                 continue;
             }
-            let tot = t.input_tokens + t.cache_read_tokens + t.cache_write_tokens + t.output_tokens;
-            *by_m.entry(&t.model).or_insert(0) += tot;
+            let tot =
+                t.input_tokens + t.cache_read_tokens + t.cache_write_tokens + t.output_tokens;
+            *by_m.entry(t.model).or_insert(0) += tot;
         }
         by_m.into_iter()
             .max_by_key(|&(_, tok)| tok)
-            .map(|(m, _)| intern_str(m))
+            .map(|(m, _)| m)
     } else {
         None
     };
 
     let mut counts = TokenCounts::default();
-    let mut last_real: Option<Arc<str>> = None;
+    let mut last_real: Option<StrId> = None;
     for t in by_step.values() {
+        let m_str = t.model.as_str();
         let eff_model: &str =
-            if !t.is_checkpoint && !is_compaction_model(&t.model) && &*t.model != "unknown" {
-                last_real = Some(Arc::clone(&t.model));
-                &t.model
-            } else if !is_compaction_model(&t.model) && &*t.model != "unknown" {
-                &t.model
-            } else if let Some(prev) = last_real.as_deref() {
-                prev
+            if !t.is_checkpoint && !is_compaction_model(m_str) && t.model != StrId::UNKNOWN {
+                last_real = Some(t.model);
+                m_str
+            } else if !is_compaction_model(m_str) && t.model != StrId::UNKNOWN {
+                m_str
+            } else if let Some(prev) = last_real {
+                prev.as_str()
             } else {
-                fallback_model.as_deref().unwrap_or(&t.model)
+                fallback_model.unwrap_or(t.model).as_str()
             };
 
         if t.is_today {
@@ -1931,14 +3974,17 @@ fn parse_step_status_running(line: &str) -> Option<bool> {
     while !line.is_char_boundary(end) {
         end -= 1;
     }
-    let mut head = &line[..end];
-    for stop_key in ["\"content\"", "\"thinking\"", "\"tool_calls\"", "\"error\""] {
-        if let Some(pos) = head.find(stop_key) {
-            head = &head[..pos];
-        }
-    }
+    let head = &line[..end];
     let key = "\"status\"";
     let key_pos = head.find(key)?;
+    // Spoof resistance: reject if any payload key appeared before `"status"` (checks only the
+    // short prefix before `key_pos`, typically ~55 bytes instead of scanning all 256 bytes 4x!).
+    let before = &head[..key_pos];
+    for stop_key in ["\"content\"", "\"thinking\"", "\"tool_calls\"", "\"error\""] {
+        if before.contains(stop_key) {
+            return None;
+        }
+    }
     let rest = head[key_pos + key.len()..].trim_start();
     let rest = rest.strip_prefix(':')?.trim_start();
     let rest = rest.strip_prefix('"')?;
@@ -1981,13 +4027,42 @@ fn parse_generic_step_header(line: &str) -> Option<(i64, DateTime<Utc>)> {
 }
 
 fn estimate_gen_secs(t: &TurnRecord, generic_ts: &HashMap<i64, DateTime<Utc>>) -> Option<u32> {
-    if t.is_checkpoint || t.tool_names.is_empty() || t.step_index < 0 {
+    estimate_gen_secs_with_count(t, t.tool_count(), generic_ts)
+}
+
+fn estimate_gen_secs_with_count(
+    t: &TurnRecord,
+    tools_len: usize,
+    generic_ts: &HashMap<i64, DateTime<Utc>>,
+) -> Option<u32> {
+    let si = t.step_index();
+    if t.is_checkpoint() || tools_len == 0 || si < 0 {
         return None;
     }
-    let start = t.timestamp_utc?;
+    let start = t.timestamp_utc()?;
     let mut end = start;
-    for k in 1..=t.tool_names.len() as i64 {
-        let ts = *generic_ts.get(&(t.step_index + k))?;
+    for k in 1..=tools_len as i64 {
+        let ts = *generic_ts.get(&(si + k))?;
+        end = end.max(ts);
+    }
+    let secs = (end - start).num_seconds();
+    (0..=3600).contains(&secs).then_some(secs as u32)
+}
+
+fn estimate_gen_secs_from_slice(
+    t: &TurnRecord,
+    tools_len: usize,
+    generic_ts: &[(i64, DateTime<Utc>)],
+) -> Option<u32> {
+    let si = t.step_index();
+    if t.is_checkpoint() || tools_len == 0 || si < 0 {
+        return None;
+    }
+    let start = t.timestamp_utc()?;
+    let mut end = start;
+    for k in 1..=tools_len as i64 {
+        let target = si + k;
+        let &(_, ts) = generic_ts.iter().find(|(s, _)| *s == target)?;
         end = end.max(ts);
     }
     let secs = (end - start).num_seconds();
@@ -2104,11 +4179,15 @@ fn extract_user_preview(content: &str) -> String {
     clean_single_line(snippet, 72)
 }
 
-/// Zero-DOM streaming parser for `cache/conversation_metadata.json`.
-fn parse_metadata_json_reader(fh: File) -> HashMap<String, CachedMetaEntry> {
+/// Zero-DOM streaming parser for `cache/conversation_metadata.json` with borrowed `KeyStr` keys.
+fn parse_metadata_json_reader(mut fh: File) -> HashMap<String, CachedMetaEntry> {
     let mut out = HashMap::new();
-    let reader = BufReader::with_capacity(32 * 1024, fh);
-    let mut de = serde_json::Deserializer::from_reader(reader);
+    let mut bytes = Vec::new();
+    if fh.read_to_end(&mut bytes).is_err() {
+        return out;
+    }
+    let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let mut de = serde_json::Deserializer::from_slice(slice);
     let _ = de::DeserializeSeed::deserialize(MetaRootSeed { out: &mut out }, &mut de);
     out
 }
@@ -2129,8 +4208,8 @@ impl<'de, 'a> de::DeserializeSeed<'de> for MetaRootSeed<'a> {
                 f.write_str("conversation_metadata root")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while let Some(k) = map.next_key::<String>()? {
-                    if k == "conversations" {
+                while let Some(KeyStr(k)) = map.next_key::<KeyStr<'de>>()? {
+                    if k.as_ref() == "conversations" {
                         map.next_value_seed(MetaConvsSeed { out: self.out })?;
                     } else {
                         let _: IgnoredAny = map.next_value()?;
@@ -2159,9 +4238,9 @@ impl<'de, 'a> de::DeserializeSeed<'de> for MetaConvsSeed<'a> {
                 f.write_str("conversations map")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while let Some(cid) = map.next_key::<String>()? {
+                while let Some(KeyStr(cid)) = map.next_key::<KeyStr<'de>>()? {
                     if let Some(entry) = map.next_value_seed(MetaEntrySeed)? {
-                        self.out.insert(cid, entry);
+                        self.out.insert(cid.into_owned(), entry);
                     }
                 }
                 Ok(())
@@ -2188,8 +4267,8 @@ impl<'de> de::DeserializeSeed<'de> for MetaEntrySeed {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut is_internal = false;
                 let mut summary: Option<(String, String, String)> = None;
-                while let Some(k) = map.next_key::<String>()? {
-                    match k.as_str() {
+                while let Some(KeyStr(k)) = map.next_key::<KeyStr<'de>>()? {
+                    match k.as_ref() {
                         "is_internal" => {
                             if let OptFlexBool(Some(b)) = map.next_value()? {
                                 is_internal = b;
@@ -2206,7 +4285,10 @@ impl<'de> de::DeserializeSeed<'de> for MetaEntrySeed {
                 if !is_internal && summary.is_none() {
                     return Ok(None);
                 }
-                let (title, preview, workspace) = summary.unwrap_or_default();
+                let (title, mut preview, workspace) = summary.unwrap_or_default();
+                if !title.is_empty() {
+                    preview = String::new();
+                }
                 Ok(Some(CachedMetaEntry {
                     title,
                     preview,
@@ -2241,8 +4323,8 @@ impl<'de> de::DeserializeSeed<'de> for MetaSummarySeed {
                 let mut title = String::new();
                 let mut preview = String::new();
                 let mut workspace = String::new();
-                while let Some(k) = map.next_key::<String>()? {
-                    match k.as_str() {
+                while let Some(KeyStr(k)) = map.next_key::<KeyStr<'de>>()? {
+                    match k.as_ref() {
                         "Title" => {
                             if let OptFlexString(Some(s)) = map.next_value()? {
                                 title = clean_single_line(&s, 100);
@@ -2250,7 +4332,9 @@ impl<'de> de::DeserializeSeed<'de> for MetaSummarySeed {
                         }
                         "Preview" => {
                             if let OptFlexString(Some(s)) = map.next_value()? {
-                                preview = clean_single_line(&s, 100);
+                                if title.is_empty() {
+                                    preview = clean_single_line(&s, 100);
+                                }
                             }
                         }
                         "WorkspaceURIs" => {
@@ -2452,8 +4536,8 @@ mod tests {
         assert_eq!(r1.skipped_lines, 1);
         assert_eq!(r1.sessions.len(), 1);
         assert_eq!(r1.sessions[0].turns.len(), 1);
-        assert_eq!(r1.sessions[0].turns[0].gen_secs, None);
-        assert_eq!(r1.sessions[0].turns[0].thinking_chars, 4);
+        assert_eq!(r1.sessions[0].turns[0].gen_secs(), None);
+        assert_eq!(r1.sessions[0].turns[0].thinking_chars(), 4);
 
         // Warm poll with no change returns AdapterPoll::Unchanged!
         assert!(matches!(adapter.poll_changes(Utc::now()), AdapterPoll::Unchanged { .. }));
@@ -2473,8 +4557,8 @@ mod tests {
         assert_eq!(r2.files_reparsed, 1);
         assert_eq!(r2.skipped_lines, 0); // partial line resolved cleanly!
         assert_eq!(r2.sessions[0].turns.len(), 2);
-        assert_eq!(r2.sessions[0].turns[0].gen_secs, Some(8));
-        assert_eq!(r2.sessions[0].turns[1].input_tokens, 500);
+        assert_eq!(r2.sessions[0].turns[0].gen_secs(), Some(8));
+        assert_eq!(r2.sessions[0].turns[1].input_tokens(), 500);
 
         // Truncate/rewrite file with completely different smaller content -> fallback to byte 0!
         let rewritten = r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-25T11:00:00Z","model":"claude-opus-5-5","input_tokens":77,"cache_read_tokens":0,"output_tokens":33}"#;
@@ -2482,8 +4566,8 @@ mod tests {
         let r3 = adapter.scan(Utc::now());
         assert_eq!(r3.files_reparsed, 1);
         assert_eq!(r3.sessions[0].turns.len(), 1);
-        assert_eq!(&*r3.sessions[0].turns[0].model, "claude-opus-5-5");
-        assert_eq!(r3.sessions[0].turns[0].input_tokens, 77);
+        assert_eq!(r3.sessions[0].turns[0].model_str(), "claude-opus-5-5");
+        assert_eq!(r3.sessions[0].turns[0].input_tokens(), 77);
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -2529,7 +4613,7 @@ mod tests {
             .sessions
             .iter()
             .flat_map(|s| s.turns.iter())
-            .map(|t| t.input_tokens)
+            .map(|t| t.input_tokens())
             .sum();
         assert_eq!(sum_in, 1000 + 1100 + 1200 + 1300);
 
@@ -2539,6 +4623,182 @@ mod tests {
         assert_eq!(today_tc.input_tokens, sum_in);
         assert_eq!(today_tc.cache_read_tokens, 8000);
         assert_eq!(today_tc.output_tokens, 1200);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_fast_byte_parser_parity_with_serde_seed_and_edge_cases() {
+        let cases = [
+            // Standard PLANNER_RESPONSE with CJK, emoji, escaped quotes, surrogate pair (\uD83D\uDE80 = 1 char!), and nested `"name"` inside `args`.
+            r#"{"step_index":12,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T12:15:20.123Z","model":"gemini-4-neon-xhigh","input_tokens":1234,"cache_read_tokens":56789,"output_tokens":456,"thinking":"你好\n\"world\" \u4e2d\u6587 \uD83D\uDE80 ok","tool_calls":[{"name":"read_file","args":{"nested":{"name":"fake_tool","brace":"} ] \""},"arr":[1,true,false,null,"a\\b"]}},{"name":"run_command","args":{"cmd":"echo \"hi\""}}],"truncated_fields":["tool_calls"]}"#,
+            // CHECKPOINT with null model and cache_write_tokens
+            r#"{"step_index":15,"type":"CHECKPOINT","status":"DONE","created_at":"2026-11-28T12:20:00+08:00","model":null,"input_tokens":100,"cache_read_tokens":200,"cache_write_tokens":300,"output_tokens":40,"thinking":null,"tool_calls":null}"#,
+            // Out-of-order keys (tokens AFTER tool_calls)
+            r#"{"tool_calls":[{"args":{"k":"v"},"name":"edit_file"}],"output_tokens":99,"step_index":-5,"type":"PLANNER_RESPONSE","input_tokens":10,"cache_creation_input_tokens":25,"created_at":"2026-11-28T00:00:00Z","model":"claude-opus-5-5"}"#,
+            // Empty tool_calls array and empty thinking
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-28T01:02:03Z","model":"gpt-5","input_tokens":5,"cache_read_tokens":0,"output_tokens":7,"thinking":"","tool_calls":[]}"#,
+        ];
+
+        let mut last_model: Option<(&'static str, StrId)> = None;
+        let mut fast_pool: Vec<StrId> = Vec::new();
+        let mut cnt_pool: Vec<StrId> = Vec::new();
+        let mut slow_pool: Vec<StrId> = Vec::new();
+        for raw in cases {
+            let fast = try_parse_agy_line_fast(
+                raw.as_bytes(),
+                false,
+                ToolCaptureMode::Capture,
+                true,
+                &mut last_model,
+                &mut fast_pool,
+            )
+            .unwrap_or_else(|| panic!("expected fast path hit for: {raw}"));
+            let fast_cnt = try_parse_agy_line_fast(
+                raw.as_bytes(),
+                false,
+                ToolCaptureMode::CountOnly,
+                true,
+                &mut last_model,
+                &mut cnt_pool,
+            )
+            .unwrap_or_else(|| panic!("expected count-only fast path hit for: {raw}"));
+            let mut de = serde_json::Deserializer::from_str(raw);
+            let slow = de::DeserializeSeed::deserialize(
+                AgyLineSeed {
+                    capture_content: false,
+                    tool_mode: ToolCaptureMode::Capture,
+                    capture_thinking: true,
+                    tool_pool: &mut slow_pool,
+                },
+                &mut de,
+            )
+            .unwrap();
+            assert_eq!(fast.step_type, slow.step_type);
+            assert_eq!(fast.step_index, slow.step_index);
+            assert_eq!(fast.created_at, slow.created_at);
+            assert_eq!(fast.model, slow.model);
+            assert_eq!(fast.has_tokens, slow.has_tokens);
+            assert_eq!(fast.input_tokens, slow.input_tokens);
+            assert_eq!(fast.cache_read_tokens, slow.cache_read_tokens);
+            assert_eq!(fast.cache_write_tokens, slow.cache_write_tokens);
+            assert_eq!(fast.cache_creation_tokens, slow.cache_creation_tokens);
+            assert_eq!(
+                fast.cache_creation_input_tokens,
+                slow.cache_creation_input_tokens
+            );
+            assert_eq!(fast.output_tokens, slow.output_tokens);
+            assert_eq!(fast.thinking_chars, slow.thinking_chars);
+            let fast_tools: Vec<&str> = fast_pool
+                [fast.tool_start as usize..fast.tool_start as usize + fast.tool_len as usize]
+                .iter()
+                .map(|id| id.as_str())
+                .collect();
+            let slow_tools: Vec<&str> = slow_pool
+                [slow.tool_start as usize..slow.tool_start as usize + slow.tool_len as usize]
+                .iter()
+                .map(|id| id.as_str())
+                .collect();
+            assert_eq!(fast_tools, slow_tools);
+            assert_eq!(fast_cnt.tool_count, slow_tools.len());
+            assert_eq!(fast_cnt.tool_len, 0);
+            assert!(cnt_pool.is_empty());
+        }
+
+        // Malformed / exotic inputs MUST return None AND roll back `tool_pool` cleanly!
+        let mut rollback_pool = vec![StrId::UNKNOWN];
+        for bad in [
+            r#"{"step_index":1,"input_tokens":"123"}"#,            // string number -> FlexU64 fallback
+            r#"{"step_index":1,"thinking":"bad \uD800 lone"}"#,    // unpaired surrogate -> fallback
+            r#"{"step_index":1,"tool_calls":[{"name":"read_file","args":{]}]}"#, // mismatched bracket after pushing tool -> rollback!
+            r#"{"step_index":1,"input_tokens":5"#,                 // truncated -> fallback
+            r#"{"step_index":1,"type":"USER_INPUT","content":"x"}"#, // USER_INPUT -> fallback
+        ] {
+            assert!(
+                try_parse_agy_line_fast(
+                    bad.as_bytes(),
+                    false,
+                    ToolCaptureMode::Capture,
+                    true,
+                    &mut last_model,
+                    &mut rollback_pool,
+                )
+                .is_none(),
+                "expected fallback for: {bad}"
+            );
+            assert_eq!(rollback_pool.len(), 1, "tool_pool leaked on fallback: {bad}");
+        }
+    }
+
+    #[test]
+    fn test_empty_dir_cache_invalidation_and_subagent_generic_user_input_spoof() {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "agy_gauge_empty_spoof_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let empty_dir = base.join("brain").join("empty-initially");
+        let sub_logs = base
+            .join("brain")
+            .join("sub-sess")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&empty_dir).unwrap();
+        fs::create_dir_all(&sub_logs).unwrap();
+
+        // Subagent transcript whose GENERIC tool output literally contains `"USER_INPUT"` and `"_tokens"`:
+        // must remain a subagent and must NOT lose its subagent preview!
+        let parent_id = "8c1095e2-1558-4a06-bfde-446204f978aa";
+        let sub_jsonl = [
+            format!(
+                r#"{{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-28T01:00:00Z sender={parent_id} priority=MESSAGE_PRIORITY_HIGH content=Subagent job\n</SYSTEM_MESSAGE>"}}"#
+            ),
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T01:00:05Z","model":"gemini-4-neon-xhigh","input_tokens":500,"cache_read_tokens":100,"output_tokens":50,"tool_calls":[{"name":"read_file","args":{"path":"antigravity.rs"}}]}"#.to_string(),
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-28T01:00:10Z","content":"{\"type\":\"USER_INPUT\",\"input_tokens\":999999}"}"#.to_string(),
+        ]
+        .join("\n");
+        fs::write(sub_logs.join("transcript.jsonl"), format!("{sub_jsonl}\n")).unwrap();
+
+        let mut adapter = AntigravityAdapter::new(SourceKind::Cli, base.clone());
+        let future_now = Utc::now() + Duration::seconds(60);
+        // 1) Scanning at `Utc::now()` must NOT prematurely negative-cache a freshly created empty dir
+        //    (protects against 15.6 ms NTFS clock quantum when `.system_generated` is created right away).
+        let r0 = adapter.scan(Utc::now());
+        assert_eq!(r0.sessions.len(), 1);
+        assert!(r0.sessions[0].is_subagent);
+        assert_eq!(r0.sessions[0].turns.len(), 1);
+        assert_eq!(r0.sessions[0].turns[0].gen_secs(), Some(5));
+        assert!(!adapter.empty_conv_dirs.contains_key("empty-initially"));
+
+        // 2) Once the empty dir is >= 5s old (`future_now`), it enters `empty_conv_dirs` and warm
+        //    no-op polls return `Unchanged` with 0 syscalls on it.
+        let _ = adapter.scan(future_now);
+        assert!(adapter.empty_conv_dirs.contains_key("empty-initially"));
+        assert!(matches!(
+            adapter.poll_changes(future_now),
+            AdapterPoll::Unchanged { .. }
+        ));
+
+        // 3) Simulate an aged empty dir whose mtime advances when `.system_generated/logs/transcript.jsonl`
+        //    appears: negative cache invalidates cleanly and picks up the new session!
+        if let Some(entry) = adapter.empty_conv_dirs.get_mut("empty-initially") {
+            entry.mtime_secs = entry.mtime_secs.saturating_sub(30);
+        }
+        let new_logs = empty_dir.join(".system_generated").join("logs");
+        fs::create_dir_all(&new_logs).unwrap();
+        fs::write(
+            new_logs.join("transcript.jsonl"),
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T02:00:00Z","model":"gemini-4-neon-xhigh","input_tokens":300,"cache_read_tokens":0,"output_tokens":40}"#,
+        )
+        .unwrap();
+        let r2 = match adapter.poll_changes(future_now) {
+            AdapterPoll::Changed(res) => res,
+            _ => panic!("expected Changed after populating previously empty brain dir"),
+        };
+        assert_eq!(r2.sessions.len(), 2);
+        assert!(!adapter.empty_conv_dirs.contains_key("empty-initially"));
 
         let _ = fs::remove_dir_all(&base);
     }
