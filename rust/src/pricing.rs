@@ -582,6 +582,47 @@ const BUILTIN_SPECS: &[BuiltinSpec] = &[
         intro_rate: None,
         note: "",
     },
+    // --- xAI Grok family (most-specific prefixes first) ---
+    BuiltinSpec {
+        display: "grok-4.7-build-fast",
+        prefixes: &["grok-4-7-build-fast", "grok-4-7-fast"],
+        base: ModelRate::new(1.36, 0.34, 1.36, 4.08),
+        long_threshold: Some(200_000),
+        long_rate: Some(ModelRate::new(2.04, 0.51, 2.04, 6.12)),
+        intro_before: None,
+        intro_rate: None,
+        note: ">200K 1.5x",
+    },
+    BuiltinSpec {
+        display: "grok-4.7",
+        prefixes: &["grok-4-7"],
+        base: ModelRate::new(2.00, 0.50, 2.00, 6.00),
+        long_threshold: Some(200_000),
+        long_rate: Some(ModelRate::new(4.00, 1.00, 4.00, 12.00)),
+        intro_before: None,
+        intro_rate: None,
+        note: ">200K 2x",
+    },
+    BuiltinSpec {
+        display: "grok-4",
+        prefixes: &["grok-4-6", "grok-4-5", "grok-4"],
+        base: ModelRate::new(3.00, 0.75, 3.00, 15.00),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "grok-code-fast-1",
+        prefixes: &["grok-code-fast"],
+        base: ModelRate::new(0.20, 0.02, 0.20, 1.50),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
 ];
 
 #[derive(Debug, Clone)]
@@ -1483,6 +1524,11 @@ mod tests {
             ("gemini-2.0-flash-lite-001", "gemini-2.0-flash-lite", ModelRate::new(0.075, 0.01875, 0.075, 0.30)),
             ("gemini-2.0-flash", "gemini-2.0-flash", ModelRate::new(0.10, 0.025, 0.10, 0.40)),
             ("gemini-2.0-flash-001", "gemini-2.0-flash", ModelRate::new(0.10, 0.025, 0.10, 0.40)),
+            // xAI Grok family — fast variant must not be shadowed by grok-4.7
+            ("grok-4.7-build-fast", "grok-4.7-build-fast", ModelRate::new(1.36, 0.34, 1.36, 4.08)),
+            ("grok-4.7", "grok-4.7", ModelRate::new(2.00, 0.50, 2.00, 6.00)),
+            ("grok-4.6", "grok-4", ModelRate::new(3.00, 0.75, 3.00, 15.00)),
+            ("grok-code-fast-1", "grok-code-fast-1", ModelRate::new(0.20, 0.02, 0.20, 1.50)),
         ];
 
         for &(model, expected_rule, expected_rate) in cases {
@@ -1493,6 +1539,15 @@ mod tests {
             assert_eq!(matched, expected_rule, "matched rule for {model}");
             assert_eq!(rate, expected_rate, "rate for {model}");
         }
+        // Long-context tier (>200K) on Grok 4.7 Fast (1.5x) and Grok 4.7 (2x)
+        assert_eq!(
+            cat.resolve_rate("grok-4.7-build-fast", 250_000, None),
+            Some(ModelRate::new(2.04, 0.51, 2.04, 6.12))
+        );
+        assert_eq!(
+            cat.resolve_rate("grok-4.7", 250_000, None),
+            Some(ModelRate::new(4.00, 1.00, 4.00, 12.00))
+        );
     }
 
     #[test]

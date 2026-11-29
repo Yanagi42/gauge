@@ -85,6 +85,11 @@ pub fn resume_cli_spec(source: SourceKind) -> Result<ResumeCliSpec, BlockedReaso
             command_name: "codex",
             resume_arg: "resume",
         }),
+        SourceKind::GrokBuild => Ok(ResumeCliSpec {
+            source,
+            command_name: "grok",
+            resume_arg: "--resume",
+        }),
         SourceKind::GeminiCli => Ok(ResumeCliSpec {
             source,
             command_name: "gemini",
@@ -629,6 +634,18 @@ pub fn resolve_cli_exe_for_source(source: SourceKind) -> Option<PathBuf> {
                 }
                 if let Some(home) = &user_profile {
                     fallbacks.push(home.join(".local").join("bin").join("codex.exe"));
+                }
+            }
+            SourceKind::GrokBuild => {
+                if let Ok(grok_home) = std::env::var("GROK_HOME") {
+                    let trimmed = grok_home.trim();
+                    if !trimmed.is_empty() {
+                        fallbacks.push(PathBuf::from(trimmed).join("bin").join("grok.exe"));
+                    }
+                }
+                if let Some(home) = &user_profile {
+                    fallbacks.push(home.join(".grok").join("bin").join("grok.exe"));
+                    fallbacks.push(home.join(".local").join("bin").join("grok.exe"));
                 }
             }
             SourceKind::GeminiCli => {
@@ -2597,6 +2614,9 @@ mod tests {
 
         let codex = resume_cli_spec(SourceKind::Codex).unwrap();
         assert_eq!((codex.command_name, codex.resume_arg), ("codex", "resume"));
+
+        let grok = resume_cli_spec(SourceKind::GrokBuild).unwrap();
+        assert_eq!((grok.command_name, grok.resume_arg), ("grok", "--resume"));
 
         let gemini = resume_cli_spec(SourceKind::GeminiCli).unwrap();
         assert_eq!((gemini.command_name, gemini.resume_arg), ("gemini", "--resume"));

@@ -57,6 +57,7 @@ pub const CMD_TOGGLE_HIDE_FULLSCREEN: u32 = 1011;
 pub const CMD_TOGGLE_AUTOSTART: u32 = 1012;
 pub const CMD_TOGGLE_TRAY_HOVER: u32 = 1013;
 pub const CMD_OPEN_SESSIONS_TAB: u32 = 1014;
+pub const CMD_OPEN_CONFIG_DIR: u32 = 1015;
 pub const CMD_MONITOR_BASE: u32 = 1100;
 pub const CMD_PILL_ITEM_BASE: u32 = 1200; // 1200..1208 -> bit 0..8
 pub const CMD_PILL_ITEMS_RESET: u32 = 1210;
@@ -2058,7 +2059,10 @@ pub fn show_context_menu(
         }
 
         let _ = AppendMenuW(menu, MF_STRING, CMD_REDOCK as usize, w!("重新贴靠右下角"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG_DIR as usize, w!("打开程序与配置目录"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let ver_wide = to_wide_null(concat!("Gauge v", env!("CARGO_PKG_VERSION")));
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide_pcwstr(&ver_wide));
         let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, w!("退出"));
 
         let mut pt = windows::Win32::Foundation::POINT::default();

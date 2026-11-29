@@ -325,6 +325,7 @@ pub enum AgentFamily {
     Antigravity,
     ClaudeCode,
     Codex,
+    GrokBuild,
     GeminiCli,
 }
 
@@ -334,6 +335,7 @@ impl AgentFamily {
             AgentFamily::Antigravity => "antigravity",
             AgentFamily::ClaudeCode => "claude-code",
             AgentFamily::Codex => "codex",
+            AgentFamily::GrokBuild => "grok",
             AgentFamily::GeminiCli => "gemini-cli",
         }
     }
@@ -343,6 +345,7 @@ impl AgentFamily {
             AgentFamily::Antigravity => "AGY",
             AgentFamily::ClaudeCode => "Claude",
             AgentFamily::Codex => "Codex",
+            AgentFamily::GrokBuild => "Grok",
             AgentFamily::GeminiCli => "Gemini",
         }
     }
@@ -352,6 +355,7 @@ impl AgentFamily {
             AgentFamily::Antigravity => "Antigravity",
             AgentFamily::ClaudeCode => "Claude Code",
             AgentFamily::Codex => "Codex CLI",
+            AgentFamily::GrokBuild => "Grok Build",
             AgentFamily::GeminiCli => "Gemini CLI",
         }
     }
@@ -361,6 +365,7 @@ impl AgentFamily {
             AgentFamily::Antigravity => &["agy", "antigravity", "cli", "app", "ide"],
             AgentFamily::ClaudeCode => &["claude", "claude-code", "claudecode"],
             AgentFamily::Codex => &["codex", "codex-cli", "openai-codex"],
+            AgentFamily::GrokBuild => &["grok", "grok-build", "grokbuild", "xai"],
             AgentFamily::GeminiCli => &["gemini", "gemini-cli", "geminicli"],
         }
     }
@@ -371,6 +376,7 @@ impl AgentFamily {
             | "ide" => Some(AgentFamily::Antigravity),
             "claude" | "claude-code" | "claudecode" | "cc" => Some(AgentFamily::ClaudeCode),
             "codex" | "codex-cli" | "openai-codex" => Some(AgentFamily::Codex),
+            "grok" | "grok-build" | "grokbuild" | "xai" => Some(AgentFamily::GrokBuild),
             "gemini" | "gemini-cli" | "geminicli" => Some(AgentFamily::GeminiCli),
             _ => None,
         }
@@ -384,6 +390,7 @@ pub enum SourceKind {
     Ide,
     ClaudeCode,
     Codex,
+    GrokBuild,
     GeminiCli,
     Custom,
 }
@@ -396,6 +403,7 @@ impl SourceKind {
             SourceKind::Ide => "ide",
             SourceKind::ClaudeCode => "claude-code",
             SourceKind::Codex => "codex",
+            SourceKind::GrokBuild => "grok",
             SourceKind::GeminiCli => "gemini-cli",
             SourceKind::Custom => "custom",
         }
@@ -408,6 +416,7 @@ impl SourceKind {
             SourceKind::Ide => "IDE",
             SourceKind::ClaudeCode => "Claude",
             SourceKind::Codex => "Codex",
+            SourceKind::GrokBuild => "Grok",
             SourceKind::GeminiCli => "Gemini",
             SourceKind::Custom => "自定义",
         }
@@ -420,6 +429,7 @@ impl SourceKind {
             }
             SourceKind::ClaudeCode => AgentFamily::ClaudeCode,
             SourceKind::Codex => AgentFamily::Codex,
+            SourceKind::GrokBuild => AgentFamily::GrokBuild,
             SourceKind::GeminiCli => AgentFamily::GeminiCli,
         }
     }
@@ -435,6 +445,7 @@ impl SourceKind {
             "ide" | "antigravity-ide" | "agy-ide" => SourceKind::Ide,
             "claude-code" | "claude" | "claudecode" => SourceKind::ClaudeCode,
             "codex" | "codex-cli" | "openai-codex" => SourceKind::Codex,
+            "grok" | "grok-build" | "grokbuild" | "xai" => SourceKind::GrokBuild,
             "gemini-cli" | "gemini" | "geminicli" => SourceKind::GeminiCli,
             _ => SourceKind::Custom,
         }
@@ -456,6 +467,7 @@ impl SourceKind {
             "antigravity-ide" => return SourceKind::Ide,
             ".claude" | "claude" => return SourceKind::ClaudeCode,
             ".codex" | "codex" => return SourceKind::Codex,
+            ".grok" | "grok" | "grok-build" => return SourceKind::GrokBuild,
             "gemini-cli" => return SourceKind::GeminiCli,
             ".gemini" => {
                 if path.join("tmp").is_dir() && !path.join("brain").is_dir() {
@@ -482,7 +494,34 @@ impl SourceKind {
         if path.join("projects").is_dir() {
             return SourceKind::ClaudeCode;
         }
-        if path.join("sessions").is_dir() || path.join("archived_sessions").is_dir() {
+        if path.join("sessions").is_dir() {
+            // Distinguish Grok Build (`sessions/<percent-encoded-cwd>/<uuid>/usage.json`) from Codex (`sessions/YYYY/MM/DD`).
+            let looks_like_grok = std::fs::read_dir(path.join("sessions"))
+                .ok()
+                .map(|rd| {
+                    rd.flatten().any(|e| {
+                        let n = e.file_name();
+                        let s = n.to_string_lossy();
+                        s.contains('%')
+                            || (e.path().is_dir()
+                                && std::fs::read_dir(e.path())
+                                    .ok()
+                                    .map(|sub| {
+                                        sub.flatten().any(|c| {
+                                            c.path().join("usage.json").is_file()
+                                                || c.path().join("summary.json").is_file()
+                                        })
+                                    })
+                                    .unwrap_or(false))
+                    })
+                })
+                .unwrap_or(false);
+            if looks_like_grok {
+                return SourceKind::GrokBuild;
+            }
+            return SourceKind::Codex;
+        }
+        if path.join("archived_sessions").is_dir() {
             return SourceKind::Codex;
         }
         if path.join("tmp").is_dir() {

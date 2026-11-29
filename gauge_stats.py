@@ -44,7 +44,7 @@ DEFAULT_STATUSLINE_PATH = pathlib.Path(__file__).resolve().parent / "statusline_
 DEFAULT_ARCHIVE_PATH = pathlib.Path(__file__).resolve().parent / "archive.json"
 DEFAULT_BUDGET_PATH = pathlib.Path(__file__).resolve().parent / "budget.json"
 
-TIER1_AGENTS: tuple[str, ...] = ("antigravity", "claude", "codex", "gemini")
+TIER1_AGENTS: tuple[str, ...] = ("antigravity", "claude", "codex", "grok", "gemini")
 
 _AGENT_ALIASES: dict[str, str] = {
     "agy": "antigravity",
@@ -63,6 +63,11 @@ _AGENT_ALIASES: dict[str, str] = {
     "codex-cli": "codex",
     "codex_cli": "codex",
     "openai": "codex",
+    "grok": "grok",
+    "grok-build": "grok",
+    "grok_build": "grok",
+    "grokbuild": "grok",
+    "xai": "grok",
     "gemini": "gemini",
     "gemini-cli": "gemini",
     "gemini_cli": "gemini",
@@ -115,6 +120,8 @@ def _normalize_source_name(source: str) -> str:
         return "claude"
     if low in ("codex", "codex-cli", "codex_cli"):
         return "codex"
+    if low in ("grok", "grok-build", "grok_build", "grokbuild", "xai"):
+        return "grok"
     if low in ("gemini", "gemini-cli", "gemini_cli"):
         return "gemini"
     return "custom"
@@ -126,6 +133,8 @@ def source_to_agent_family(source: str) -> str:
         return "claude"
     if low in ("codex", "codex-cli", "codex_cli"):
         return "codex"
+    if low in ("grok", "grok-build", "grok_build", "grokbuild", "xai"):
+        return "grok"
     if low in ("gemini", "gemini-cli", "gemini_cli"):
         return "gemini"
     return "antigravity"
@@ -138,6 +147,7 @@ _SOURCE_BADGES: dict[str, str] = {
     "custom": "Custom",
     "claude": "Claude",
     "codex": "Codex",
+    "grok": "Grok",
     "gemini": "Gemini",
 }
 
@@ -148,6 +158,7 @@ _SOURCE_DISPLAY_LABELS: dict[str, str] = {
     "custom": "Antigravity Custom",
     "claude": "Claude Code",
     "codex": "Codex CLI",
+    "grok": "Grok Build",
     "gemini": "Gemini CLI",
 }
 
@@ -155,6 +166,7 @@ _AGENT_DISPLAY_LABELS: dict[str, str] = {
     "antigravity": "Antigravity",
     "claude": "Claude Code",
     "codex": "Codex CLI",
+    "grok": "Grok Build",
     "gemini": "Gemini CLI",
 }
 
@@ -188,7 +200,7 @@ def parse_agent_filter(raw_values: Sequence[str] | None) -> set[str] | None:
             mapped = _AGENT_ALIASES.get(key)
             if mapped is None:
                 raise ValueError(
-                    f"Unknown agent '{tok.strip()}'. Expected one of: agy, antigravity, claude, codex, gemini, all."
+                    f"Unknown agent '{tok.strip()}'. Expected one of: agy, antigravity, claude, codex, grok, gemini, all."
                 )
             selected.add(mapped)
     return selected or None
@@ -246,6 +258,15 @@ def discover_codex_dirs() -> list[pathlib.Path]:
     return [root] if (has_sessions or has_archived) else []
 
 
+def discover_grok_dirs() -> list[pathlib.Path]:
+    env_val = os.environ.get("GROK_HOME", "").strip()
+    root = pathlib.Path(env_val).expanduser() if env_val else (pathlib.Path.home() / ".grok")
+    if root.is_symlink():
+        return []
+    sessions = root / "sessions"
+    return [root] if (sessions.is_dir() and not sessions.is_symlink()) else []
+
+
 def discover_gemini_dirs() -> list[pathlib.Path]:
     env_val = os.environ.get("GEMINI_CLI_HOME", "").strip()
     if env_val:
@@ -273,6 +294,9 @@ def discover_default_sources(agents: set[str] | None = None) -> list[SourceSpec]
     if "codex" in allowed:
         for p in discover_codex_dirs():
             sources.append(SourceSpec("codex", p, "codex"))
+    if "grok" in allowed:
+        for p in discover_grok_dirs():
+            sources.append(SourceSpec("grok", p, "grok"))
     if "gemini" in allowed:
         for p in discover_gemini_dirs():
             sources.append(SourceSpec("gemini", p, "gemini"))
@@ -533,6 +557,29 @@ _BUILTIN_SPECS: tuple[tuple[str, tuple[str, ...], ModelRate, int | None, ModelRa
     ("gpt-4o", ("gpt-4o",), ModelRate(2.50, 1.25, 2.50, 10.00), None, None, None, None, ""),
     ("o3-mini", ("o3-mini", "o4-mini"), ModelRate(1.10, 0.55, 1.10, 4.40), None, None, None, None, ""),
     ("o3", ("o3",), ModelRate(2.00, 0.50, 2.00, 8.00), None, None, None, None, ""),
+    # xAI Grok models — ordered most-specific before shorter prefixes
+    (
+        "grok-4.7-build-fast",
+        ("grok-4-7-build-fast", "grok-4-7-fast"),
+        ModelRate(1.36, 0.34, 1.36, 4.08),
+        200_000,
+        ModelRate(2.04, 0.51, 2.04, 6.12),
+        None,
+        None,
+        ">200K 1.5x",
+    ),
+    (
+        "grok-4.7",
+        ("grok-4-7",),
+        ModelRate(2.00, 0.50, 2.00, 6.00),
+        200_000,
+        ModelRate(4.00, 1.00, 4.00, 12.00),
+        None,
+        None,
+        ">200K 2x",
+    ),
+    ("grok-4", ("grok-4-6", "grok-4-5", "grok-4"), ModelRate(3.00, 0.75, 3.00, 15.00), None, None, None, None, ""),
+    ("grok-code-fast-1", ("grok-code-fast",), ModelRate(0.20, 0.02, 0.20, 1.50), None, None, None, None, ""),
 )
 
 
@@ -3085,6 +3132,251 @@ def _parse_gemini_session_file(session_path: pathlib.Path) -> dict[str, Any]:
     }
 
 
+def _percent_decode_utf8(raw: str) -> str:
+    """Pure-Python %XX UTF-8 decoder (zero urllib import for strict AST network isolation)."""
+    if "%" not in raw:
+        return raw
+    b = raw.encode("utf-8", errors="surrogatepass")
+    out = bytearray()
+    i = 0
+    n = len(b)
+    while i < n:
+        if b[i] == 37 and i + 2 < n:
+            try:
+                out.append(int(b[i + 1 : i + 3], 16))
+                i += 3
+                continue
+            except ValueError:
+                pass
+        out.append(b[i])
+        i += 1
+    try:
+        return out.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+
+
+def _grok_int(obj: dict[str, Any], key: str) -> int:
+    val = obj.get(key)
+    if isinstance(val, bool):
+        return 0
+    if isinstance(val, int):
+        return val if val > 0 else 0
+    if isinstance(val, str):
+        try:
+            n = int(val.strip())
+            return n if n > 0 else 0
+        except ValueError:
+            return 0
+    return 0
+
+
+def _parse_grok_events_jsonl(events_path: pathlib.Path) -> tuple[dict[int, tuple[list[dt.datetime | None], list[list[str]]]], int]:
+    """Fast prefiltered scan of Grok Build events.jsonl for loop timestamps & tool_started names."""
+    by_turn: dict[int, tuple[list[dt.datetime | None], list[list[str]]]] = {}
+    skipped_lines = 0
+    cur_turn: int | None = None
+    intern = sys.intern
+    parse_utc = _parse_utc_timestamp_fast
+    with events_path.open("r", encoding="utf-8", errors="replace", buffering=65536) as fh:
+        for line in fh:
+            if (
+                '"turn_started"' not in line
+                and '"loop_started"' not in line
+                and '"tool_started"' not in line
+            ):
+                continue
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                ev = json.loads(s)
+            except json.JSONDecodeError:
+                skipped_lines += 1
+                continue
+            if not isinstance(ev, dict):
+                continue
+            etype = ev.get("type")
+            if etype == "turn_started":
+                cur_turn = _grok_int(ev, "turn_number")
+                by_turn.setdefault(cur_turn, ([], []))
+            elif etype == "loop_started":
+                if cur_turn is not None:
+                    ts_list, tools_list = by_turn.setdefault(cur_turn, ([], []))
+                    ts_list.append(parse_utc(ev.get("ts")))
+                    tools_list.append([])
+            elif etype == "tool_started":
+                tname = str(ev.get("tool_name") or "").strip()
+                if cur_turn is not None and tname:
+                    ts_list, tools_list = by_turn.setdefault(cur_turn, ([], []))
+                    if not tools_list:
+                        ts_list.append(parse_utc(ev.get("ts")))
+                        tools_list.append([])
+                    tools_list[-1].append(intern(tname))
+    return by_turn, skipped_lines
+
+
+def _parse_grok_session_files(
+    usage_path: pathlib.Path,
+    summary_data: dict[str, Any] | None,
+    events_path: pathlib.Path | None,
+    fallback_cid: str,
+    decoded_cwd: str,
+) -> dict[str, Any]:
+    """Strictly read-only parser for Grok Build usage.json + summary.json + optional events.jsonl."""
+    intern = sys.intern
+    parse_utc = _parse_utc_timestamp_fast
+    try:
+        with usage_path.open("r", encoding="utf-8", errors="replace") as fh:
+            raw = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return {"cid": fallback_cid, "title_hint": "", "workspace": decoded_cwd, "turns": [], "skipped_lines": 1}
+
+    if not isinstance(raw, dict):
+        return {"cid": fallback_cid, "title_hint": "", "workspace": decoded_cwd, "turns": [], "skipped_lines": 0}
+
+    s_info = summary_data.get("info") if isinstance(summary_data, dict) else None
+    sum_id = str(s_info.get("id") or "").strip() if isinstance(s_info, dict) else ""
+    sum_cwd = str(s_info.get("cwd") or "").strip() if isinstance(s_info, dict) else ""
+    sum_title = str(summary_data.get("session_summary") or "").strip() if isinstance(summary_data, dict) else ""
+    sum_model = str(summary_data.get("current_model_id") or "").strip() if isinstance(summary_data, dict) else ""
+
+    cid = str(raw.get("sessionId") or "").strip() or sum_id or fallback_cid
+    workspace = sum_cwd or decoded_cwd
+    session_obj = raw.get("session") if isinstance(raw.get("session"), dict) else None
+    fallback_model = (
+        sum_model
+        or (str(session_obj.get("primaryModelId") or "").strip() if session_obj else "")
+        or "unknown"
+    )
+    updated_ts = parse_utc(raw.get("updatedAt"))
+
+    events_by_turn: dict[int, tuple[list[dt.datetime | None], list[list[str]]]] = {}
+    skipped_lines = 0
+    if events_path is not None:
+        try:
+            events_by_turn, skipped_lines = _parse_grok_events_jsonl(events_path)
+        except OSError:
+            pass
+
+    turns: list[TurnRecord] = []
+    max_split = 2000
+
+    def _emit_entries(
+        entries: list[tuple[str, dict[str, Any]]],
+        turn_num: int,
+        ended_ts: dt.datetime | None,
+        trace: tuple[list[dt.datetime | None], list[list[str]]] | None,
+    ) -> bool:
+        emitted = False
+        for entry_idx, (model_str, mu) in enumerate(entries):
+            raw_in = _grok_int(mu, "inputTokens")
+            cr = _grok_int(mu, "cachedReadTokens")
+            cw = _grok_int(mu, "cacheCreationTokens")
+            out_tok = _grok_int(mu, "outputTokens")
+            reas = _grok_int(mu, "reasoningTokens")
+            new_in = max(0, raw_in - cr - cw)
+            if new_in + cr + cw + out_tok == 0:
+                continue
+            emitted = True
+            n_calls = max(1, min(_grok_int(mu, "modelCalls") or 1, max_split))
+            m_intern = intern(model_str) if model_str else "unknown"
+            attach_trace = entry_idx == 0 and trace is not None
+            base_step = turn_num * 1000 + entry_idx * 100
+
+            q_in, r_in = divmod(new_in, n_calls)
+            q_cr, r_cr = divmod(cr, n_calls)
+            q_cw, r_cw = divmod(cw, n_calls)
+            q_out, r_out = divmod(out_tok, n_calls)
+            q_reas, r_reas = divmod(reas, n_calls)
+
+            for idx in range(n_calls):
+                c_in = q_in + (1 if idx < r_in else 0)
+                c_cr = q_cr + (1 if idx < r_cr else 0)
+                c_cw = q_cw + (1 if idx < r_cw else 0)
+                c_out = q_out + (1 if idx < r_out else 0)
+                c_reas = q_reas + (1 if idx < r_reas else 0)
+                if c_in == 0 and c_cr == 0 and c_cw == 0 and c_out == 0:
+                    continue
+                ts = ended_ts
+                tool_names: tuple[str, ...] = ()
+                if attach_trace and trace is not None:
+                    ts_list, tools_list = trace
+                    if idx < len(ts_list) and ts_list[idx] is not None:
+                        ts = ts_list[idx]
+                    if idx + 1 < n_calls:
+                        if idx < len(tools_list) and tools_list[idx]:
+                            tool_names = tuple(tools_list[idx])
+                    elif idx < len(tools_list):
+                        merged: list[str] = []
+                        for extra in tools_list[idx:]:
+                            merged.extend(extra)
+                        if merged:
+                            tool_names = tuple(merged)
+                turns.append(
+                    TurnRecord(
+                        conversation_id=cid,
+                        step_index=base_step + idx,
+                        timestamp=ts,
+                        model=m_intern,
+                        step_type="GROK",
+                        status="DONE",
+                        input_tokens=c_in,
+                        cache_read_tokens=c_cr,
+                        cache_write_tokens=c_cw,
+                        output_tokens=c_out,
+                        tool_names=tool_names,
+                        thinking_chars=0,
+                        reasoning_tokens=c_reas,
+                        cost=_ZERO_COST,
+                    )
+                )
+        return emitted
+
+    emitted_any = False
+    raw_turns = raw.get("turns")
+    if isinstance(raw_turns, list):
+        for pos, ut in enumerate(raw_turns):
+            if not isinstance(ut, dict):
+                continue
+            turn_num = _grok_int(ut, "turnNumber") or (pos + 1)
+            ended_ts = parse_utc(ut.get("endedAt")) or updated_ts
+            trace = events_by_turn.get(max(0, turn_num - 1)) or events_by_turn.get(turn_num)
+            mu_map = ut.get("modelUsage")
+            if isinstance(mu_map, dict) and mu_map:
+                entries = [
+                    (str(k).strip() or fallback_model, v)
+                    for k, v in sorted(mu_map.items())
+                    if isinstance(v, dict)
+                ]
+            else:
+                m = str(ut.get("primaryModelId") or "").strip() or fallback_model
+                entries = [(m, ut)]
+            if _emit_entries(entries, turn_num, ended_ts, trace):
+                emitted_any = True
+
+    if not emitted_any and session_obj is not None:
+        mu_map = session_obj.get("modelUsage")
+        if isinstance(mu_map, dict) and mu_map:
+            entries = [
+                (str(k).strip() or fallback_model, v)
+                for k, v in sorted(mu_map.items())
+                if isinstance(v, dict)
+            ]
+        else:
+            m = str(session_obj.get("primaryModelId") or "").strip() or fallback_model
+            entries = [(m, session_obj)]
+        _emit_entries(entries, 1, updated_ts, None)
+
+    return {
+        "cid": cid,
+        "title_hint": _clean_single_line(sum_title, 140) if sum_title else "",
+        "workspace": workspace,
+        "turns": turns,
+        "skipped_lines": skipped_lines,
+    }
+
+
 def _read_companion_json(path: pathlib.Path | None) -> dict[str, Any] | None:
     if path is None or path.is_symlink() or not path.is_file():
         return None
@@ -5200,6 +5492,274 @@ class IncrementalScanner:
 
         return True, skipped_empty, skipped_lines, files_cached, files_reparsed
 
+    def _scan_grok_source(
+        self,
+        spec: SourceSpec,
+        tz: dt.tzinfo,
+        since: dt.date | None,
+        until: dt.date | None,
+        mtime_cutoff_ns: int | None,
+        model_needle: str | None,
+        session_needle: str | None,
+        sessions_by_key: dict[tuple[str, str], SessionInfo],
+        discovered_live_keys: set[tuple[str, str]],
+        seen_agent_keys: set[str],
+        grok_parent_meta: dict[str, tuple[str, str]],
+        warnings: list[str],
+        *,
+        retain_turns: bool = True,
+    ) -> tuple[bool, int, int, int, int]:
+        root = spec.root
+        if _lstat_dir(root) is None:
+            return False, 0, 0, 0, 0
+        sessions_dir = root / "sessions"
+        if _lstat_dir(sessions_dir) is None:
+            return False, 0, 0, 0, 0
+        try:
+            resolved_sessions = sessions_dir.resolve(strict=True)
+        except OSError:
+            return False, 0, 0, 0, 0
+        resolved_sessions_key = _get_final_root_key(resolved_sessions)
+
+        try:
+            with os.scandir(sessions_dir) as it:
+                cwd_entries = sorted(it, key=lambda e: e.name)
+        except OSError as exc:
+            warnings.append(f"Failed to list {sessions_dir}: {exc}")
+            return True, 0, 0, 0, 0
+
+        # Pass 1: discover session directories and subagents/<child>/meta.json links.
+        discovered_dirs: list[tuple[pathlib.Path, str, str]] = []
+        child_links: dict[str, tuple[str, str, str]] = {}  # child_id -> (parent_id, description, child_cwd)
+
+        for cwd_ent in cwd_entries:
+            try:
+                if cwd_ent.is_symlink() or not cwd_ent.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            cwd_dir = pathlib.Path(cwd_ent.path)
+            if not _is_within_dir(
+                cwd_dir, sessions_dir, resolved_root=resolved_sessions, resolved_root_key=resolved_sessions_key
+            ):
+                continue
+            decoded_cwd = _percent_decode_utf8(cwd_ent.name)
+            try:
+                with os.scandir(cwd_dir) as it:
+                    sess_entries = sorted(it, key=lambda e: e.name)
+            except OSError:
+                continue
+            for sess_ent in sess_entries:
+                try:
+                    if sess_ent.is_symlink() or not sess_ent.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                sdir = pathlib.Path(sess_ent.path)
+                if not _is_within_dir(
+                    sdir, sessions_dir, resolved_root=resolved_sessions, resolved_root_key=resolved_sessions_key
+                ):
+                    continue
+                discovered_dirs.append((sdir, sess_ent.name, decoded_cwd))
+
+                sub_root = sdir / "subagents"
+                if _lstat_dir(sub_root) is not None and _is_within_dir(
+                    sub_root, sessions_dir, resolved_root=resolved_sessions, resolved_root_key=resolved_sessions_key
+                ):
+                    try:
+                        with os.scandir(sub_root) as sub_it:
+                            for ch_ent in sub_it:
+                                try:
+                                    if ch_ent.is_symlink() or not ch_ent.is_dir(follow_symlinks=False):
+                                        continue
+                                except OSError:
+                                    continue
+                                mpath = pathlib.Path(ch_ent.path) / "meta.json"
+                                if not _is_within_dir(
+                                    mpath,
+                                    sessions_dir,
+                                    resolved_root=resolved_sessions,
+                                    resolved_root_key=resolved_sessions_key,
+                                ):
+                                    continue
+                                mtxt = _safe_read_text(mpath, sessions_dir, resolved_root=resolved_sessions)
+                                if not mtxt:
+                                    continue
+                                try:
+                                    mobj = json.loads(mtxt)
+                                except json.JSONDecodeError:
+                                    continue
+                                if not isinstance(mobj, dict):
+                                    continue
+                                pid = str(mobj.get("parent_session_id") or "").strip() or sess_ent.name
+                                ch_id = (
+                                    str(mobj.get("child_session_id") or "").strip()
+                                    or str(mobj.get("subagent_id") or "").strip()
+                                    or ch_ent.name
+                                )
+                                desc = _clean_single_line(str(mobj.get("description") or ""), 140)
+                                ccwd = str(mobj.get("child_cwd") or "").strip()
+                                if pid and ch_id and pid != ch_id:
+                                    child_links[ch_id] = (pid, desc, ccwd)
+                    except OSError:
+                        pass
+
+        skipped_empty = 0
+        skipped_lines = 0
+        files_cached = 0
+        files_reparsed = 0
+        mutate_turns = not self.use_cache
+
+        for sdir, dir_name, decoded_cwd in discovered_dirs:
+            summary_path = sdir / "summary.json"
+            summary_data: dict[str, Any] | None = None
+            if _is_within_dir(
+                summary_path, sessions_dir, resolved_root=resolved_sessions, resolved_root_key=resolved_sessions_key
+            ):
+                stxt = _safe_read_text(summary_path, sessions_dir, resolved_root=resolved_sessions)
+                if stxt:
+                    try:
+                        sobj = json.loads(stxt)
+                        if isinstance(sobj, dict):
+                            summary_data = sobj
+                            s_info = sobj.get("info") if isinstance(sobj.get("info"), dict) else {}
+                            s_cid = str(s_info.get("id") or "").strip() or dir_name
+                            s_title = _clean_single_line(str(sobj.get("session_summary") or ""), 140)
+                            s_cwd = str(s_info.get("cwd") or "").strip() or decoded_cwd
+                            if s_title or s_cwd:
+                                grok_parent_meta.setdefault(s_cid, (s_title, s_cwd))
+                    except json.JSONDecodeError:
+                        pass
+
+            usage_path = sdir / "usage.json"
+            try:
+                if usage_path.is_symlink() or not usage_path.is_file():
+                    skipped_empty += 1
+                    continue
+                ust = usage_path.stat(follow_symlinks=False)
+            except OSError:
+                skipped_empty += 1
+                continue
+            if not _is_within_dir(
+                usage_path, sessions_dir, resolved_root=resolved_sessions, resolved_root_key=resolved_sessions_key
+            ):
+                continue
+
+            cache_key = f"grok:{usage_path}"
+            seen_agent_keys.add(cache_key)
+            mtime_ns, size = ust.st_mtime_ns, ust.st_size
+
+            if mtime_cutoff_ns is not None and mtime_ns < mtime_cutoff_ns:
+                if size > 0:
+                    discovered_live_keys.add(("grok", dir_name))
+                skipped_empty += 1
+                continue
+
+            events_path: pathlib.Path | None = sdir / "events.jsonl"
+            try:
+                if (
+                    events_path.is_symlink()
+                    or not events_path.is_file()
+                    or not _is_within_dir(
+                        events_path,
+                        sessions_dir,
+                        resolved_root=resolved_sessions,
+                        resolved_root_key=resolved_sessions_key,
+                    )
+                ):
+                    events_path = None
+                else:
+                    est = events_path.stat(follow_symlinks=False)
+                    mtime_ns = max(mtime_ns, est.st_mtime_ns)
+                    size += est.st_size
+            except OSError:
+                events_path = None
+
+            cached = self._agent_file_cache.get(cache_key) if self.use_cache else None
+            if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+                parsed = cached[2]
+                files_cached += 1
+            else:
+                parsed = _parse_grok_session_files(
+                    usage_path, summary_data, events_path, dir_name, decoded_cwd
+                )
+                if self.use_cache:
+                    self._agent_file_cache[cache_key] = (mtime_ns, size, parsed)
+                files_reparsed += 1
+
+            skipped_lines += int(parsed.get("skipped_lines", 0))
+            cid = str(parsed["cid"])
+            if parsed["turns"]:
+                discovered_live_keys.add(("grok", cid))
+
+            link = child_links.get(cid)
+            is_subagent = link is not None
+            parent_id = link[0] if link is not None else None
+            title = (
+                str(parsed.get("title_hint") or "")
+                or (link[1] if link is not None else "")
+                or ("(subagent)" if is_subagent else "(untitled)")
+            )
+            workspace = (
+                str(parsed.get("workspace") or "")
+                or (link[2] if link is not None else "")
+                or "(unknown)"
+            )
+            if title not in ("(subagent)", "(untitled)") or workspace != "(unknown)":
+                grok_parent_meta[cid] = (title if title not in ("(subagent)", "(untitled)") else "", workspace if workspace != "(unknown)" else "")
+
+            if session_needle and not cid.lower().startswith(session_needle):
+                continue
+
+            if retain_turns:
+                filtered_turns = self._filter_and_price_turns(
+                    parsed["turns"], tz, since, until, model_needle, mutate_in_place=mutate_turns
+                )
+                if not filtered_turns:
+                    skipped_empty += 1
+                    continue
+                session = SessionInfo(
+                    conversation_id=cid,
+                    title=title,
+                    workspace=workspace,
+                    transcript_path=str(usage_path),
+                    source="grok",
+                    is_subagent=is_subagent,
+                    parent_id=parent_id,
+                )
+                for t in filtered_turns:
+                    session.add_turn(t)
+            else:
+                folded_tuple = self._filter_and_fold_turns(
+                    parsed["turns"], tz, since, until, model_needle
+                )
+                if folded_tuple is None:
+                    skipped_empty += 1
+                    continue
+                counts, models, first_time, last_time, digest = folded_tuple
+                session = SessionInfo(
+                    conversation_id=cid,
+                    title=title,
+                    workspace=workspace,
+                    transcript_path=str(usage_path),
+                    source="grok",
+                    is_subagent=is_subagent,
+                    parent_id=parent_id,
+                    turns=[],
+                    counts=counts,
+                    models=models,
+                    first_time=first_time,
+                    last_time=last_time,
+                    _digest=digest,
+                )
+
+            skey = ("grok", cid)
+            prev = sessions_by_key.get(skey)
+            if prev is None or session.counts.calls > prev.counts.calls:
+                sessions_by_key[skey] = session
+
+        return True, skipped_empty, skipped_lines, files_cached, files_reparsed
+
     def scan(
         self,
         tz: dt.tzinfo,
@@ -5232,6 +5792,7 @@ class IncrementalScanner:
         seen_agent_keys: set[str] = set()
         claude_parent_meta: dict[str, tuple[str, str]] = {}
         codex_parent_meta: dict[str, tuple[str, str]] = {}
+        grok_parent_meta: dict[str, tuple[str, str]] = {}
         pruned_claude_parents: dict[str, tuple[pathlib.Path, pathlib.Path, pathlib.Path]] = {}
         pruned_codex_parents: dict[str, tuple[pathlib.Path, pathlib.Path, pathlib.Path]] = {}
         ann_indices: dict[str, tuple[dict[str, os.DirEntry[str]], pathlib.Path]] = {}
@@ -5272,6 +5833,13 @@ class IncrementalScanner:
                     spec, tz, since, until, mtime_cutoff_ns, model_needle, session_needle,
                     sessions_by_key, discovered_live_keys, seen_agent_keys,
                     codex_parent_meta, pruned_codex_parents, warnings,
+                    retain_turns=retain_turns,
+                )
+            elif spec.kind == "grok":
+                found, se, sl, fc, fr = self._scan_grok_source(
+                    spec, tz, since, until, mtime_cutoff_ns, model_needle, session_needle,
+                    sessions_by_key, discovered_live_keys, seen_agent_keys,
+                    grok_parent_meta, warnings,
                     retain_turns=retain_turns,
                 )
             elif spec.kind == "gemini":
@@ -5353,6 +5921,8 @@ class IncrementalScanner:
                                     codex_parent_meta[pid] = resolved
                                 except OSError:
                                     pass
+                    elif fam == "grok":
+                        resolved = grok_parent_meta.get(pid)
                 if resolved is not None:
                     ptitle, pws = resolved
                     if ptitle:
@@ -5824,7 +6394,7 @@ def _alpha_label(idx: int) -> str:
 
 
 _WARN_PATH_TAIL_RE = re.compile(
-    r"((?:<redacted>|~/\.(?:claude|config/claude|codex|gemini/(?:antigravity-cli|antigravity-ide|antigravity|tmp))))[/\\][^\s:]+"
+    r"((?:<redacted>|~/\.(?:claude|config/claude|codex|grok|gemini/(?:antigravity-cli|antigravity-ide|antigravity|tmp))))[/\\][^\s:]+"
 )
 
 
@@ -5834,7 +6404,7 @@ def _redact_data_dir(path: pathlib.Path) -> str:
     for suffix in ("antigravity-cli", "antigravity", "antigravity-ide", "tmp"):
         if lower == f".gemini/{suffix}" or lower.endswith(f"/.gemini/{suffix}"):
             return f"~/.gemini/{suffix}"
-    for suffix in (".config/claude", ".claude", ".codex"):
+    for suffix in (".config/claude", ".claude", ".codex", ".grok"):
         if lower == suffix or lower.endswith(f"/{suffix}"):
             return f"~/{suffix}"
     return "<redacted>"

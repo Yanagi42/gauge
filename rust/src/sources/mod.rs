@@ -10,6 +10,7 @@ pub mod antigravity;
 pub mod claude_code;
 pub mod codex;
 pub mod gemini_cli;
+pub mod grok_build;
 
 use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone, Utc};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -1475,7 +1476,20 @@ pub fn discover_default_sources(filter: &SourceDiscoveryFilter) -> Vec<(SourceKi
         }
     }
 
-    // 4. Gemini CLI ($GEMINI_CLI_HOME checking <root>/tmp and <root>/.gemini/tmp, else ~/.gemini)
+    // 4. xAI Grok Build ($GROK_HOME, else ~/.grok; pure-text usage.json/summary.json/events.jsonl only, never SQLite)
+    if filter.allows(AgentFamily::GrokBuild) {
+        let grok_root = std::env::var_os("GROK_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".grok")));
+        if let Some(dir) = grok_root {
+            if non_symlink_dir(&dir) && non_symlink_dir(&dir.join("sessions")) {
+                push_unique_source(&mut out, SourceKind::GrokBuild, dir);
+            }
+        }
+    }
+
+    // 5. Gemini CLI ($GEMINI_CLI_HOME checking <root>/tmp and <root>/.gemini/tmp, else ~/.gemini; enterprise/API-key/legacy compat)
     if filter.allows(AgentFamily::GeminiCli) {
         let mut candidates = Vec::new();
         if let Some(raw) = std::env::var_os("GEMINI_CLI_HOME").filter(|s| !s.is_empty()) {
@@ -1520,6 +1534,7 @@ pub fn build_adapter(kind: SourceKind, root: PathBuf) -> Box<dyn SourceAdapter> 
         }
         SourceKind::ClaudeCode => Box::new(claude_code::ClaudeCodeAdapter::new(root)),
         SourceKind::Codex => Box::new(codex::CodexAdapter::new(root)),
+        SourceKind::GrokBuild => Box::new(grok_build::GrokBuildAdapter::new(root)),
         SourceKind::GeminiCli => Box::new(gemini_cli::GeminiCliAdapter::new(root)),
     }
 }

@@ -193,7 +193,8 @@ fn family_slot(f: AgentFamily) -> usize {
         AgentFamily::Antigravity => 0,
         AgentFamily::ClaudeCode => 1,
         AgentFamily::Codex => 2,
-        AgentFamily::GeminiCli => 3,
+        AgentFamily::GrokBuild => 3,
+        AgentFamily::GeminiCli => 4,
     }
 }
 
@@ -203,6 +204,7 @@ fn slot_family(idx: usize) -> AgentFamily {
         0 => AgentFamily::Antigravity,
         1 => AgentFamily::ClaudeCode,
         2 => AgentFamily::Codex,
+        3 => AgentFamily::GrokBuild,
         _ => AgentFamily::GeminiCli,
     }
 }
@@ -211,7 +213,7 @@ fn slot_family(idx: usize) -> AgentFamily {
 /// lookups & in-place updates without cloning `conversation_id` strings on every scan.
 #[derive(Default)]
 struct LiveSigMap {
-    by_family: [HashMap<String, LiveArchiveSig>; 4],
+    by_family: [HashMap<String, LiveArchiveSig>; 5],
 }
 
 impl LiveSigMap {

@@ -332,7 +332,7 @@ pub fn redact_data_dir(path: &Path) -> String {
             return format!("~/.gemini/{suffix}");
         }
     }
-    for suffix in [".config/claude", ".claude", ".codex"] {
+    for suffix in [".config/claude", ".claude", ".codex", ".grok"] {
         if lower == suffix || lower.ends_with(&format!("/{suffix}")) {
             return format!("~/{suffix}");
         }
@@ -343,7 +343,7 @@ pub fn redact_data_dir(path: &Path) -> String {
 /// Returns the quiet monochrome badge text (without brackets) for a session's `SourceKind`.
 /// When `has_non_antigravity` is `false`, preserves legacy behavior (`Cli` has no prefix;
 /// `App` / `IDE` / `自定义` stay unchanged). When non-AGY agents exist, labels all sources
-/// uniformly as `AGY` / `App` / `IDE` / `Claude` / `Codex` / `Gemini`.
+/// uniformly as `AGY` / `App` / `IDE` / `Claude` / `Codex` / `Grok` / `Gemini`.
 pub fn format_source_tag(source: SourceKind, has_non_antigravity: bool) -> Option<&'static str> {
     match source {
         SourceKind::Cli => has_non_antigravity.then_some("AGY"),
@@ -351,6 +351,7 @@ pub fn format_source_tag(source: SourceKind, has_non_antigravity: bool) -> Optio
         SourceKind::Ide => Some("IDE"),
         SourceKind::ClaudeCode => Some("Claude"),
         SourceKind::Codex => Some("Codex"),
+        SourceKind::GrokBuild => Some("Grok"),
         SourceKind::GeminiCli => Some("Gemini"),
         SourceKind::Custom => Some(if has_non_antigravity { "AGY" } else { "自定义" }),
     }
@@ -10337,6 +10338,7 @@ mod tests {
         assert_eq!(format_source_tag(SourceKind::Ide, true), Some("IDE"));
         assert_eq!(format_source_tag(SourceKind::ClaudeCode, true), Some("Claude"));
         assert_eq!(format_source_tag(SourceKind::Codex, true), Some("Codex"));
+        assert_eq!(format_source_tag(SourceKind::GrokBuild, true), Some("Grok"));
         assert_eq!(format_source_tag(SourceKind::GeminiCli, true), Some("Gemini"));
     }
 
@@ -10348,6 +10350,8 @@ mod tests {
         assert_eq!(redact_data_dir(Path::new("/home/alice/.config/claude/")), "~/.config/claude");
         assert_eq!(redact_data_dir(Path::new(r"C:\Users\alice\.codex")), "~/.codex");
         assert_eq!(redact_data_dir(Path::new("/Users/alice/.codex/")), "~/.codex");
+        assert_eq!(redact_data_dir(Path::new(r"C:\Users\alice\.grok")), "~/.grok");
+        assert_eq!(redact_data_dir(Path::new("/home/alice/.grok/")), "~/.grok");
         assert_eq!(redact_data_dir(Path::new(r"C:\Users\alice\.gemini\tmp")), "~/.gemini/tmp");
         assert_eq!(redact_data_dir(Path::new("/home/alice/.gemini/tmp/")), "~/.gemini/tmp");
         assert_eq!(

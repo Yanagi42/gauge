@@ -3185,5 +3185,149 @@ class GaugeStatsTests(unittest.TestCase):
                         self.fail(f"{filename}: use Path.open('r', ...) instead of bare open()")
 
 
+    def test_grok_build_parser_events_subagents_pricing_and_redaction(self) -> None:
+        tz_utc = dt.timezone.utc
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            grok_root = root / ".grok"
+            cwd_dir = grok_root / "sessions" / "C%3A%5CUsers%5Calice%5Cdemo-grok"
+            parent_id = "01a18dab-fdcd-7c82-9f8d-ac7940327fda"
+            child_id = "01a18ddc-536d-7b60-b052-2999d8145702"
+            pdir = cwd_dir / parent_id
+            cdir = cwd_dir / child_id
+            mdir = pdir / "subagents" / child_id
+            mdir.mkdir(parents=True)
+            cdir.mkdir(parents=True)
+
+            # SQLite, auth, and noisy stream files must be ignored safely
+            (grok_root / "sessions" / "session_search.sqlite").write_bytes(b"SQLite format 3\0")
+            (grok_root / "auth.json").write_text('{"token":"secret"}', encoding="utf-8")
+            (pdir / "updates.jsonl").write_text("not-json-stream\n", encoding="utf-8")
+
+            (pdir / "summary.json").write_text(
+                json.dumps({
+                    "info": {"id": parent_id, "cwd": r"C:\Users\alice\demo-grok"},
+                    "session_summary": "Grok Build release audit",
+                    "current_model_id": "grok-4.7-build-fast",
+                }),
+                encoding="utf-8",
+            )
+            (pdir / "usage.json").write_text(
+                json.dumps({
+                    "sessionId": parent_id,
+                    "updatedAt": "2026-10-30T17:30:15.531Z",
+                    "turns": [
+                        {
+                            "turnNumber": 1,
+                            "endedAt": "2026-10-30T17:30:15.531Z",
+                            "inputTokens": 78379,
+                            "outputTokens": 1743,
+                            "cachedReadTokens": 54656,
+                            "cacheCreationTokens": 0,
+                            "reasoningTokens": 1031,
+                            "totalTokens": 80122,
+                            "modelCalls": 3,
+                            "primaryModelId": "grok-4.7-build-fast",
+                            "modelUsage": {
+                                "grok-4.7-build-fast": {
+                                    "inputTokens": 78379,
+                                    "outputTokens": 1743,
+                                    "cachedReadTokens": 54656,
+                                    "cacheCreationTokens": 0,
+                                    "reasoningTokens": 1031,
+                                    "totalTokens": 80122,
+                                    "modelCalls": 3,
+                                }
+                            },
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            (pdir / "events.jsonl").write_text(
+                "\n".join([
+                    '{"ts":"2026-10-30T17:29:49.527Z","type":"turn_started","turn_number":0}',
+                    '{"ts":"2026-10-30T17:29:49.579Z","type":"loop_started","loop_index":0}',
+                    '{"ts":"2026-10-30T17:29:50.000Z","type":"phase_changed","phase":"waiting_for_model"}',
+                    '{"ts":"2026-10-30T17:29:52.548Z","type":"tool_started","tool_name":"read_file"}',
+                    '{"ts":"2026-10-30T17:29:53.787Z","type":"loop_started","loop_index":1}',
+                    '{"ts":"2026-10-30T17:29:57.315Z","type":"tool_started","tool_name":"write"}',
+                    '{"ts":"2026-10-30T17:30:13.173Z","type":"loop_started","loop_index":2}',
+                    '{"ts":"2026-10-30T17:30:15.429Z","type":"turn_ended","outcome":"completed"}',
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            (mdir / "meta.json").write_text(
+                json.dumps({
+                    "parent_session_id": parent_id,
+                    "child_session_id": child_id,
+                    "description": "Inspect lockfile",
+                }),
+                encoding="utf-8",
+            )
+            (cdir / "usage.json").write_text(
+                json.dumps({
+                    "sessionId": child_id,
+                    "updatedAt": "2026-10-30T17:30:10.000Z",
+                    "turns": [
+                        {
+                            "turnNumber": 1,
+                            "endedAt": "2026-10-30T17:30:10.000Z",
+                            "inputTokens": 260000,
+                            "outputTokens": 1000,
+                            "cachedReadTokens": 200000,
+                            "cacheCreationTokens": 0,
+                            "reasoningTokens": 400,
+                            "modelCalls": 1,
+                            "primaryModelId": "grok-4.7-build-fast",
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+            spec = mod.SourceSpec("grok", grok_root, "grok")
+            rep_full = mod.scan_usage(
+                root / "empty-agy", tz_utc, pricing_path=None, sources=[spec], retain_turns=True
+            )
+            rep_fold = mod.scan_usage(
+                root / "empty-agy", tz_utc, pricing_path=None, sources=[spec], retain_turns=False
+            )
+            self.assertEqual(len(rep_full.sessions), 2)
+            full_tok = sum(s.counts.total_tokens for s in rep_full.sessions)
+            fold_tok = sum(s.counts.total_tokens for s in rep_fold.sessions)
+            full_usd = sum(s.counts.cost.total_usd for s in rep_full.sessions)
+            fold_usd = sum(s.counts.cost.total_usd for s in rep_fold.sessions)
+            self.assertEqual(full_tok, fold_tok)
+            self.assertAlmostEqual(full_usd, fold_usd, places=8)
+
+            by_id = {s.conversation_id: s for s in rep_full.sessions}
+            parent = by_id[parent_id]
+            child = by_id[child_id]
+            self.assertEqual(parent.source, "grok")
+            self.assertEqual(parent.agent_family, "grok")
+            self.assertEqual(parent.title, "Grok Build release audit")
+            self.assertEqual(parent.workspace, r"C:\Users\alice\demo-grok")
+            self.assertEqual(parent.counts.calls, 3)
+            self.assertEqual(parent.counts.input_tokens, 78379 - 54656)
+            self.assertEqual(parent.counts.cache_read_tokens, 54656)
+            self.assertEqual(parent.counts.output_tokens, 1743)
+            self.assertEqual(parent.tool_counts().get("read_file"), 1)
+            self.assertEqual(parent.tool_counts().get("write"), 1)
+
+            self.assertTrue(child.is_subagent)
+            self.assertEqual(child.parent_id, parent_id)
+            self.assertEqual(child.parent_title, "Grok Build release audit")
+            self.assertEqual(child.title, "Inspect lockfile")
+            self.assertEqual(child.workspace, r"C:\Users\alice\demo-grok")
+            # Long context (>200K) on grok-4.7-build-fast uses 1.5x tier ($2.04 / $0.51 / $6.12)
+            expected_child_usd = (60000 * 2.04 + 200000 * 0.51 + 1000 * 6.12) / 1_000_000.0
+            self.assertAlmostEqual(child.counts.cost.total_usd, expected_child_usd, places=8)
+
+            # Redaction & agent aliases
+            self.assertEqual(mod._redact_data_dir(pathlib.Path(r"C:\Users\alice\.grok")), "~/.grok")
+            self.assertEqual(mod.parse_agent_filter(["grok-build,xai"]), {"grok"})
+
+
 if __name__ == "__main__":
     unittest.main()

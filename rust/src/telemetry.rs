@@ -303,16 +303,22 @@ fn load_user_prefs_from(subkey: PCWSTR) -> UserPrefs {
     p
 }
 
-pub fn load_user_prefs() -> UserPrefs {
+/// Loads user preferences and reports whether this is a first-ever launch (no existing
+/// `HKCU\Software\Gauge` or legacy registry key).
+pub fn load_user_prefs_with_first_run() -> (UserPrefs, bool) {
     if reg_subkey_exists(REG_SUBKEY) {
-        return load_user_prefs_from(REG_SUBKEY);
+        return (load_user_prefs_from(REG_SUBKEY), false);
     }
     if reg_subkey_exists(LEGACY_REG_SUBKEY) {
         let p = load_user_prefs_from(LEGACY_REG_SUBKEY);
         save_user_prefs(&p);
-        return p;
+        return (p, false);
     }
-    UserPrefs::default()
+    (UserPrefs::default(), true)
+}
+
+pub fn load_user_prefs() -> UserPrefs {
+    load_user_prefs_with_first_run().0
 }
 
 pub fn save_user_prefs(p: &UserPrefs) {
@@ -1104,6 +1110,10 @@ fn u16_has_rejected_dir_segment(units: &[u16]) -> bool {
             || u16_eq_ascii_icase(seg, b"scratch")
             || u16_eq_ascii_icase(seg, b"tasks")
             || u16_eq_ascii_icase(seg, b"conversations")
+            || u16_eq_ascii_icase(seg, b"assets")
+            || u16_eq_ascii_icase(seg, b"images")
+            || u16_eq_ascii_icase(seg, b"recap_requests")
+            || u16_eq_ascii_icase(seg, b"terminal")
         {
             return true;
         }
@@ -1172,6 +1182,16 @@ pub fn is_watched_rel_path_relevant_u16(rel_units: &[u16], subtree: bool) -> boo
     for bad_name in [
         b"archive.json".as_slice(),
         b"history.jsonl",
+        b"prompt_history.jsonl",
+        b"updates.jsonl",
+        b"chat_history.jsonl",
+        b"rewind_points.jsonl",
+        b"resources_state.json",
+        b"signals.json",
+        b"announcement_state.json",
+        b"tool_definitions.json",
+        b"prompt_context.json",
+        b"models_cache.json",
         b"auth.json",
         b"oauth_creds.json",
         b"google_accounts.json",
@@ -3028,8 +3048,16 @@ mod tests {
         assert!(matches(r"proj\chats\session-01.json", true));
         assert!(matches(r"proj\.project_root", true));
         assert!(matches(r"项目中文\subagents\agent-01.jsonl", true));
+        assert!(matches(r"C%3A%5CUsers%5Calice\01a1\usage.json", true));
+        assert!(matches(r"C%3A%5CUsers%5Calice\01a1\summary.json", true));
+        assert!(matches(r"C%3A%5CUsers%5Calice\01a1\events.jsonl", true));
+        assert!(matches(r"C%3A%5CUsers%5Calice\01a1\subagents\01a2\meta.json", true));
 
         // Agent log subtree: noisy steps, scratch, tasks, temp, media, markdown, archive & sqlite MUST be rejected
+        assert!(!matches(r"C%3A%5CUsers%5Calice\01a1\updates.jsonl", true));
+        assert!(!matches(r"C%3A%5CUsers%5Calice\01a1\chat_history.jsonl", true));
+        assert!(!matches(r"C%3A%5CUsers%5Calice\01a1\assets\blob.json", true));
+        assert!(!matches(r"session_search.sqlite", true));
         assert!(!matches(r"abc-123\.system_generated\steps\12\output.txt", true));
         assert!(!matches(r"abc-123\.system_generated\steps\12\step.json", true));
         assert!(!matches(r"abc-123\.system_generated\tasks\task-42.log", true));

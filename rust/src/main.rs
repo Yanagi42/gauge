@@ -72,6 +72,7 @@ const WM_APP_SYNC_META: u32 = WM_APP_TRAY + 1;
 const WM_APP_FILES_CHANGED: u32 = WM_APP_TRAY + 2;
 const WM_APP_DASH_STATE: u32 = WM_APP_TRAY + 4;
 const WM_APP_OPEN_SESSIONS_TAB: u32 = WM_APP_TRAY + 5;
+const WM_APP_ACTIVATE_INSTANCE: u32 = WM_APP_TRAY + 6;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RES_ICON_NORMAL: u16 = 1;
 const RES_ICON_WARN: u16 = 2;
@@ -116,14 +117,14 @@ use dashboard::{
     OverviewTopMode, Tab, TelemetryRepaintMode, WeeklyMode,
 };
 use pill::{
-    show_context_menu, PillRenderer, QuickSessionMenuItem, CMD_MONITOR_BASE, CMD_OPEN_DETAIL,
-    CMD_OPEN_SESSIONS_TAB, CMD_PILL_ITEMS_RESET, CMD_PILL_ITEM_BASE, CMD_QUICK_RESUME_BASE,
-    CMD_QUIT, CMD_REDOCK, CMD_REFRESH, CMD_TERMINAL_NAMED_PROFILE_BASE, CMD_TERMINAL_OPEN_CONFIG,
-    CMD_TERMINAL_PRESET_BASE, CMD_TERMINAL_TOGGLE_KEEP_OPEN, CMD_TERMINAL_TOGGLE_NEW_WIN,
-    CMD_TERMINAL_WT_PROFILE_AUTO, CMD_TERMINAL_WT_PROFILE_BASE, CMD_TOGGLE_AUTOSTART,
-    CMD_TOGGLE_HIDE_FULLSCREEN, CMD_TOGGLE_HUMAN, CMD_TOGGLE_LIGHT, CMD_TOGGLE_NOTIFICATIONS,
-    CMD_TOGGLE_PILL_VISIBLE, CMD_TOGGLE_PRIVACY, CMD_TOGGLE_TOPMOST, CMD_TOGGLE_TRAY_HOVER,
-    MAX_TERMINAL_MENU_PROFILES,
+    show_context_menu, PillRenderer, QuickSessionMenuItem, CMD_MONITOR_BASE, CMD_OPEN_CONFIG_DIR,
+    CMD_OPEN_DETAIL, CMD_OPEN_SESSIONS_TAB, CMD_PILL_ITEMS_RESET, CMD_PILL_ITEM_BASE,
+    CMD_QUICK_RESUME_BASE, CMD_QUIT, CMD_REDOCK, CMD_REFRESH, CMD_TERMINAL_NAMED_PROFILE_BASE,
+    CMD_TERMINAL_OPEN_CONFIG, CMD_TERMINAL_PRESET_BASE, CMD_TERMINAL_TOGGLE_KEEP_OPEN,
+    CMD_TERMINAL_TOGGLE_NEW_WIN, CMD_TERMINAL_WT_PROFILE_AUTO, CMD_TERMINAL_WT_PROFILE_BASE,
+    CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_HIDE_FULLSCREEN, CMD_TOGGLE_HUMAN, CMD_TOGGLE_LIGHT,
+    CMD_TOGGLE_NOTIFICATIONS, CMD_TOGGLE_PILL_VISIBLE, CMD_TOGGLE_PRIVACY, CMD_TOGGLE_TOPMOST,
+    CMD_TOGGLE_TRAY_HOVER, MAX_TERMINAL_MENU_PROFILES,
 };
 use pricing::ModelRate;
 use stats::{DateScope, IncrementalScanner, ScanDelta, ScanHints, ScanSnapshot};
@@ -132,7 +133,8 @@ use telemetry::{
     clamp_pos_to_work_area, compact_heap_and_trim_working_set, copy_text_to_clipboard,
     dpi_for_point, enable_dpi_awareness, get_work_area, guard_topmost_windowpos,
     inspect_pill_topmost_health, invalidate_monitors_cache, is_autostart_enabled,
-    is_cursor_in_tray_hover_zone, load_user_prefs, monitor_index_for_point,
+    is_cursor_in_tray_hover_zone, load_user_prefs, load_user_prefs_with_first_run,
+    monitor_index_for_point,
     parse_console_display_state, prompt_save_file, read_self_private_mb, read_self_working_set_mb,
     register_session_notifications, register_taskbar_created_msg, save_user_prefs,
     set_autostart_enabled, set_coalesced_timer, set_self_tray_icon_taskbar_promoted, to_wide_null,
@@ -3994,6 +3996,14 @@ fn handle_pill_or_tray_context_menu(hwnd: HWND) {
                         handled_topmost = true;
                     }
                 }
+                CMD_OPEN_CONFIG_DIR => {
+                    let dir_str = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|d| d.to_string_lossy().into_owned()));
+                    if let Some(dir) = dir_str {
+                        let _ = launcher::open_workspace_folder(hwnd, &dir);
+                    }
+                }
                 CMD_QUIT => {
                     with_app(|app| {
                         app.scanner.flush_archive();
@@ -4344,6 +4354,14 @@ unsafe extern "system" fn pill_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     app.sync_timers();
                 }
             });
+            LRESULT(0)
+        }
+        WM_APP_ACTIVATE_INSTANCE => {
+            if wparam.0 != 0 {
+                open_dashboard_to_sessions_tab_safe();
+            } else {
+                open_or_focus_dashboard_safe();
+            }
             LRESULT(0)
         }
         WM_WTSSESSION_CHANGE => {
@@ -5313,6 +5331,8 @@ struct CliOpts {
     self_test: bool,
     self_test_dash: bool,
     self_test_quick: bool,
+    show_help: bool,
+    show_version: bool,
     forward_args: Vec<String>,
 }
 
@@ -5341,6 +5361,8 @@ where
         self_test: false,
         self_test_dash: false,
         self_test_quick: false,
+        show_help: false,
+        show_version: false,
         forward_args: Vec::new(),
     };
     let mut agy_only = false;
@@ -5362,6 +5384,8 @@ where
             continue;
         }
         match arg.as_str() {
+            "-h" | "--help" => opts.show_help = true,
+            "-V" | "--version" => opts.show_version = true,
             "--mini" => opts.mini = Some(true),
             "--tray-hover" => opts.tray_hover = Some(true),
             "--no-tray-hover" => opts.tray_hover = Some(false),
@@ -5687,7 +5711,54 @@ fn exercise_all_dashboard_views() {
     }
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn AttachConsole(dw_process_id: u32) -> i32;
+}
+
+const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+
+fn print_cli_help() {
+    println!(
+        "Gauge v{} - Windows 本地多 Agent Token / 费用 / 配额 / 系统负载仪表盘\n\
+\n\
+用法:\n\
+  gauge.exe [选项]\n\
+\n\
+常用选项:\n\
+  -h, --help                 显示此帮助并退出\n\
+  -V, --version              显示版本号并退出\n\
+  --open-detail              启动时自动打开详情面板\n\
+  --tray-hover               托盘悬停模式（指针悬停托盘图标浮出胶囊）\n\
+  --no-tray-hover            常驻桌面悬浮胶囊模式\n\
+  --light / --dark           浅色纸感 (Warm Paper) / 暖炭黑 (Obsidian) 主题\n\
+  --cost / --tokens          默认美元费用视图 / Token 数量视图\n\
+  --redact / --no-redact     开启 / 关闭一键脱敏模式\n\
+  --mini                     极简胶囊（隐藏 CPU / 内存段）\n\
+  --exact                    显示完整数字（不使用 K/M 简写）\n\
+  --monitor <索引>           指定停靠显示器索引（0 起）\n\
+  --agy-only                 仅扫描 Antigravity 日志\n\
+  --agents <列表>            按来源过滤（逗号分隔：agy,claude,codex,grok,gemini）\n\
+  --data-dir <目录>          指定单个自定义只读日志目录\n\
+  --pricing <文件>           指定自定义单价 JSON 路径\n\
+  --no-archive               禁用同目录 archive.json 轻量归档",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
 fn run_app(opts: CliOpts) -> Result<()> {
+    if opts.show_version || opts.show_help {
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+        if opts.show_version {
+            println!("gauge {}", env!("CARGO_PKG_VERSION"));
+        } else {
+            print_cli_help();
+        }
+        return Ok(());
+    }
+
     enable_dpi_awareness();
     let self_test_any = opts.self_test || opts.self_test_dash;
 
@@ -5720,7 +5791,27 @@ fn run_app(opts: CliOpts) -> Result<()> {
         } else {
             match SingleInstanceGuard::acquire() {
                 Some(g) => Some(g),
-                None => return Ok(()),
+                None => {
+                    // Re-launching Gauge while already running activates/opens the dashboard instead of silently exiting.
+                    unsafe {
+                        if let Ok(pill) = FindWindowW(w!("GaugePillClass"), None) {
+                            if !pill.0.is_null() {
+                                let _ = PostMessageW(
+                                    pill,
+                                    WM_APP_ACTIVATE_INSTANCE,
+                                    WPARAM(usize::from(opts.start_sessions_tab)),
+                                    LPARAM(0),
+                                );
+                            }
+                        } else if let Ok(dash) = FindWindowW(w!("GaugeDashboardClass"), None) {
+                            if !dash.0.is_null() {
+                                let _ = ShowWindow(dash, SW_RESTORE);
+                                let _ = SetForegroundWindow(dash);
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
             }
         }
     } else {
@@ -5731,10 +5822,10 @@ fn run_app(opts: CliOpts) -> Result<()> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
-    let mut prefs = if self_test_any {
-        UserPrefs::default()
+    let (mut prefs, is_first_run) = if self_test_any {
+        (UserPrefs::default(), false)
     } else {
-        load_user_prefs()
+        load_user_prefs_with_first_run()
     };
     if let Some(v) = opts.mini {
         if v {
@@ -5761,6 +5852,12 @@ fn run_app(opts: CliOpts) -> Result<()> {
     }
     if let Some(v) = opts.monitor {
         prefs.monitor_index = v;
+    }
+
+    let auto_open_first_run =
+        is_first_run && !opts.allow_multiple && !self_test_any && !opts.dashboard_only;
+    if auto_open_first_run {
+        save_user_prefs(&prefs);
     }
 
     let pricing_override = opts
@@ -6178,7 +6275,7 @@ fn run_app(opts: CliOpts) -> Result<()> {
                 ensure_pill_topmost_if_needed(true);
             }
             compact_heap_and_trim_working_set();
-            if opts.open_detail && !opts.self_test {
+            if (opts.open_detail || auto_open_first_run) && !opts.self_test {
                 open_or_focus_dashboard_safe();
             }
         }
@@ -6511,6 +6608,21 @@ mod tests {
         let dd = parse_args_from(["--data-dir", r"C:\Users\alice\.claude"], false);
         assert_eq!(dd.data_dirs.len(), 1);
         assert_eq!(dd.data_dirs[0].0, stats::SourceKind::ClaudeCode);
+
+        let grok = parse_args_from(["--agents", "grok-build,xai"], false);
+        assert_eq!(
+            grok.discovery_filter,
+            stats::SourceDiscoveryFilter::Families(vec![stats::AgentFamily::GrokBuild])
+        );
+
+        let help_short = parse_args_from(["-h"], false);
+        assert!(help_short.show_help && !help_short.show_version);
+        let help_long = parse_args_from(["--help"], false);
+        assert!(help_long.show_help);
+        let ver_short = parse_args_from(["-V"], false);
+        assert!(ver_short.show_version && !ver_short.show_help);
+        let ver_long = parse_args_from(["--version"], false);
+        assert!(ver_long.show_version);
     }
 
     #[test]
