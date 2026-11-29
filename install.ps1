@@ -32,6 +32,7 @@ $PayloadFiles = @(
     'gauge_stats.py',
     'gauge-cli.cmd',
     'README.md',
+    'README.en.md',
     'README.zh-CN.md'
 )
 
