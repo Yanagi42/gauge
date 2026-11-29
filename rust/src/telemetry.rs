@@ -111,6 +111,62 @@ pub fn migrate_legacy_pill_items(mini: bool, pill_metric: u8) -> u32 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum DockAnchor {
+    #[default]
+    BottomRight = 0,
+    TopCenter = 1,
+    TopRight = 2,
+    TopLeft = 3,
+    BottomLeft = 4,
+}
+
+impl DockAnchor {
+    pub const ALL: [DockAnchor; 5] = [
+        DockAnchor::TopCenter,
+        DockAnchor::TopRight,
+        DockAnchor::TopLeft,
+        DockAnchor::BottomRight,
+        DockAnchor::BottomLeft,
+    ];
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::TopCenter,
+            2 => Self::TopRight,
+            3 => Self::TopLeft,
+            4 => Self::BottomLeft,
+            _ => Self::BottomRight,
+        }
+    }
+
+    pub fn from_cli_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bottom-right" | "bottom_right" | "br" => Some(Self::BottomRight),
+            "top-center" | "top_center" | "top" | "tc" => Some(Self::TopCenter),
+            "top-right" | "top_right" | "tr" => Some(Self::TopRight),
+            "top-left" | "top_left" | "tl" => Some(Self::TopLeft),
+            "bottom-left" | "bottom_left" | "bl" => Some(Self::BottomLeft),
+            _ => None,
+        }
+    }
+
+    pub fn is_top(self) -> bool {
+        matches!(self, Self::TopCenter | Self::TopRight | Self::TopLeft)
+    }
+
+    pub fn menu_label(self) -> &'static str {
+        match self {
+            Self::TopCenter => "顶部居中 (灵动岛)",
+            Self::TopRight => "顶部右上 (避让窗口按钮)",
+            Self::TopLeft => "顶部左上",
+            Self::BottomRight => "右下角 (默认)",
+            Self::BottomLeft => "左下角",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct UserPrefs {
     pub light_theme: bool,
@@ -122,6 +178,8 @@ pub struct UserPrefs {
     pub privacy_mode: bool,
     pub pill_visible: bool,
     pub tray_hover_mode: bool,
+    pub dock_anchor: DockAnchor,
+    pub top_auto_hide: bool,
     pub notifications_enabled: bool,
     pub hide_on_fullscreen: bool,
     pub monitor_index: usize,
@@ -148,6 +206,8 @@ impl Default for UserPrefs {
             privacy_mode: false,
             pill_visible: true,
             tray_hover_mode: false,
+            dock_anchor: DockAnchor::BottomRight,
+            top_auto_hide: false,
             notifications_enabled: true,
             hide_on_fullscreen: true,
             monitor_index: 0,
@@ -253,6 +313,12 @@ fn load_user_prefs_from(subkey: PCWSTR) -> UserPrefs {
     if let Some(v) = reg_read_u32_from(subkey, w!("tray_hover_mode")) {
         p.tray_hover_mode = v != 0;
     }
+    if let Some(v) = reg_read_u32_from(subkey, w!("dock_anchor")) {
+        p.dock_anchor = DockAnchor::from_u8(v.min(4) as u8);
+    }
+    if let Some(v) = reg_read_u32_from(subkey, w!("top_auto_hide")) {
+        p.top_auto_hide = v != 0;
+    }
     if let Some(v) = reg_read_u32_from(subkey, w!("notifications_enabled")) {
         p.notifications_enabled = v != 0;
     }
@@ -348,7 +414,7 @@ pub fn save_user_prefs(p: &UserPrefs) {
             if m != 0 { m } else { PILL_ITEMS_DEFAULT }
         };
         let derived_mini = (pill_items & (PILL_ITEM_CPU | PILL_ITEM_RAM)) == 0;
-        let entries: [(PCWSTR, u32); 22] = [
+        let entries: [(PCWSTR, u32); 24] = [
             (w!("light_theme"), u32::from(p.light_theme)),
             (w!("mini"), u32::from(derived_mini)),
             (w!("topmost"), u32::from(p.topmost)),
@@ -358,6 +424,8 @@ pub fn save_user_prefs(p: &UserPrefs) {
             (w!("privacy_mode"), u32::from(p.privacy_mode)),
             (w!("pill_visible"), u32::from(p.pill_visible)),
             (w!("tray_hover_mode"), u32::from(p.tray_hover_mode)),
+            (w!("dock_anchor"), p.dock_anchor as u32),
+            (w!("top_auto_hide"), u32::from(p.top_auto_hide)),
             (w!("notifications_enabled"), u32::from(p.notifications_enabled)),
             (w!("hide_on_fullscreen"), u32::from(p.hide_on_fullscreen)),
             (w!("monitor_index"), p.monitor_index as u32),
@@ -667,6 +735,166 @@ pub fn is_cursor_in_tray_hover_zone(
     }
 
     false
+}
+
+/// Computes the layered window `(win_x, win_y)` for a named `DockAnchor` on a given work area.
+///
+/// `TopRight` automatically reserves clearance for standard Windows titlebar buttons (`— □ ×`),
+/// while top anchors sit snugly along `work.top + 4 DIP` to align cleanly with app titlebars.
+pub fn compute_dock_pos(
+    work: RECT,
+    anchor: DockAnchor,
+    px_w: i32,
+    px_h: i32,
+    shadow_px: i32,
+    scale: f32,
+) -> (i32, i32) {
+    let vis_w = (px_w - shadow_px * 2).max(1);
+    let vis_h = (px_h - shadow_px * 2).max(1);
+    let edge_margin = (12.0 * scale).round() as i32;
+    let top_margin = (4.0 * scale).round() as i32;
+    let titlebar_right_clearance = (156.0 * scale).round() as i32;
+
+    let work_w = (work.right - work.left).max(1);
+    let (raw_vx, raw_vy) = match anchor {
+        DockAnchor::BottomRight => (
+            work.right - edge_margin - vis_w,
+            work.bottom - edge_margin - vis_h,
+        ),
+        DockAnchor::TopCenter => (
+            work.left + (work_w - vis_w) / 2,
+            work.top + top_margin,
+        ),
+        DockAnchor::TopRight => (
+            work.right - titlebar_right_clearance - vis_w,
+            work.top + top_margin,
+        ),
+        DockAnchor::TopLeft => (
+            work.left + edge_margin,
+            work.top + top_margin,
+        ),
+        DockAnchor::BottomLeft => (
+            work.left + edge_margin,
+            work.bottom - edge_margin - vis_h,
+        ),
+    };
+
+    let min_x = work.left + 2;
+    let max_x = (work.right - 2 - vis_w).max(min_x);
+    let min_y = work.top + 2;
+    let max_y = (work.bottom - 2 - vis_h).max(min_y);
+
+    let vis_x = raw_vx.clamp(min_x, max_x);
+    let vis_y = raw_vy.clamp(min_y, max_y);
+    (vis_x - shadow_px, vis_y - shadow_px)
+}
+
+/// Returns `true` when the pill is docked along the top edge of its monitor (either by a top
+/// `DockAnchor` or via a user-dragged `custom_pos` resting within `16 DIP` of `work.top`).
+pub fn is_pill_top_docked(
+    work: RECT,
+    anchor: DockAnchor,
+    custom_pos: Option<(i32, i32)>,
+    shadow_px: i32,
+    scale: f32,
+) -> bool {
+    match custom_pos {
+        None => anchor.is_top(),
+        Some((_, cy)) => {
+            let vis_top = cy + shadow_px;
+            let top_band = (16.0 * scale).round() as i32;
+            vis_top <= work.top + top_band
+        }
+    }
+}
+
+/// Computes the screen `(win_x, win_y)` for the collapsed top-edge auto-hide peek strip so it
+/// hugs `work.top` and stays horizontally centered on the full expanded capsule.
+pub fn compute_top_peek_pos(
+    work: RECT,
+    expanded_pos: (i32, i32),
+    expanded_px_w: i32,
+    peek_px_w: i32,
+    shadow_px: i32,
+) -> (i32, i32) {
+    let exp_vis_w = (expanded_px_w - shadow_px * 2).max(1);
+    let exp_vis_cx = expanded_pos.0 + shadow_px + exp_vis_w / 2;
+    let min_x = work.left + 2;
+    let max_x = (work.right - 2 - peek_px_w).max(min_x);
+    let win_x = (exp_vis_cx - peek_px_w / 2).clamp(min_x, max_x);
+    (win_x, work.top)
+}
+
+/// Snaps a dragged capsule into a canonical `DockAnchor` (returning `(Some(anchor), None)`) or
+/// aligns it cleanly to the top edge when dropped near monitor corners/top bar.
+pub fn snap_dragged_pill_pos(
+    work: RECT,
+    settled_pos: (i32, i32),
+    px_w: i32,
+    px_h: i32,
+    shadow_px: i32,
+    scale: f32,
+) -> (Option<DockAnchor>, Option<(i32, i32)>) {
+    let vis_w = (px_w - shadow_px * 2).max(1);
+    let vis_h = (px_h - shadow_px * 2).max(1);
+    let vis_l = settled_pos.0 + shadow_px;
+    let vis_t = settled_pos.1 + shadow_px;
+    let vis_r = vis_l + vis_w;
+    let vis_b = vis_t + vis_h;
+    let vis_cx = (vis_l + vis_r) / 2;
+    let work_cx = (work.left + work.right) / 2;
+
+    let snap_edge = (24.0 * scale).round() as i32;
+    let snap_corner_x = (48.0 * scale).round() as i32;
+    let snap_center = (64.0 * scale).round() as i32;
+    let top_margin = (4.0 * scale).round() as i32;
+    let titlebar_right_clearance = (156.0 * scale).round() as i32;
+
+    if vis_t <= work.top + snap_edge {
+        if (vis_cx - work_cx).abs() <= snap_center {
+            return (Some(DockAnchor::TopCenter), None);
+        }
+        if vis_l <= work.left + snap_corner_x {
+            return (Some(DockAnchor::TopLeft), None);
+        }
+        let top_right_target_r = work.right - titlebar_right_clearance;
+        if vis_r >= top_right_target_r - snap_corner_x {
+            return (Some(DockAnchor::TopRight), None);
+        }
+        // Dropped along the top bar between presets: align cleanly to the top bar baseline.
+        let aligned_y = work.top + top_margin - shadow_px;
+        return (None, Some((settled_pos.0, aligned_y)));
+    }
+
+    if vis_b >= work.bottom - snap_edge {
+        if vis_r >= work.right - snap_corner_x {
+            return (Some(DockAnchor::BottomRight), None);
+        }
+        if vis_l <= work.left + snap_corner_x {
+            return (Some(DockAnchor::BottomLeft), None);
+        }
+    }
+
+    (None, Some(settled_pos))
+}
+
+/// Returns `true` while the cursor stays inside the expanded top-docked capsule or the narrow
+/// corridor between the monitor top edge and the capsule so hovering near the top never flickers.
+pub fn is_cursor_in_top_auto_hide_zone(
+    cursor: (i32, i32),
+    work_top: i32,
+    pill_pos: (i32, i32),
+    px_w: i32,
+    px_h: i32,
+    shadow_px: i32,
+    scale: f32,
+) -> bool {
+    let (cx, cy) = cursor;
+    let pad = (8.0 * scale).round() as i32;
+    let vl = pill_pos.0 + shadow_px;
+    let vr = pill_pos.0 + px_w - shadow_px;
+    let vb = pill_pos.1 + px_h - shadow_px;
+    cx >= vl - pad && cx <= vr + pad && cy >= work_top - 2 && cy <= vb + pad
 }
 
 /// Notify peer windows (pill <-> independent dashboard) to reload saved preferences immediately.
@@ -2888,6 +3116,65 @@ mod tests {
         // New non-null icon updates stored handle (preserved across TaskbarCreated / remove+add)
         tray.update_icon(icon_b);
         assert_eq!(tray.icon, icon_b);
+    }
+
+    #[test]
+    fn test_dock_anchors_magnetic_snap_and_top_auto_hide_geometry() {
+        let work = RECT { left: 0, top: 0, right: 2560, bottom: 1392 };
+        let px_w = 260;
+        let px_h = 50;
+        let sh = 10;
+        let scale = 1.0_f32;
+
+        // TopCenter centers horizontally and hugs top_margin (4px).
+        let tc = compute_dock_pos(work, DockAnchor::TopCenter, px_w, px_h, sh, scale);
+        assert_eq!(tc.0 + sh, (2560 - 240) / 2);
+        assert_eq!(tc.1 + sh, 4);
+
+        // TopRight clears standard window titlebar buttons (156px from work.right).
+        let tr = compute_dock_pos(work, DockAnchor::TopRight, px_w, px_h, sh, scale);
+        assert_eq!(tr.0 + px_w - sh, 2560 - 156);
+        assert_eq!(tr.1 + sh, 4);
+
+        // TopLeft & BottomRight & BottomLeft respect 12px margin.
+        let tl = compute_dock_pos(work, DockAnchor::TopLeft, px_w, px_h, sh, scale);
+        assert_eq!((tl.0 + sh, tl.1 + sh), (12, 4));
+        let br = compute_dock_pos(work, DockAnchor::BottomRight, px_w, px_h, sh, scale);
+        assert_eq!((br.0 + px_w - sh, br.1 + px_h - sh), (2560 - 12, 1392 - 12));
+        let bl = compute_dock_pos(work, DockAnchor::BottomLeft, px_w, px_h, sh, scale);
+        assert_eq!((bl.0 + sh, bl.1 + px_h - sh), (12, 1392 - 12));
+
+        // Magnetic drag snapping: near top center -> TopCenter anchor.
+        let (a_tc, c_tc) = snap_dragged_pill_pos(work, (1180, 2), px_w, px_h, sh, scale);
+        assert_eq!(a_tc, Some(DockAnchor::TopCenter));
+        assert_eq!(c_tc, None);
+
+        // Near top-right titlebar zone -> TopRight anchor.
+        let (a_tr, c_tr) = snap_dragged_pill_pos(work, (2180, 0), px_w, px_h, sh, scale);
+        assert_eq!(a_tr, Some(DockAnchor::TopRight));
+        assert_eq!(c_tr, None);
+
+        // Along top bar away from presets -> aligned vertically to top_margin, keeps custom X.
+        let (a_mid, c_mid) = snap_dragged_pill_pos(work, (600, 10), px_w, px_h, sh, scale);
+        assert_eq!(a_mid, None);
+        assert_eq!(c_mid, Some((600, 4 - sh)));
+        assert!(is_pill_top_docked(work, DockAnchor::BottomRight, c_mid, sh, scale));
+
+        // Near bottom-right -> BottomRight anchor.
+        let (a_br, c_br) = snap_dragged_pill_pos(work, (2290, 1340), px_w, px_h, sh, scale);
+        assert_eq!(a_br, Some(DockAnchor::BottomRight));
+        assert_eq!(c_br, None);
+
+        // Top peek strip centers horizontally on the expanded capsule and hugs work.top.
+        let peek = compute_top_peek_pos(work, tc, px_w, 120, sh);
+        assert_eq!(peek.1, 0);
+        assert_eq!(peek.0 + 60, tc.0 + sh + 120);
+
+        // Hover corridor bridges work.top down to capsule bottom without flickering.
+        assert!(is_cursor_in_top_auto_hide_zone((1280, 0), work.top, tc, px_w, px_h, sh, scale));
+        assert!(is_cursor_in_top_auto_hide_zone((1280, 20), work.top, tc, px_w, px_h, sh, scale));
+        assert!(!is_cursor_in_top_auto_hide_zone((1280, 80), work.top, tc, px_w, px_h, sh, scale));
+        assert!(!is_cursor_in_top_auto_hide_zone((400, 10), work.top, tc, px_w, px_h, sh, scale));
     }
 
     #[test]

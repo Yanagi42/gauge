@@ -4,6 +4,7 @@ rust/target/
 
 # Local runtime state / user overrides (written only beside exe)
 statusline_state.json
+statusline_config.json
 budget.json
 archive.json
 pricing.json

@@ -37,10 +37,11 @@ use crate::pricing::fmt_cost_compact;
 use crate::quota::{AlertSeverity, QuotaProvenance};
 use crate::stats::{fmt_compact, ScanSnapshot, TokenCounts};
 use crate::telemetry::{
-    clamp_pos_to_work_area, compute_tray_flyout_pos, get_monitors, get_work_area,
-    monitor_index_for_point, to_wide_null, wide_pcwstr, SystemTelemetry, PILL_ITEMS_ALL_MASK,
-    PILL_ITEMS_DEFAULT, PILL_ITEM_ACTIVE_CTX, PILL_ITEM_CACHE_HIT, PILL_ITEM_COST, PILL_ITEM_CPU,
-    PILL_ITEM_NON_CACHED, PILL_ITEM_QUOTA, PILL_ITEM_RAM, PILL_ITEM_TOTAL,
+    clamp_pos_to_work_area, compute_dock_pos, compute_top_peek_pos, compute_tray_flyout_pos,
+    get_monitors, get_work_area, monitor_index_for_point, to_wide_null, wide_pcwstr, DockAnchor,
+    SystemTelemetry, PILL_ITEMS_ALL_MASK, PILL_ITEMS_DEFAULT, PILL_ITEM_ACTIVE_CTX,
+    PILL_ITEM_CACHE_HIT, PILL_ITEM_COST, PILL_ITEM_CPU, PILL_ITEM_NON_CACHED, PILL_ITEM_QUOTA,
+    PILL_ITEM_RAM, PILL_ITEM_TOTAL,
 };
 
 pub const CMD_OPEN_DETAIL: u32 = 1001;
@@ -58,6 +59,9 @@ pub const CMD_TOGGLE_AUTOSTART: u32 = 1012;
 pub const CMD_TOGGLE_TRAY_HOVER: u32 = 1013;
 pub const CMD_OPEN_SESSIONS_TAB: u32 = 1014;
 pub const CMD_OPEN_CONFIG_DIR: u32 = 1015;
+pub const CMD_OPEN_BUDGET_BRIDGE: u32 = 1016;
+pub const CMD_TOGGLE_TOP_AUTO_HIDE: u32 = 1017;
+pub const CMD_DOCK_ANCHOR_BASE: u32 = 1020; // 1020..1025 -> DockAnchor::ALL
 pub const CMD_MONITOR_BASE: u32 = 1100;
 pub const CMD_PILL_ITEM_BASE: u32 = 1200; // 1200..1208 -> bit 0..8
 pub const CMD_PILL_ITEMS_RESET: u32 = 1210;
@@ -193,6 +197,7 @@ struct PillRenderKey {
     dash_open: bool,
     recent_activity: bool,
     ctx_warn: bool,
+    top_peek_collapsed: bool,
     alert_severity: u8,
     pill_items: u32,
     segs_gen: u64,
@@ -498,6 +503,30 @@ impl CpuPillSurface {
     #[inline]
     fn pixels_mut(&mut self) -> &mut [u32] {
         unsafe { std::slice::from_raw_parts_mut(self.bits, (self.width_px * self.height_px) as usize) }
+    }
+
+    /// Fills a nearly-invisible hit-test band (`alpha = 1/255`) so `UpdateLayeredWindow` routes
+    /// hover events reliably without visually obscuring app titlebars underneath.
+    fn fill_hit_band(&mut self, x0: f32, y0: f32, w: f32, h: f32) {
+        let s = self.dpi / 96.0;
+        let ix0 = (x0 * s).floor().max(0.0) as i32;
+        let iy0 = (y0 * s).floor().max(0.0) as i32;
+        let ix1 = ((x0 + w) * s).ceil().min(self.width_px as f32) as i32;
+        let iy1 = ((y0 + h) * s).ceil().min(self.height_px as f32) as i32;
+        if ix1 <= ix0 || iy1 <= iy0 {
+            return;
+        }
+        unsafe {
+            for py in iy0..iy1 {
+                let row = self.bits.add((py * self.width_px) as usize);
+                for px in ix0..ix1 {
+                    let dst = row.add(px as usize);
+                    if (*dst >> 24) == 0 {
+                        *dst = 0x0100_0000;
+                    }
+                }
+            }
+        }
     }
 
     fn clear_transparent(&mut self) {
@@ -965,7 +994,7 @@ impl Drop for CpuPillSurface {
 
 pub struct PillRenderer {
     surface: Option<CpuPillSurface>,
-    pos_cache_key: Option<(usize, Option<(i32, i32)>, i32, i32, i32)>,
+    pos_cache_key: Option<(usize, DockAnchor, Option<(i32, i32)>, i32, i32, i32)>,
     cached_pos: (i32, i32),
     flyout_pos_cache: Option<(RECT, i32, i32, i32, (i32, i32))>,
     seg_width_cache: Vec<((String, i32), f32)>,
@@ -1267,6 +1296,7 @@ impl PillRenderer {
         hovered: bool,
         dash_open: bool,
         recent_activity: bool,
+        top_peek_collapsed: bool,
         max_severity: AlertSeverity,
         items: u32,
         show_cpu: bool,
@@ -1274,7 +1304,7 @@ impl PillRenderer {
         telemetry: &SystemTelemetry,
     ) -> PillRenderKey {
         let tel = telemetry.latest;
-        let (cpu_pct_round, cpu_band, cpu_spark_len, cpu_spark_quant) = if show_cpu {
+        let (cpu_pct_round, cpu_band, cpu_spark_len, cpu_spark_quant) = if show_cpu && !top_peek_collapsed {
             let mut q = [0u8; 16];
             let hist_len = telemetry.history.len();
             let q_len = if hist_len >= 2 {
@@ -1297,7 +1327,7 @@ impl PillRenderer {
         } else {
             (None, 0, 0, [0u8; 16])
         };
-        let (ram_pct_round, ram_band) = if show_ram {
+        let (ram_pct_round, ram_band) = if show_ram && !top_peek_collapsed {
             (
                 Some(tel.mem_pct.clamp(0.0, 100.0).round() as u8),
                 ram_color_band(tel.mem_pct),
@@ -1315,9 +1345,10 @@ impl PillRenderer {
             dash_open,
             recent_activity,
             ctx_warn: self.cached_ctx_warn,
+            top_peek_collapsed,
             alert_severity: severity_to_u8(max_severity),
-            pill_items: items,
-            segs_gen: self.cached_segs_gen,
+            pill_items: if top_peek_collapsed { 0 } else { items },
+            segs_gen: if top_peek_collapsed { 0 } else { self.cached_segs_gen },
             cpu_pct_round,
             cpu_band,
             cpu_spark_len,
@@ -1333,8 +1364,10 @@ impl PillRenderer {
         hwnd: HWND,
         dpi: f32,
         monitor_index: usize,
+        dock_anchor: DockAnchor,
         custom_pos: Option<(i32, i32)>,
         flyout_anchor: Option<RECT>,
+        top_peek_collapsed: bool,
         light_theme: bool,
         hovered: bool,
         dash_open: bool,
@@ -1401,54 +1434,61 @@ impl PillRenderer {
         let ph = PILL_H_STD;
         let dip_w = pw + SHADOW_PAD * 2.0;
         let dip_h = ph + SHADOW_PAD * 2.0;
-        let px_w = (dip_w * scale).round() as i32;
-        let px_h = (dip_h * scale).round() as i32;
+        let exp_px_w = (dip_w * scale).round() as i32;
+        let exp_px_h = (dip_h * scale).round() as i32;
 
         // Cache monitor placement (both docked and tray-hover flyout) so 1s ticks never re-enumerate monitors.
         let shadow_px = (SHADOW_PAD * scale).round() as i32;
-        let (win_x, win_y) = if let Some(icon_rect) = flyout_anchor {
+        let exp_pos = if let Some(icon_rect) = flyout_anchor {
             if let Some((ir, w, h, d, pos)) = self.flyout_pos_cache {
-                if ir == icon_rect && w == px_w && h == px_h && d == dpi_i {
+                if ir == icon_rect && w == exp_px_w && h == exp_px_h && d == dpi_i {
                     pos
                 } else {
-                    let computed = compute_tray_flyout_pos(icon_rect, px_w, px_h, shadow_px, scale);
-                    self.flyout_pos_cache = Some((icon_rect, px_w, px_h, dpi_i, computed));
+                    let computed = compute_tray_flyout_pos(icon_rect, exp_px_w, exp_px_h, shadow_px, scale);
+                    self.flyout_pos_cache = Some((icon_rect, exp_px_w, exp_px_h, dpi_i, computed));
                     computed
                 }
             } else {
-                let computed = compute_tray_flyout_pos(icon_rect, px_w, px_h, shadow_px, scale);
-                self.flyout_pos_cache = Some((icon_rect, px_w, px_h, dpi_i, computed));
+                let computed = compute_tray_flyout_pos(icon_rect, exp_px_w, exp_px_h, shadow_px, scale);
+                self.flyout_pos_cache = Some((icon_rect, exp_px_w, exp_px_h, dpi_i, computed));
                 computed
             }
         } else {
-            let key = (monitor_index, custom_pos, px_w, px_h, dpi_i);
+            let key = (monitor_index, dock_anchor, custom_pos, exp_px_w, exp_px_h, dpi_i);
             if self.pos_cache_key == Some(key) {
                 self.cached_pos
             } else {
                 let computed = if let Some((cx, cy)) = custom_pos {
-                    if monitor_index_for_point(cx + px_w / 2, cy + px_h / 2).is_some() {
+                    if monitor_index_for_point(cx + exp_px_w / 2, cy + exp_px_h / 2).is_some() {
                         // Always clamp visible capsule inside that monitor's work area (never behind taskbar!)
-                        clamp_pos_to_work_area(cx, cy, px_w, px_h, shadow_px)
+                        clamp_pos_to_work_area(cx, cy, exp_px_w, exp_px_h, shadow_px)
                     } else {
                         let work = get_work_area(monitor_index);
-                        let margin_px = (12.0 * scale).round() as i32;
-                        (
-                            (work.right - px_w + shadow_px - margin_px).max(work.left),
-                            (work.bottom - px_h + shadow_px - margin_px).max(work.top),
-                        )
+                        compute_dock_pos(work, dock_anchor, exp_px_w, exp_px_h, shadow_px, scale)
                     }
                 } else {
                     let work = get_work_area(monitor_index);
-                    let margin_px = (12.0 * scale).round() as i32;
-                    (
-                        (work.right - px_w + shadow_px - margin_px).max(work.left),
-                        (work.bottom - px_h + shadow_px - margin_px).max(work.top),
-                    )
+                    compute_dock_pos(work, dock_anchor, exp_px_w, exp_px_h, shadow_px, scale)
                 };
                 self.pos_cache_key = Some(key);
                 self.cached_pos = computed;
                 computed
             }
+        };
+
+        let peek_active = top_peek_collapsed && flyout_anchor.is_none();
+        let (final_dip_w, final_dip_h, px_w, px_h, win_x, win_y) = if peek_active {
+            let peek_w_dip = (pw * 0.56).clamp(76.0, 132.0);
+            let peek_h_dip = 9.0_f32;
+            let p_px_w = (peek_w_dip * scale).round().max(16.0) as i32;
+            let p_px_h = (peek_h_dip * scale).round().max(6.0) as i32;
+            let mon_idx = monitor_index_for_point(exp_pos.0 + exp_px_w / 2, exp_pos.1 + exp_px_h / 2)
+                .unwrap_or(monitor_index);
+            let work = get_work_area(mon_idx);
+            let (px, py) = compute_top_peek_pos(work, exp_pos, exp_px_w, p_px_w, shadow_px);
+            (peek_w_dip, peek_h_dip, p_px_w, p_px_h, px, py)
+        } else {
+            (dip_w, dip_h, exp_px_w, exp_px_h, exp_pos.0, exp_pos.1)
         };
 
         // Stack-only Copy dirty-check key: zero heap allocations when unchanged on 1s ticks.
@@ -1460,6 +1500,7 @@ impl PillRenderer {
             hovered,
             dash_open,
             recent_activity,
+            peek_active,
             max_severity,
             items,
             show_cpu,
@@ -1482,21 +1523,33 @@ impl PillRenderer {
         let segs = &self.cached_segs;
         let ctx_warn = self.cached_ctx_warn;
         if let Some(surface) = &mut self.surface {
-            draw_pill_capsule_cpu(
-                surface,
-                theme,
-                dip_w,
-                dip_h,
-                hovered,
-                dash_open,
-                recent_activity,
-                ctx_warn,
-                max_severity,
-                segs,
-                show_cpu,
-                show_ram,
-                telemetry,
-            );
+            if peek_active {
+                draw_top_peek_strip_cpu(
+                    surface,
+                    theme,
+                    final_dip_w,
+                    final_dip_h,
+                    recent_activity,
+                    ctx_warn,
+                    max_severity,
+                );
+            } else {
+                draw_pill_capsule_cpu(
+                    surface,
+                    theme,
+                    final_dip_w,
+                    final_dip_h,
+                    hovered,
+                    dash_open,
+                    recent_activity,
+                    ctx_warn,
+                    max_severity,
+                    segs,
+                    show_cpu,
+                    show_ram,
+                    telemetry,
+                );
+            }
             surface.present_to_layered(hwnd, win_x, win_y);
             self.last_render_key = Some(render_key);
         }
@@ -1601,6 +1654,60 @@ impl PillRenderer {
         };
         Ok((px_w, px_h, slice.to_vec()))
     }
+}
+
+/// Draws the ultra-slim top-edge auto-hide peek strip (a restrained 4.2 DIP rounded pill tab
+/// plus a 7 DIP invisible hover target band so bumping the monitor top edge expands smoothly).
+fn draw_top_peek_strip_cpu(
+    surf: &mut CpuPillSurface,
+    theme: &Theme,
+    dip_w: f32,
+    dip_h: f32,
+    recent_activity: bool,
+    ctx_warn: bool,
+    alert_severity: AlertSeverity,
+) {
+    surf.clear_transparent();
+    let hit_h = (dip_h - 1.5).max(5.0);
+    surf.fill_hit_band(0.0, 0.0, dip_w, hit_h);
+
+    let bar_x = 4.0;
+    let bar_w = (dip_w - 8.0).max(24.0);
+    let bar_h = 4.4_f32;
+    let radius = bar_h * 0.5;
+
+    surf.fill_round_rect_vgrad(bar_x, 0.0, bar_w, bar_h, radius, theme.pill_bg_top, theme.pill_bg_bot);
+    surf.stroke_round_rect(
+        bar_x + 0.4,
+        0.2,
+        bar_w - 0.8,
+        bar_h - 0.5,
+        (radius - 0.3).max(0.5),
+        theme.pill_rim_hover,
+        0.75,
+    );
+
+    let accent_col = if alert_severity == AlertSeverity::Critical {
+        theme.danger
+    } else if alert_severity == AlertSeverity::Warn || ctx_warn {
+        theme.warn
+    } else if recent_activity {
+        theme.accent
+    } else {
+        theme.sage
+    };
+    let ind_w = (bar_w * 0.34).clamp(18.0, 36.0);
+    let ind_x = bar_x + (bar_w - ind_w) * 0.5;
+    let ind_h = 2.0_f32;
+    surf.fill_round_rect_vgrad(
+        ind_x,
+        1.1,
+        ind_w,
+        ind_h,
+        ind_h * 0.5,
+        accent_col,
+        accent_col,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1769,6 +1876,9 @@ pub fn show_context_menu(
     dash_open: bool,
     pill_visible: bool,
     tray_hover_mode: bool,
+    dock_anchor: DockAnchor,
+    has_custom_pos: bool,
+    top_auto_hide: bool,
     light_theme: bool,
     topmost: bool,
     human: bool,
@@ -1790,6 +1900,12 @@ pub fn show_context_menu(
             MF_STRING,
             CMD_OPEN_DETAIL as usize,
             if dash_open { w!("关闭详细统计") } else { w!("打开详细统计") },
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_OPEN_BUDGET_BRIDGE as usize,
+            w!("官方配额桥接 (/statusline)..."),
         );
 
         let mut quick_menu = None;
@@ -2058,7 +2174,30 @@ pub fn show_context_menu(
             }
         }
 
-        let _ = AppendMenuW(menu, MF_STRING, CMD_REDOCK as usize, w!("重新贴靠右下角"));
+        let mut dock_menu = None;
+        if let Ok(dm) = CreatePopupMenu() {
+            for (idx, &anchor) in DockAnchor::ALL.iter().enumerate() {
+                let checked = !tray_hover_mode && !has_custom_pos && anchor == dock_anchor;
+                let wide = to_wide_null(anchor.menu_label());
+                let flag = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+                let _ = AppendMenuW(
+                    dm,
+                    flag,
+                    (CMD_DOCK_ANCHOR_BASE as usize) + idx,
+                    wide_pcwstr(&wide),
+                );
+            }
+            let _ = AppendMenuW(dm, MF_SEPARATOR, 0, None);
+            let _ = AppendMenuW(
+                dm,
+                MF_STRING | if top_auto_hide { MF_CHECKED } else { MF_UNCHECKED },
+                CMD_TOGGLE_TOP_AUTO_HIDE as usize,
+                w!("顶边自动隐藏 (鼠标碰顶展开)"),
+            );
+            let _ = AppendMenuW(menu, MF_POPUP, dm.0 as usize, w!("停靠位置"));
+            dock_menu = Some(dm);
+        }
+
         let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG_DIR as usize, w!("打开程序与配置目录"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let ver_wide = to_wide_null(concat!("Gauge v", env!("CARGO_PKG_VERSION")));
@@ -2079,6 +2218,9 @@ pub fn show_context_menu(
         );
         if let Some(sub) = sub_menu {
             let _ = DestroyMenu(sub);
+        }
+        if let Some(dm) = dock_menu {
+            let _ = DestroyMenu(dm);
         }
         if let Some(im) = items_menu {
             let _ = DestroyMenu(im);
@@ -2250,6 +2392,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             AlertSeverity::Normal,
             items,
             true,
@@ -2260,6 +2403,7 @@ mod tests {
             96,
             (100, 200),
             (180, 50),
+            false,
             false,
             false,
             false,
@@ -2280,6 +2424,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             AlertSeverity::Normal,
             items,
             true,
@@ -2287,6 +2432,46 @@ mod tests {
             &tel,
         );
         assert_ne!(k1, k3);
+        let k4 = renderer.build_render_key(
+            96,
+            (100, 200),
+            (180, 50),
+            false,
+            false,
+            false,
+            false,
+            true,
+            AlertSeverity::Normal,
+            items,
+            true,
+            true,
+            &tel,
+        );
+        assert_ne!(k3, k4);
+    }
+
+    #[test]
+    fn test_top_peek_strip_premultiplied_and_hit_band() {
+        let mut surf = CpuPillSurface::new(100, 12, 96.0).expect("peek surface");
+        let theme = theme_for(false);
+        draw_top_peek_strip_cpu(&mut surf, theme, 100.0, 9.0, true, false, AlertSeverity::Normal);
+        let slice = unsafe {
+            std::slice::from_raw_parts(surf.bits as *const u8, (100 * 12 * 4) as usize)
+        };
+        let mut visible_px = 0usize;
+        let mut hit_px = 0usize;
+        for px in slice.chunks_exact(4) {
+            let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
+            assert!(b <= a && g <= a && r <= a, "premul violated ({r},{g},{b},{a})");
+            if a >= 180 {
+                visible_px += 1;
+            }
+            if a >= 1 {
+                hit_px += 1;
+            }
+        }
+        assert!(visible_px > 120, "peek strip body missing");
+        assert!(hit_px > visible_px, "hover hit band missing");
     }
 
     #[test]

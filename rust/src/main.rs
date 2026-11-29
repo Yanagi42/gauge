@@ -51,27 +51,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
     GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, KillTimer, LoadCursorW,
-    LoadImageW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetCursor, SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, HCURSOR, HICON, HMENU,
-    HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IMAGE_ICON,
-    LR_DEFAULTCOLOR, MF_GRAYED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, SM_CXICON, SM_CXSMICON,
-    SM_CYICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WINDOWPOS,
-    WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGING,
-    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
-    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    LoadImageW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SendMessageW, SetCursor, SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow,
+    TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, HCURSOR, HICON,
+    HMENU, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDYES,
+    IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONQUESTION, MB_ICONWARNING, MB_YESNO, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+    PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WINDOWPOS, WM_ACTIVATEAPP, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT,
+    WM_SETICON, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGING, WM_WTSSESSION_CHANGE, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 const WM_APP_SYNC_META: u32 = WM_APP_TRAY + 1;
 const WM_APP_FILES_CHANGED: u32 = WM_APP_TRAY + 2;
 const WM_APP_DASH_STATE: u32 = WM_APP_TRAY + 4;
 const WM_APP_OPEN_SESSIONS_TAB: u32 = WM_APP_TRAY + 5;
+const WM_APP_OPEN_BUDGET_TAB: u32 = WM_APP_TRAY + 6;
 const WM_APP_ACTIVATE_INSTANCE: u32 = WM_APP_TRAY + 6;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RES_ICON_NORMAL: u16 = 1;
@@ -109,6 +110,7 @@ const CMD_EXPORT_JSON: u32 = 6101;
 const CMD_EXPORT_SESSIONS_CSV: u32 = 6102;
 const CMD_EXPORT_DAILY_CSV: u32 = 6103;
 const CMD_EXPORT_STATUSLINE_CFG: u32 = 6104;
+const CMD_EXPORT_STATUSLINE_CMD: u32 = 6105;
 const CMD_EXPORT_CALLS_CSV: u32 = 6105;
 
 use d2d::{theme_for, D2DFactories, Fonts};
@@ -117,13 +119,14 @@ use dashboard::{
     OverviewTopMode, Tab, TelemetryRepaintMode, WeeklyMode,
 };
 use pill::{
-    show_context_menu, PillRenderer, QuickSessionMenuItem, CMD_MONITOR_BASE, CMD_OPEN_CONFIG_DIR,
-    CMD_OPEN_DETAIL, CMD_OPEN_SESSIONS_TAB, CMD_PILL_ITEMS_RESET, CMD_PILL_ITEM_BASE,
-    CMD_QUICK_RESUME_BASE, CMD_QUIT, CMD_REDOCK, CMD_REFRESH, CMD_TERMINAL_NAMED_PROFILE_BASE,
-    CMD_TERMINAL_OPEN_CONFIG, CMD_TERMINAL_PRESET_BASE, CMD_TERMINAL_TOGGLE_KEEP_OPEN,
-    CMD_TERMINAL_TOGGLE_NEW_WIN, CMD_TERMINAL_WT_PROFILE_AUTO, CMD_TERMINAL_WT_PROFILE_BASE,
-    CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_HIDE_FULLSCREEN, CMD_TOGGLE_HUMAN, CMD_TOGGLE_LIGHT,
-    CMD_TOGGLE_NOTIFICATIONS, CMD_TOGGLE_PILL_VISIBLE, CMD_TOGGLE_PRIVACY, CMD_TOGGLE_TOPMOST,
+    show_context_menu, PillRenderer, QuickSessionMenuItem, CMD_DOCK_ANCHOR_BASE, CMD_MONITOR_BASE,
+    CMD_OPEN_BUDGET_BRIDGE, CMD_OPEN_CONFIG_DIR, CMD_OPEN_DETAIL, CMD_OPEN_SESSIONS_TAB,
+    CMD_PILL_ITEMS_RESET, CMD_PILL_ITEM_BASE, CMD_QUICK_RESUME_BASE, CMD_QUIT, CMD_REDOCK,
+    CMD_REFRESH, CMD_TERMINAL_NAMED_PROFILE_BASE, CMD_TERMINAL_OPEN_CONFIG,
+    CMD_TERMINAL_PRESET_BASE, CMD_TERMINAL_TOGGLE_KEEP_OPEN, CMD_TERMINAL_TOGGLE_NEW_WIN,
+    CMD_TERMINAL_WT_PROFILE_AUTO, CMD_TERMINAL_WT_PROFILE_BASE, CMD_TOGGLE_AUTOSTART,
+    CMD_TOGGLE_HIDE_FULLSCREEN, CMD_TOGGLE_HUMAN, CMD_TOGGLE_LIGHT, CMD_TOGGLE_NOTIFICATIONS,
+    CMD_TOGGLE_PILL_VISIBLE, CMD_TOGGLE_PRIVACY, CMD_TOGGLE_TOPMOST, CMD_TOGGLE_TOP_AUTO_HIDE,
     CMD_TOGGLE_TRAY_HOVER, MAX_TERMINAL_MENU_PROFILES,
 };
 use pricing::ModelRate;
@@ -133,16 +136,16 @@ use telemetry::{
     clamp_pos_to_work_area, compact_heap_and_trim_working_set, copy_text_to_clipboard,
     dpi_for_point, enable_dpi_awareness, get_work_area, guard_topmost_windowpos,
     inspect_pill_topmost_health, invalidate_monitors_cache, is_autostart_enabled,
-    is_cursor_in_tray_hover_zone, load_user_prefs, load_user_prefs_with_first_run,
-    monitor_index_for_point,
+    is_cursor_in_top_auto_hide_zone, is_cursor_in_tray_hover_zone, is_pill_top_docked,
+    load_user_prefs, load_user_prefs_with_first_run, monitor_index_for_point,
     parse_console_display_state, prompt_save_file, read_self_private_mb, read_self_working_set_mb,
     register_session_notifications, register_taskbar_created_msg, save_user_prefs,
-    set_autostart_enabled, set_coalesced_timer, set_self_tray_icon_taskbar_promoted, to_wide_null,
-    unregister_session_notifications, wide_pcwstr, window_dpi_scale, ConsoleDisplayPowerGuard,
-    DirWatcher, FullscreenProbe, SingleInstanceGuard, SystemTelemetry, TopmostHealth, TrayIcon,
-    TrayPinResult, UserPrefs, WatcherHints, PILL_ITEMS_ALL_MASK, PILL_ITEMS_DEFAULT,
-    PILL_ITEM_CPU, PILL_ITEM_QUOTA, PILL_ITEM_RAM, PILL_ITEM_TOTAL, WM_APP_SYNC_PREFS,
-    WM_APP_TRAY,
+    set_autostart_enabled, set_coalesced_timer, set_self_tray_icon_taskbar_promoted,
+    snap_dragged_pill_pos, to_wide_null, unregister_session_notifications, wide_pcwstr,
+    window_dpi_scale, ConsoleDisplayPowerGuard, DirWatcher, DockAnchor, FullscreenProbe,
+    SingleInstanceGuard, SystemTelemetry, TopmostHealth, TrayIcon, TrayPinResult, UserPrefs,
+    WatcherHints, PILL_ITEMS_ALL_MASK, PILL_ITEMS_DEFAULT, PILL_ITEM_CPU, PILL_ITEM_QUOTA,
+    PILL_ITEM_RAM, PILL_ITEM_TOTAL, WM_APP_SYNC_PREFS, WM_APP_TRAY,
 };
 
 const TIMER_TELEMETRY: usize = 1;
@@ -151,6 +154,33 @@ const TIMER_TRAY_HOVER: usize = 3;
 const TIMER_PILL_SURFACE_IDLE: usize = 4;
 const TIMER_FILES_DEBOUNCE: usize = 5;
 const TIMER_SEARCH_DEBOUNCE: usize = 7;
+const TIMER_TOP_AUTO_HIDE: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DashInitialTab {
+    #[default]
+    Default,
+    Sessions,
+    Budget,
+}
+
+impl DashInitialTab {
+    fn to_wparam(self) -> usize {
+        match self {
+            Self::Default => 0,
+            Self::Sessions => 1,
+            Self::Budget => 2,
+        }
+    }
+
+    fn from_wparam(v: usize) -> Self {
+        match v {
+            1 => Self::Sessions,
+            2 => Self::Budget,
+            _ => Self::Default,
+        }
+    }
+}
 
 const SEARCH_DEBOUNCE_MS: u32 = 70;
 
@@ -1161,6 +1191,10 @@ struct AppState {
     tray_hover_leave_since: Option<Instant>,
     tray_hover_suppress_until: Option<Instant>,
     tray_pin_retries: u8,
+    dock_anchor: DockAnchor,
+    top_auto_hide: bool,
+    top_peek_expanded: bool,
+    top_peek_leave_since: Option<Instant>,
     fullscreen_hidden: bool,
     notifications_enabled: bool,
     hide_on_fullscreen: bool,
@@ -1262,7 +1296,7 @@ fn notify_pill_dash_state(open: bool) {
     }
 }
 
-fn spawn_dashboard_process(open_sessions_tab: bool) -> bool {
+fn spawn_dashboard_process(initial_tab: DashInitialTab) -> bool {
     let params = with_app(|app| {
         if app
             .last_dash_spawn
@@ -1289,8 +1323,14 @@ fn spawn_dashboard_process(open_sessions_tab: bool) -> bool {
         .arg(mon_idx.to_string())
         .args(&forward_args)
         .creation_flags(CREATE_NO_WINDOW);
-    if open_sessions_tab {
-        cmd.arg("--tab").arg("sessions");
+    match initial_tab {
+        DashInitialTab::Default => {}
+        DashInitialTab::Sessions => {
+            cmd.arg("--tab").arg("sessions");
+        }
+        DashInitialTab::Budget => {
+            cmd.arg("--tab").arg("budget");
+        }
     }
     cmd.spawn().is_ok()
 }
@@ -1325,13 +1365,13 @@ fn toggle_dashboard_safe() {
             }
         }
     }
-    let _ = spawn_dashboard_process(false);
+    let _ = spawn_dashboard_process(DashInitialTab::Default);
 }
 
 fn open_or_focus_dashboard_safe() {
     let dash_only = with_app(|app| app.dashboard_only).unwrap_or(false);
     if dash_only {
-        create_dashboard_window_local(false);
+        create_dashboard_window_local(DashInitialTab::Default);
         return;
     }
     unsafe {
@@ -1349,10 +1389,10 @@ fn open_or_focus_dashboard_safe() {
             }
         }
     }
-    let _ = spawn_dashboard_process(false);
+    let _ = spawn_dashboard_process(DashInitialTab::Default);
 }
 
-fn create_dashboard_window_local(open_sessions_tab: bool) {
+fn create_dashboard_window_local(initial_tab: DashInitialTab) {
     let existing = with_app(|app| {
         app.dash_hwnd
             .map(|h| (h, app.take_pending_win11_frame(), app.self_test_mode))
@@ -1363,11 +1403,20 @@ fn create_dashboard_window_local(open_sessions_tab: bool) {
         with_app(|app| {
             app.icons.apply_dashboard_icons_for_dpi(hwnd, win_dpi);
             app.dash_visible = true;
-            if open_sessions_tab {
-                if let Some(view) = &mut app.dash_view {
-                    view.open_sessions_tab();
+            match initial_tab {
+                DashInitialTab::Default => {}
+                DashInitialTab::Sessions => {
+                    if let Some(view) = &mut app.dash_view {
+                        view.open_sessions_tab();
+                    }
+                    app.pricing_edits.hide_five_edits(hwnd);
                 }
-                app.pricing_edits.hide_five_edits(hwnd);
+                DashInitialTab::Budget => {
+                    if let Some(view) = &mut app.dash_view {
+                        view.open_budget_bridge_tab();
+                    }
+                    app.pricing_edits.hide_five_edits(hwnd);
+                }
             }
         });
         unsafe {
@@ -1455,8 +1504,10 @@ fn create_dashboard_window_local(open_sessions_tab: bool) {
                     app.group_subagents,
                     app.privacy_mode,
                 );
-                if open_sessions_tab {
-                    view.open_sessions_tab();
+                match initial_tab {
+                    DashInitialTab::Default => {}
+                    DashInitialTab::Sessions => view.open_sessions_tab(),
+                    DashInitialTab::Budget => view.open_budget_bridge_tab(),
                 }
                 app.dash_view = Some(view);
                 app.dash_visible = true;
@@ -1477,10 +1528,10 @@ fn create_dashboard_window_local(open_sessions_tab: bool) {
     }
 }
 
-fn open_dashboard_to_sessions_tab_safe() {
+fn open_dashboard_to_tab_safe(initial_tab: DashInitialTab) {
     let dash_only = with_app(|app| app.dashboard_only).unwrap_or(false);
     if dash_only {
-        create_dashboard_window_local(true);
+        create_dashboard_window_local(initial_tab);
         return;
     }
     unsafe {
@@ -1488,7 +1539,17 @@ fn open_dashboard_to_sessions_tab_safe() {
             if !existing.0.is_null() {
                 let _ = ShowWindow(existing, SW_RESTORE);
                 let _ = SetForegroundWindow(existing);
-                let _ = PostMessageW(existing, WM_APP_OPEN_SESSIONS_TAB, WPARAM(0), LPARAM(0));
+                match initial_tab {
+                    DashInitialTab::Default => {
+                        let _ = InvalidateRect(existing, None, false);
+                    }
+                    DashInitialTab::Sessions => {
+                        let _ = PostMessageW(existing, WM_APP_OPEN_SESSIONS_TAB, WPARAM(0), LPARAM(0));
+                    }
+                    DashInitialTab::Budget => {
+                        let _ = PostMessageW(existing, WM_APP_OPEN_BUDGET_TAB, WPARAM(0), LPARAM(0));
+                    }
+                }
                 with_app(|app| {
                     app.dash_visible = true;
                     app.redraw_pill();
@@ -1498,7 +1559,7 @@ fn open_dashboard_to_sessions_tab_safe() {
             }
         }
     }
-    let _ = spawn_dashboard_process(true);
+    let _ = spawn_dashboard_process(initial_tab);
 }
 
 fn hide_dashboard_safe() {
@@ -1655,6 +1716,8 @@ impl AppState {
                 .unwrap_or(self.privacy_mode),
             pill_visible: self.pill_visible,
             tray_hover_mode: self.tray_hover_mode,
+            dock_anchor: self.dock_anchor,
+            top_auto_hide: self.top_auto_hide,
             notifications_enabled: self.notifications_enabled,
             hide_on_fullscreen: self.hide_on_fullscreen,
             monitor_index: self.monitor_index,
@@ -1698,6 +1761,18 @@ impl AppState {
             if !self.pill_hwnd.0.is_null() {
                 unsafe {
                     let _ = KillTimer(self.pill_hwnd, TIMER_TRAY_HOVER);
+                }
+            }
+        }
+        if self.dock_anchor != p.dock_anchor || self.top_auto_hide != p.top_auto_hide {
+            self.dock_anchor = p.dock_anchor;
+            self.top_auto_hide = p.top_auto_hide;
+            self.top_peek_expanded = false;
+            self.top_peek_leave_since = None;
+            self.pill_renderer.invalidate_position();
+            if !self.pill_hwnd.0.is_null() {
+                unsafe {
+                    let _ = KillTimer(self.pill_hwnd, TIMER_TOP_AUTO_HIDE);
                 }
             }
         }
@@ -1927,8 +2002,9 @@ impl AppState {
 
         let paused_power = self.session_locked || self.display_off;
         let pill_vis = self.should_pill_be_visible();
-        let pill_needs_cpu = (self.pill_items & PILL_ITEM_CPU) != 0;
-        let pill_needs_ram = (self.pill_items & PILL_ITEM_RAM) != 0;
+        let peek_collapsed = self.is_top_peek_collapsed();
+        let pill_needs_cpu = !peek_collapsed && (self.pill_items & PILL_ITEM_CPU) != 0;
+        let pill_needs_ram = !peek_collapsed && (self.pill_items & PILL_ITEM_RAM) != 0;
         let recent_active = self
             .recent_activity_until
             .is_some_and(|t| Instant::now() < t);
@@ -1987,6 +2063,97 @@ impl AppState {
         }
     }
 
+    fn is_top_auto_hide_active(&self) -> bool {
+        if self.dashboard_only || self.self_test_mode || self.tray_hover_mode || !self.top_auto_hide
+        {
+            return false;
+        }
+        let scale = (self.pill_dpi / 96.0).max(0.5);
+        let sh = self.pill_renderer.shadow_px();
+        let work = get_work_area(self.monitor_index);
+        is_pill_top_docked(work, self.dock_anchor, self.custom_pos, sh, scale)
+    }
+
+    fn is_top_peek_collapsed(&self) -> bool {
+        self.is_top_auto_hide_active()
+            && !self.top_peek_expanded
+            && !self.dragging
+            && !self.pill_menu_open
+    }
+
+    fn expand_top_peek(&mut self) {
+        if !self.is_top_auto_hide_active() || self.pill_hwnd.0.is_null() {
+            return;
+        }
+        self.top_peek_leave_since = None;
+        if !self.top_peek_expanded {
+            self.top_peek_expanded = true;
+            if self.telemetry_timer_ms == 0
+                && (self.pill_items & (PILL_ITEM_CPU | PILL_ITEM_RAM)) != 0
+            {
+                self.telemetry.sample();
+            }
+            self.redraw_pill();
+            if self.topmost {
+                apply_pill_topmost(self.pill_hwnd, true, false);
+            }
+            set_coalesced_timer(self.pill_hwnd, TIMER_TOP_AUTO_HIDE, 125, 25);
+            self.sync_timers();
+        }
+    }
+
+    fn collapse_top_peek(&mut self) {
+        self.top_peek_expanded = false;
+        self.top_peek_leave_since = None;
+        self.pill_hovered = false;
+        if !self.pill_hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.pill_hwnd, TIMER_TOP_AUTO_HIDE);
+            }
+        }
+        self.redraw_pill();
+        self.sync_timers();
+    }
+
+    fn tick_top_auto_hide_guard(&mut self) {
+        if !self.is_top_auto_hide_active() || !self.top_peek_expanded || self.pill_hwnd.0.is_null() {
+            if !self.pill_hwnd.0.is_null() {
+                unsafe {
+                    let _ = KillTimer(self.pill_hwnd, TIMER_TOP_AUTO_HIDE);
+                }
+            }
+            return;
+        }
+        if self.pill_menu_open || self.dragging {
+            self.top_peek_leave_since = None;
+            return;
+        }
+        let mut pt = POINT::default();
+        unsafe {
+            if GetCursorPos(&mut pt).is_err() {
+                return;
+            }
+        }
+        let (pw, ph) = self.pill_renderer.size_px();
+        let sh = self.pill_renderer.shadow_px();
+        let scale = (self.pill_dpi / 96.0).max(0.5);
+        let mon_idx = monitor_index_for_point(self.pill_pos.0 + pw / 2, self.pill_pos.1 + ph / 2)
+            .unwrap_or(self.monitor_index);
+        let work = get_work_area(mon_idx);
+        if is_cursor_in_top_auto_hide_zone((pt.x, pt.y), work.top, self.pill_pos, pw, ph, sh, scale)
+        {
+            self.top_peek_leave_since = None;
+        } else {
+            match self.top_peek_leave_since {
+                None => self.top_peek_leave_since = Some(Instant::now()),
+                Some(t0) if t0.elapsed() >= Duration::from_millis(320) => {
+                    self.collapse_top_peek();
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn redraw_pill(&mut self) {
         if self.pill_hwnd.0.is_null() || !self.should_pill_be_visible() {
             return;
@@ -2005,12 +2172,15 @@ impl AppState {
             .recent_activity_until
             .map(|t| Instant::now() < t)
             .unwrap_or(false);
+        let top_peek_collapsed = self.is_top_peek_collapsed();
         if let Ok(pos) = self.pill_renderer.render(
             self.pill_hwnd,
             dpi,
             self.monitor_index,
+            self.dock_anchor,
             self.custom_pos,
             flyout_anchor,
+            top_peek_collapsed,
             self.light_theme,
             self.pill_hovered,
             self.dash_visible,
@@ -3289,6 +3459,167 @@ impl AppState {
     }
 }
 
+fn handle_install_statusline_bridge_safe(hwnd: HWND) {
+    let Some(settings_path) = quota::default_agy_cli_settings_path() else {
+        with_app(|app| {
+            if let Some(view) = &mut app.dash_view {
+                view.set_pricing_status("无法定位 ~/.gemini/antigravity-cli/settings.json", true);
+                view.set_banner_status("无法定位 Antigravity CLI 配置目录", true);
+            }
+            app.invalidate_dashboard();
+        });
+        return;
+    };
+    let exe_path = quota::resolve_agy_statusline_exe_path();
+    let cur_status = quota::inspect_cli_statusline_at(&settings_path, &exe_path);
+
+    let (title, body, icon_flag, force_replace) = match &cur_status {
+        quota::CliStatuslineStatus::CliDirMissing => {
+            with_app(|app| {
+                if let Some(view) = &mut app.dash_view {
+                    view.refresh_statusline_bridge_state();
+                    view.set_pricing_status("未检测到 ~/.gemini/antigravity-cli 目录，请先运行一次 agy CLI", true);
+                    view.set_banner_status("未检测到 Antigravity CLI 配置目录", true);
+                }
+                app.invalidate_dashboard();
+            });
+            return;
+        }
+        quota::CliStatuslineStatus::ParseError(err) => {
+            with_app(|app| {
+                if let Some(view) = &mut app.dash_view {
+                    view.refresh_statusline_bridge_state();
+                    view.set_pricing_status(format!("settings.json 解析失败，已中止：{err}"), true);
+                    view.set_banner_status("settings.json 格式异常，为安全已中止写入", true);
+                }
+                app.invalidate_dashboard();
+            });
+            return;
+        }
+        quota::CliStatuslineStatus::ThirdParty { command } => (
+            "检测到已有其他 /statusline 配置",
+            format!(
+                "当前 settings.json 已配置其他 statusLine 命令：\n{command}\n\n\
+                 Gauge 默认不覆盖第三方状态栏。若继续替换，写入前会先自动备份原文件为 settings.json.gauge.bak。\n\n\
+                 确认替换为 Gauge ({}) 吗？",
+                exe_path.display()
+            ),
+            MB_ICONWARNING,
+            true,
+        ),
+        quota::CliStatuslineStatus::ManagedOtherPath { command } => (
+            "更新 Antigravity CLI /statusline 配置",
+            format!(
+                "检测到 settings.json 中的 agy-statusline 路径或格式需要更新：\n{command}\n\n\
+                 将更新为当前无引号兼容格式：\n{}\n\n\
+                 写入前自动备份原文件为 settings.json.gauge.bak，保留其他全部设置。确认更新吗？",
+                quota::format_statusline_command_value(&exe_path)
+            ),
+            MB_ICONQUESTION,
+            false,
+        ),
+        _ => (
+            "一键接入 Antigravity CLI /statusline",
+            format!(
+                "将在 {} 中写入 statusLine 项，指向本机：\n{}\n\n\
+                 • 写入前自动备份原文件为 settings.json.gauge.bak\n\
+                 • 完整保留其他所有字段，绝不触碰账号凭证或数据库\n\
+                 • 之后在面板切换底栏风格不再修改该文件\n\n\
+                 确认一键接入吗？",
+                settings_path.display(),
+                exe_path.display()
+            ),
+            MB_ICONQUESTION,
+            false,
+        ),
+    };
+
+    let title_w = to_wide_null(title);
+    let body_w = to_wide_null(&body);
+    let confirmed = unsafe {
+        MessageBoxW(
+            hwnd,
+            wide_pcwstr(&body_w),
+            wide_pcwstr(&title_w),
+            MB_YESNO | icon_flag,
+        ) == IDYES
+    };
+    if !confirmed {
+        return;
+    }
+
+    let res = quota::install_cli_statusline_at(&settings_path, &exe_path, force_replace);
+    with_app(|app| {
+        if let Some(view) = &mut app.dash_view {
+            view.refresh_statusline_bridge_state();
+            match res {
+                Ok(out) if out.already_current => {
+                    view.set_pricing_status("当前已接入本机 agy-statusline.exe，无需重复写入", false);
+                    view.set_banner_status("当前已接入 Gauge /statusline", false);
+                }
+                Ok(out) => {
+                    let msg = if out.backup_path.is_some() {
+                        "已接入 /statusline（原文件已备份为 settings.json.gauge.bak），在 agy 对话刷新后即同步配额"
+                    } else {
+                        "已接入 /statusline，在 agy CLI 对话刷新后自动同步官方配额"
+                    };
+                    view.set_pricing_status(msg, false);
+                    view.set_banner_status(msg, false);
+                }
+                Err(err) => {
+                    view.set_pricing_status(format!("接入失败：{err}"), true);
+                    view.set_banner_status(format!("接入失败：{err}"), true);
+                }
+            }
+        }
+        app.invalidate_dashboard();
+    });
+}
+
+fn handle_uninstall_statusline_bridge_safe(hwnd: HWND) {
+    let Some(settings_path) = quota::default_agy_cli_settings_path() else {
+        return;
+    };
+    let title_w = to_wide_null("取消 Gauge /statusline 接入");
+    let body = format!(
+        "将从 {} 中移除 Gauge 接入的 statusLine 项（先备份为 settings.json.gauge.bak），其他配置保持不变。\n\n确认取消接入吗？",
+        settings_path.display()
+    );
+    let body_w = to_wide_null(&body);
+    let confirmed = unsafe {
+        MessageBoxW(
+            hwnd,
+            wide_pcwstr(&body_w),
+            wide_pcwstr(&title_w),
+            MB_YESNO | MB_ICONQUESTION,
+        ) == IDYES
+    };
+    if !confirmed {
+        return;
+    }
+    let res = quota::uninstall_cli_statusline_at(&settings_path);
+    with_app(|app| {
+        if let Some(view) = &mut app.dash_view {
+            view.refresh_statusline_bridge_state();
+            match res {
+                Ok(true) => {
+                    let msg = "已取消 Gauge /statusline 接入（原文件已备份为 settings.json.gauge.bak）";
+                    view.set_pricing_status(msg, false);
+                    view.set_banner_status(msg, false);
+                }
+                Ok(false) => {
+                    view.set_pricing_status("未发现 Gauge /statusline 配置", false);
+                }
+                Err(err) => {
+                    view.set_pricing_status(format!("取消接入失败：{err}"), true);
+                    view.set_banner_status(format!("取消接入失败：{err}"), true);
+                }
+            }
+        }
+        app.invalidate_dashboard();
+    });
+}
+
 fn show_export_menu_safe(hwnd: HWND) {
     let pt = with_app(|app| {
         if let Some(r) = app.dash_view.as_ref().and_then(|v| v.export_btn_rect) {
@@ -3323,7 +3654,8 @@ fn show_export_menu_safe(hwnd: HWND) {
         add_item(CMD_EXPORT_CALLS_CSV, "导出当前调用记录 (CSV)...");
         add_item(CMD_EXPORT_DAILY_CSV, "导出每日汇总表 (CSV)...");
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        add_item(CMD_EXPORT_STATUSLINE_CFG, "复制 /statusline 配置片段");
+        add_item(CMD_EXPORT_STATUSLINE_CMD, "复制 /statusline 快捷指令");
+        add_item(CMD_EXPORT_STATUSLINE_CFG, "复制 /statusline 配置片段 (JSON)");
 
         let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenu(
@@ -3344,13 +3676,29 @@ fn show_export_menu_safe(hwnd: HWND) {
         return;
     };
 
+    if cmd == CMD_EXPORT_STATUSLINE_CMD {
+        let tui_cmd = DashboardView::format_statusline_tui_command();
+        if copy_text_to_clipboard(hwnd, &tui_cmd) {
+            with_app(|app| {
+                if let Some(view) = &mut app.dash_view {
+                    view.set_banner_status(
+                        "已复制 /statusline 快捷指令（在 agy 终端内直接粘贴回车即可接入）",
+                        false,
+                    );
+                }
+                app.invalidate_dashboard();
+            });
+        }
+        return;
+    }
+
     if cmd == CMD_EXPORT_STATUSLINE_CFG {
         let snippet = DashboardView::format_statusline_config_snippet();
         if copy_text_to_clipboard(hwnd, &snippet) {
             with_app(|app| {
                 if let Some(view) = &mut app.dash_view {
                     view.set_banner_status(
-                        "已复制 /statusline 配置（粘入 ~/.gemini/antigravity-cli/settings.json 接入 agy 官方配额）",
+                        "已复制 /statusline 配置 JSON（粘入 ~/.gemini/antigravity-cli/settings.json）",
                         false,
                     );
                 }
@@ -3676,6 +4024,9 @@ fn handle_pill_or_tray_context_menu(hwnd: HWND) {
             app.privacy_mode,
             app.pill_visible,
             app.tray_hover_mode,
+            app.dock_anchor,
+            app.custom_pos.is_some(),
+            app.top_auto_hide,
             app.notifications_enabled,
             app.hide_on_fullscreen,
             app.monitor_index,
@@ -3692,6 +4043,9 @@ fn handle_pill_or_tray_context_menu(hwnd: HWND) {
         privacy_mode,
         pill_visible,
         tray_hover_mode,
+        dock_anchor,
+        has_custom_pos,
+        top_auto_hide,
         notifications_enabled,
         hide_on_fullscreen,
         mon,
@@ -3719,6 +4073,9 @@ fn handle_pill_or_tray_context_menu(hwnd: HWND) {
             dash_open,
             pill_visible,
             tray_hover_mode,
+            dock_anchor,
+            has_custom_pos,
+            top_auto_hide,
             light,
             topmost,
             human,
@@ -3738,7 +4095,8 @@ fn handle_pill_or_tray_context_menu(hwnd: HWND) {
         if let Some(cmd) = chosen {
             match cmd {
                 CMD_OPEN_DETAIL => toggle_dashboard_safe(),
-                CMD_OPEN_SESSIONS_TAB => open_dashboard_to_sessions_tab_safe(),
+                CMD_OPEN_BUDGET_BRIDGE => open_dashboard_to_tab_safe(DashInitialTab::Budget),
+                CMD_OPEN_SESSIONS_TAB => open_dashboard_to_tab_safe(DashInitialTab::Sessions),
                 c if (CMD_QUICK_RESUME_BASE..CMD_QUICK_RESUME_BASE + 5).contains(&c) => {
                     let idx = (c - CMD_QUICK_RESUME_BASE) as usize;
                     if let Some(item) = quick_sessions.get(idx) {
@@ -3980,6 +4338,14 @@ fn handle_pill_or_tray_context_menu(hwnd: HWND) {
                             app.tray_pin_retries = 6;
                             app.sync_tray_taskbar_pin();
                         }
+                        app.dock_anchor = DockAnchor::BottomRight;
+                        app.top_peek_expanded = false;
+                        app.top_peek_leave_since = None;
+                        if !app.pill_hwnd.0.is_null() {
+                            unsafe {
+                                let _ = KillTimer(app.pill_hwnd, TIMER_TOP_AUTO_HIDE);
+                            }
+                        }
                         app.pill_visible = true;
                         app.fullscreen_hidden = false;
                         app.custom_pos = None;
@@ -3989,6 +4355,105 @@ fn handle_pill_or_tray_context_menu(hwnd: HWND) {
                             app.redraw_pill();
                         }
                         app.sync_tray_and_alerts();
+                        app.sync_timers();
+                        app.persist_and_sync(hwnd);
+                    });
+                    if topmost {
+                        set_pill_topmost_safe(true, false);
+                        handled_topmost = true;
+                    }
+                }
+                c if (CMD_DOCK_ANCHOR_BASE..CMD_DOCK_ANCHOR_BASE + DockAnchor::ALL.len() as u32)
+                    .contains(&c) =>
+                {
+                    let idx = (c - CMD_DOCK_ANCHOR_BASE) as usize;
+                    if let Some(&anchor) = DockAnchor::ALL.get(idx) {
+                        with_app(|app| {
+                            let left_hover = app.tray_hover_mode;
+                            app.tray_hover_mode = false;
+                            app.hide_tray_hover_flyout();
+                            if left_hover {
+                                app.tray_pin_retries = 6;
+                                app.sync_tray_taskbar_pin();
+                            }
+                            app.dock_anchor = anchor;
+                            app.custom_pos = None;
+                            app.pill_visible = true;
+                            app.fullscreen_hidden = false;
+                            app.pill_renderer.invalidate_position();
+                            if anchor.is_top() && app.top_auto_hide {
+                                // Briefly show the newly docked top capsule before auto-collapsing.
+                                app.top_peek_expanded = true;
+                                app.top_peek_leave_since = None;
+                                if !app.pill_hwnd.0.is_null() {
+                                    set_coalesced_timer(app.pill_hwnd, TIMER_TOP_AUTO_HIDE, 125, 25);
+                                }
+                            } else {
+                                app.top_peek_expanded = false;
+                                app.top_peek_leave_since = None;
+                                if !app.pill_hwnd.0.is_null() {
+                                    unsafe {
+                                        let _ = KillTimer(app.pill_hwnd, TIMER_TOP_AUTO_HIDE);
+                                    }
+                                }
+                            }
+                            let redrew = app.apply_pill_visibility();
+                            if !redrew {
+                                app.redraw_pill();
+                            }
+                            app.sync_tray_and_alerts();
+                            app.sync_timers();
+                            app.persist_and_sync(hwnd);
+                        });
+                        if topmost {
+                            set_pill_topmost_safe(true, false);
+                            handled_topmost = true;
+                        }
+                    }
+                }
+                CMD_TOGGLE_TOP_AUTO_HIDE => {
+                    with_app(|app| {
+                        app.top_auto_hide = !app.top_auto_hide;
+                        if app.top_auto_hide {
+                            let left_hover = app.tray_hover_mode;
+                            app.tray_hover_mode = false;
+                            app.hide_tray_hover_flyout();
+                            if left_hover {
+                                app.tray_pin_retries = 6;
+                                app.sync_tray_taskbar_pin();
+                            }
+                            app.pill_visible = true;
+                            app.fullscreen_hidden = false;
+                            let scale = (app.pill_dpi / 96.0).max(0.5);
+                            let sh = app.pill_renderer.shadow_px();
+                            let work = get_work_area(app.monitor_index);
+                            if !is_pill_top_docked(work, app.dock_anchor, app.custom_pos, sh, scale)
+                            {
+                                // Auto-dock to TopCenter so toggling top auto-hide gives instant feedback.
+                                app.dock_anchor = DockAnchor::TopCenter;
+                                app.custom_pos = None;
+                            }
+                            app.top_peek_expanded = true;
+                            app.top_peek_leave_since = None;
+                            if !app.pill_hwnd.0.is_null() {
+                                set_coalesced_timer(app.pill_hwnd, TIMER_TOP_AUTO_HIDE, 125, 25);
+                            }
+                        } else {
+                            app.top_peek_expanded = false;
+                            app.top_peek_leave_since = None;
+                            if !app.pill_hwnd.0.is_null() {
+                                unsafe {
+                                    let _ = KillTimer(app.pill_hwnd, TIMER_TOP_AUTO_HIDE);
+                                }
+                            }
+                        }
+                        app.pill_renderer.invalidate_position();
+                        let redrew = app.apply_pill_visibility();
+                        if !redrew {
+                            app.redraw_pill();
+                        }
+                        app.sync_tray_and_alerts();
+                        app.sync_timers();
                         app.persist_and_sync(hwnd);
                     });
                     if topmost {
@@ -4102,6 +4567,12 @@ unsafe extern "system" fn pill_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     app.dragging = false;
                     return false;
                 }
+                if app.is_top_peek_collapsed() {
+                    app.expand_top_peek();
+                    app.drag_down = false;
+                    app.dragging = false;
+                    return false;
+                }
                 app.drag_down = true;
                 app.dragging = false;
                 app.drag_start_cursor = (pt.x, pt.y);
@@ -4143,6 +4614,11 @@ unsafe extern "system" fn pill_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         move_target = Some((nx, ny));
                     }
                     return;
+                }
+                if app.is_top_peek_collapsed() {
+                    app.expand_top_peek();
+                } else if app.is_top_auto_hide_active() && app.top_peek_expanded {
+                    app.top_peek_leave_since = None;
                 }
                 if !app.pill_tracking {
                     let mut tme = TRACKMOUSEEVENT {
@@ -4188,8 +4664,18 @@ unsafe extern "system" fn pill_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     let (pw, ph) = app.pill_renderer.size_px();
                     let sh = app.pill_renderer.shadow_px();
                     let settled = clamp_pos_to_work_area(app.pill_pos.0, app.pill_pos.1, pw, ph, sh);
-                    app.pill_pos = settled;
-                    app.custom_pos = Some(settled);
+                    if let Some(mon) = monitor_index_for_point(settled.0 + pw / 2, settled.1 + ph / 2) {
+                        app.monitor_index = mon;
+                    }
+                    let scale = (app.pill_dpi / 96.0).max(0.5);
+                    let work = get_work_area(app.monitor_index);
+                    let (snapped_anchor, snapped_custom) =
+                        snap_dragged_pill_pos(work, settled, pw, ph, sh, scale);
+                    if let Some(anchor) = snapped_anchor {
+                        app.dock_anchor = anchor;
+                    }
+                    app.custom_pos = snapped_custom;
+                    app.pill_renderer.invalidate_position();
                     app.redraw_pill();
                 }
                 app.drag_down = false;
@@ -4212,14 +4698,36 @@ unsafe extern "system" fn pill_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     let (pw, ph) = app.pill_renderer.size_px();
                     let sh = app.pill_renderer.shadow_px();
                     let settled = clamp_pos_to_work_area(app.pill_pos.0, app.pill_pos.1, pw, ph, sh);
-                    app.pill_pos = settled;
                     if let Some(mon) = monitor_index_for_point(settled.0 + pw / 2, settled.1 + ph / 2) {
                         app.monitor_index = mon;
                     }
-                    app.custom_pos = Some(settled);
+                    let scale = (app.pill_dpi / 96.0).max(0.5);
+                    let work = get_work_area(app.monitor_index);
+                    let (snapped_anchor, snapped_custom) =
+                        snap_dragged_pill_pos(work, settled, pw, ph, sh, scale);
+                    if let Some(anchor) = snapped_anchor {
+                        app.dock_anchor = anchor;
+                    }
+                    app.custom_pos = snapped_custom;
                     app.pill_renderer.invalidate_position();
+                    if app.is_top_auto_hide_active() {
+                        app.top_peek_expanded = true;
+                        app.top_peek_leave_since = None;
+                        if !app.pill_hwnd.0.is_null() {
+                            set_coalesced_timer(app.pill_hwnd, TIMER_TOP_AUTO_HIDE, 125, 25);
+                        }
+                    } else {
+                        app.top_peek_expanded = false;
+                        app.top_peek_leave_since = None;
+                        if !app.pill_hwnd.0.is_null() {
+                            unsafe {
+                                let _ = KillTimer(app.pill_hwnd, TIMER_TOP_AUTO_HIDE);
+                            }
+                        }
+                    }
+                    app.redraw_pill();
                     app.persist_and_sync(hwnd);
-                    moved = Some(settled);
+                    moved = Some(app.pill_pos);
                 }
                 (was, moved, app.topmost)
             })
@@ -4357,10 +4865,9 @@ unsafe extern "system" fn pill_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             LRESULT(0)
         }
         WM_APP_ACTIVATE_INSTANCE => {
-            if wparam.0 != 0 {
-                open_dashboard_to_sessions_tab_safe();
-            } else {
-                open_or_focus_dashboard_safe();
+            match DashInitialTab::from_wparam(wparam.0) {
+                DashInitialTab::Default => open_or_focus_dashboard_safe(),
+                tab => open_dashboard_to_tab_safe(tab),
             }
             LRESULT(0)
         }
@@ -4438,6 +4945,11 @@ unsafe extern "system" fn pill_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 TIMER_TRAY_HOVER => {
                     with_app(|app| {
                         app.tick_tray_hover_guard();
+                    });
+                }
+                TIMER_TOP_AUTO_HIDE => {
+                    with_app(|app| {
+                        app.tick_top_auto_hide_guard();
                     });
                 }
                 TIMER_PILL_SURFACE_IDLE => {
@@ -4736,6 +5248,14 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     show_export_menu_safe(hwnd);
                     return LRESULT(0);
                 }
+                if matches!(act, ClickAction::InstallStatuslineBridge) {
+                    handle_install_statusline_bridge_safe(hwnd);
+                    return LRESULT(0);
+                }
+                if matches!(act, ClickAction::UninstallStatuslineBridge) {
+                    handle_uninstall_statusline_bridge_safe(hwnd);
+                    return LRESULT(0);
+                }
                 if let ClickAction::SessionMoreMenu(cid) = act {
                     let anchor = with_app(|app| {
                         app.dash_view
@@ -4967,6 +5487,16 @@ unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             with_app(|app| {
                 if let Some(view) = &mut app.dash_view {
                     view.open_sessions_tab();
+                }
+                app.pricing_edits.hide_five_edits(hwnd);
+                app.invalidate_dashboard();
+            });
+            LRESULT(0)
+        }
+        WM_APP_OPEN_BUDGET_TAB => {
+            with_app(|app| {
+                if let Some(view) = &mut app.dash_view {
+                    view.open_budget_bridge_tab();
                 }
                 app.pricing_edits.hide_five_edits(hwnd);
                 app.invalidate_dashboard();
@@ -5319,12 +5849,14 @@ struct CliOpts {
     no_archive: bool,
     mini: Option<bool>,
     tray_hover: Option<bool>,
+    dock_anchor: Option<DockAnchor>,
+    top_auto_hide: Option<bool>,
     light: Option<bool>,
     cost_mode: Option<bool>,
     privacy_mode: Option<bool>,
     open_detail: bool,
     dashboard_only: bool,
-    start_sessions_tab: bool,
+    start_tab: DashInitialTab,
     human: Option<bool>,
     monitor: Option<usize>,
     allow_multiple: bool,
@@ -5349,12 +5881,14 @@ where
         no_archive: false,
         mini: None,
         tray_hover: None,
+        dock_anchor: None,
+        top_auto_hide: None,
         light: None,
         cost_mode: None,
         privacy_mode: None,
         open_detail: false,
         dashboard_only: false,
-        start_sessions_tab: false,
+        start_tab: DashInitialTab::Default,
         human: None,
         monitor: None,
         allow_multiple: false,
@@ -5379,7 +5913,15 @@ where
         }
         if let Some(tab) = arg.strip_prefix("--tab=") {
             if tab.eq_ignore_ascii_case("sessions") {
-                opts.start_sessions_tab = true;
+                opts.start_tab = DashInitialTab::Sessions;
+            } else if tab.eq_ignore_ascii_case("budget") || tab.eq_ignore_ascii_case("statusline") {
+                opts.start_tab = DashInitialTab::Budget;
+            }
+            continue;
+        }
+        if let Some(dock) = arg.strip_prefix("--dock=") {
+            if let Some(a) = DockAnchor::from_cli_str(dock) {
+                opts.dock_anchor = Some(a);
             }
             continue;
         }
@@ -5389,6 +5931,15 @@ where
             "--mini" => opts.mini = Some(true),
             "--tray-hover" => opts.tray_hover = Some(true),
             "--no-tray-hover" => opts.tray_hover = Some(false),
+            "--dock" => {
+                if let Some(v) = args.next() {
+                    if let Some(a) = DockAnchor::from_cli_str(&v) {
+                        opts.dock_anchor = Some(a);
+                    }
+                }
+            }
+            "--top-auto-hide" => opts.top_auto_hide = Some(true),
+            "--no-top-auto-hide" => opts.top_auto_hide = Some(false),
             "--light" => opts.light = Some(true),
             "--dark" => opts.light = Some(false),
             "--cost" | "--usd" => opts.cost_mode = Some(true),
@@ -5415,7 +5966,9 @@ where
             "--tab" => {
                 if let Some(v) = args.next() {
                     if v.eq_ignore_ascii_case("sessions") {
-                        opts.start_sessions_tab = true;
+                        opts.start_tab = DashInitialTab::Sessions;
+                    } else if v.eq_ignore_ascii_case("budget") || v.eq_ignore_ascii_case("statusline") {
+                        opts.start_tab = DashInitialTab::Budget;
                     }
                 }
             }
@@ -5731,6 +6284,9 @@ fn print_cli_help() {
   --open-detail              启动时自动打开详情面板\n\
   --tray-hover               托盘悬停模式（指针悬停托盘图标浮出胶囊）\n\
   --no-tray-hover            常驻桌面悬浮胶囊模式\n\
+  --dock <位置>              指定停靠锚点（top-center|top-right|top-left|bottom-right|bottom-left）\n\
+  --top-auto-hide            开启顶边自动隐藏（鼠标碰屏幕顶边展开）\n\
+  --no-top-auto-hide         关闭顶边自动隐藏\n\
   --light / --dark           浅色纸感 (Warm Paper) / 暖炭黑 (Obsidian) 主题\n\
   --cost / --tokens          默认美元费用视图 / Token 数量视图\n\
   --redact / --no-redact     开启 / 关闭一键脱敏模式\n\
@@ -5772,15 +6328,26 @@ fn run_app(opts: CliOpts) -> Result<()> {
                             if !existing.0.is_null() {
                                 let _ = ShowWindow(existing, SW_RESTORE);
                                 let _ = SetForegroundWindow(existing);
-                                if opts.start_sessions_tab {
-                                    let _ = PostMessageW(
-                                        existing,
-                                        WM_APP_OPEN_SESSIONS_TAB,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
-                                } else {
-                                    let _ = InvalidateRect(existing, None, false);
+                                match opts.start_tab {
+                                    DashInitialTab::Sessions => {
+                                        let _ = PostMessageW(
+                                            existing,
+                                            WM_APP_OPEN_SESSIONS_TAB,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                    DashInitialTab::Budget => {
+                                        let _ = PostMessageW(
+                                            existing,
+                                            WM_APP_OPEN_BUDGET_TAB,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                    DashInitialTab::Default => {
+                                        let _ = InvalidateRect(existing, None, false);
+                                    }
                                 }
                             }
                         }
@@ -5799,7 +6366,7 @@ fn run_app(opts: CliOpts) -> Result<()> {
                                 let _ = PostMessageW(
                                     pill,
                                     WM_APP_ACTIVATE_INSTANCE,
-                                    WPARAM(usize::from(opts.start_sessions_tab)),
+                                    WPARAM(opts.start_tab.to_wparam()),
                                     LPARAM(0),
                                 );
                             }
@@ -5837,6 +6404,17 @@ fn run_app(opts: CliOpts) -> Result<()> {
     }
     if let Some(v) = opts.tray_hover {
         prefs.tray_hover_mode = v;
+    }
+    if let Some(anchor) = opts.dock_anchor {
+        prefs.dock_anchor = anchor;
+        prefs.custom_pos = None;
+        prefs.tray_hover_mode = false;
+    }
+    if let Some(v) = opts.top_auto_hide {
+        prefs.top_auto_hide = v;
+        if v && !prefs.dock_anchor.is_top() && prefs.custom_pos.is_none() {
+            prefs.dock_anchor = DockAnchor::TopCenter;
+        }
     }
     if let Some(v) = opts.light {
         prefs.light_theme = v;
@@ -6110,8 +6688,10 @@ fn run_app(opts: CliOpts) -> Result<()> {
                 prefs.group_subagents,
                 prefs.privacy_mode,
             );
-            if opts.start_sessions_tab {
-                v.open_sessions_tab();
+            match opts.start_tab {
+                DashInitialTab::Default => {}
+                DashInitialTab::Sessions => v.open_sessions_tab(),
+                DashInitialTab::Budget => v.open_budget_bridge_tab(),
             }
             Some(v)
         } else {
@@ -6154,6 +6734,10 @@ fn run_app(opts: CliOpts) -> Result<()> {
             tray_hover_leave_since: None,
             tray_hover_suppress_until: None,
             tray_pin_retries: 6,
+            dock_anchor: prefs.dock_anchor,
+            top_auto_hide: prefs.top_auto_hide,
+            top_peek_expanded: false,
+            top_peek_leave_since: None,
             fullscreen_hidden: false,
             notifications_enabled: prefs.notifications_enabled,
             hide_on_fullscreen: prefs.hide_on_fullscreen,
@@ -6233,7 +6817,7 @@ fn run_app(opts: CliOpts) -> Result<()> {
                     notify_pill_dash_state(true);
                 }
             } else {
-                create_dashboard_window_local(opts.start_sessions_tab);
+                create_dashboard_window_local(opts.start_tab);
             }
 
             if opts.self_test_dash {
@@ -6730,7 +7314,7 @@ mod tests {
             false,
         );
         assert!(parsed.dashboard_only);
-        assert!(parsed.start_sessions_tab);
+        assert_eq!(parsed.start_tab, DashInitialTab::Sessions);
         assert!(parsed.self_test_dash);
         assert!(parsed.self_test_quick);
         assert_eq!(
@@ -6738,9 +7322,18 @@ mod tests {
             vec!["--no-archive", "--agy-only", "--pricing", "p.json", "--data-dir", r"C:\tmp\d"]
         );
 
-        let eq = parse_args_from(["--tab=Sessions", "--agents=claude"], false);
-        assert!(eq.start_sessions_tab);
+        let eq = parse_args_from(
+            ["--tab=Sessions", "--agents=claude", "--dock=top-center", "--top-auto-hide"],
+            false,
+        );
+        assert_eq!(eq.start_tab, DashInitialTab::Sessions);
+        assert_eq!(eq.dock_anchor, Some(DockAnchor::TopCenter));
+        assert_eq!(eq.top_auto_hide, Some(true));
         assert_eq!(eq.forward_args, vec!["--agents=claude"]);
+
+        let budget_tab = parse_args_from(["--tab", "budget", "--dock", "top-right"], false);
+        assert_eq!(budget_tab.start_tab, DashInitialTab::Budget);
+        assert_eq!(budget_tab.dock_anchor, Some(DockAnchor::TopRight));
 
         assert_eq!(
             parse_dash_child_ok_line(

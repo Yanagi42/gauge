@@ -39,7 +39,12 @@ use crate::pricing::{
     fmt_cost, fmt_cost_compact, fmt_rate_plain, fmt_usd, fmt_usd_compact, fmt_usd_precise,
     CostBreakdown, PriceSource, PricingTableRow,
 };
-use crate::quota::{fmt_countdown, AlertSeverity, BudgetConfig, QuotaProvenance};
+use crate::quota::{
+    default_statusline_config_path, fmt_countdown, format_statusline_settings_snippet,
+    format_tui_statusline_command, inspect_default_cli_statusline, load_statusline_config,
+    resolve_agy_statusline_exe_path, save_statusline_config, AlertSeverity, BudgetConfig,
+    CliStatuslineStatus, QuotaProvenance, StatuslineConfig, StatuslineStyle,
+};
 use crate::stats::{
     compute_active_duration_secs, compute_primary_model, filter_snapshot_range, fmt_commas,
     fmt_compact, fmt_duration_short, fmt_gap, fmt_num, is_compaction_model, iso_week_bounds,
@@ -890,6 +895,10 @@ pub enum ClickAction {
     SaveBudgetEntry,
     ClearBudgetEntry,
     CopyStatuslineConfig,
+    CopyStatuslineCommand,
+    InstallStatuslineBridge,
+    UninstallStatuslineBridge,
+    SetStatuslineStyle(StatuslineStyle),
     ExportMenu,
     ApplyCustomDate,
     ClearSearch,
@@ -1232,6 +1241,8 @@ pub struct DashboardView {
     hero_block4_layout: Option<HeroBlock4Layout>,
     last_full_paint: Option<Instant>,
     had_active_toast: bool,
+    pub cli_statusline_status: CliStatuslineStatus,
+    pub statusline_cfg: StatuslineConfig,
 }
 
 /// Compact human-scannable Chinese relative timestamp for session rows (`刚刚`/`3m前`/`2h前`/`昨天`/`04/12`).
@@ -1542,6 +1553,17 @@ impl DashboardView {
             hero_block4_layout: None,
             last_full_paint: None,
             had_active_toast: false,
+            cli_statusline_status: inspect_default_cli_statusline(),
+            statusline_cfg: default_statusline_config_path()
+                .map(|p| load_statusline_config(&p))
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn refresh_statusline_bridge_state(&mut self) {
+        self.cli_statusline_status = inspect_default_cli_statusline();
+        if let Some(p) = default_statusline_config_path() {
+            self.statusline_cfg = load_statusline_config(&p);
         }
     }
 
@@ -2892,17 +2914,13 @@ impl DashboardView {
     }
 
     pub fn format_statusline_config_snippet() -> String {
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("agy-statusline.exe")));
-        let path_str = exe_dir
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "agy-statusline.exe".to_string());
-        let escaped = path_str.replace('\\', "\\\\");
-        format!(
-            "{{\n  \"statusLine\": {{\n    \"type\": \"command\",\n    \"command\": \"\\\"{}\\\"\",\n    \"stack_with_default\": false\n  }}\n}}",
-            escaped
-        )
+        let exe = resolve_agy_statusline_exe_path();
+        format_statusline_settings_snippet(&exe)
+    }
+
+    pub fn format_statusline_tui_command() -> String {
+        let exe = resolve_agy_statusline_exe_path();
+        format_tui_statusline_command(&exe)
     }
 
     pub fn export_sessions_csv(&self, snapshot: Option<&ScanSnapshot>) -> String {
@@ -3453,6 +3471,17 @@ impl DashboardView {
         self.maybe_release_calls_cache();
     }
 
+    pub fn open_budget_bridge_tab(&mut self) {
+        self.active_tab = Tab::Models;
+        self.prev_token_tab = Tab::Models;
+        self.model_view = ModelViewMode::Budget;
+        self.scroll_rows = 0;
+        self.scrollbar_drag_grab_y = None;
+        self.scrollbar_hovered = false;
+        self.refresh_statusline_bridge_state();
+        self.maybe_release_calls_cache();
+    }
+
     pub fn hit_test_click(&self, x: f32, y: f32) -> Option<ClickAction> {
         for hb in self.hit_boxes.iter().rev() {
             if hit_rect(&hb.rect, x, y) {
@@ -3528,6 +3557,9 @@ impl DashboardView {
             ClickAction::SelectModelView(mode) => {
                 self.model_view = mode;
                 self.scroll_rows = 0;
+                if mode == ModelViewMode::Budget {
+                    self.refresh_statusline_bridge_state();
+                }
                 (false, false)
             }
             ClickAction::OpenPricingTable => {
@@ -3542,16 +3574,47 @@ impl DashboardView {
                 self.prev_token_tab = Tab::Models;
                 self.model_view = ModelViewMode::Budget;
                 self.scroll_rows = 0;
+                self.refresh_statusline_bridge_state();
                 (false, false)
             }
             ClickAction::CopyStatuslineConfig => {
                 let snippet = Self::format_statusline_config_snippet();
                 if copy_text_to_clipboard(hwnd, &snippet) {
                     self.set_banner_status(
-                        "已复制 /statusline 配置（粘入 ~/.gemini/antigravity-cli/settings.json 接入 agy 官方配额）",
+                        "已复制 /statusline 配置 JSON（粘入 ~/.gemini/antigravity-cli/settings.json）",
                         false,
                     );
                     self.set_pricing_status("已复制 Antigravity CLI /statusline 配置片段到剪贴板", false);
+                }
+                (false, false)
+            }
+            ClickAction::CopyStatuslineCommand => {
+                let cmd = Self::format_statusline_tui_command();
+                if copy_text_to_clipboard(hwnd, &cmd) {
+                    self.set_banner_status(
+                        "已复制 /statusline 快捷指令（在 agy 终端内直接粘贴回车即可接入）",
+                        false,
+                    );
+                    self.set_pricing_status("已复制 /statusline 指令到剪贴板，在 agy 内粘贴回车即可", false);
+                }
+                (false, false)
+            }
+            ClickAction::SetStatuslineStyle(style) => {
+                let mut next = self.statusline_cfg;
+                next.style = style;
+                if let Some(path) = default_statusline_config_path() {
+                    match save_statusline_config(&path, &next) {
+                        Ok(()) => {
+                            self.statusline_cfg = next;
+                            self.set_pricing_status(
+                                format!("已切换 agy 底栏风格为「{}」（下次底栏刷新生效）", style.label_cn()),
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            self.set_pricing_status(format!("保存底栏风格失败：{err}"), true);
+                        }
+                    }
                 }
                 (false, false)
             }
@@ -3566,6 +3629,8 @@ impl DashboardView {
             | ClickAction::ResetPricingEntry
             | ClickAction::SaveBudgetEntry
             | ClickAction::ClearBudgetEntry
+            | ClickAction::InstallStatuslineBridge
+            | ClickAction::UninstallStatuslineBridge
             | ClickAction::ExportMenu
             | ClickAction::ApplyCustomDate
             | ClickAction::TogglePinSession(_)
@@ -5068,44 +5133,112 @@ impl DashboardView {
                     draw_pace_bar(rt, theme, rect_f(inner_l, cy + 19.0, inner_w, 6.0), used_p as f32, None, bar_col);
                     let sl_btn = rect_f(inner_l, (split_y - 21.0).max(cy + 34.0), inner_w, 18.0);
                     let sl_hov = self.mouse_dip.map(|(mx, my)| hit_rect(&sl_btn, mx, my)).unwrap_or(false);
+                    let (hint_txt, hint_act) = match &self.cli_statusline_status {
+                        CliStatuslineStatus::ManagedCurrent { .. } => (
+                            "已接入 /statusline，在 agy 对话刷新后自动显示官方配额 · 管理 ›",
+                            ClickAction::OpenBudgetView,
+                        ),
+                        CliStatuslineStatus::ThirdParty { .. } => (
+                            "检测到其他 /statusline 配置（已保护）· 前往桥接管理 ›",
+                            ClickAction::OpenBudgetView,
+                        ),
+                        CliStatuslineStatus::CliDirMissing => (
+                            "复制 /statusline 指令，接入 Antigravity CLI 官方配额 ›",
+                            ClickAction::CopyStatuslineCommand,
+                        ),
+                        _ => (
+                            "一键接入 /statusline，同步 Antigravity CLI 官方配额 ›",
+                            ClickAction::InstallStatuslineBridge,
+                        ),
+                    };
                     draw_text(
                         rt,
-                        "复制 /statusline 配置，接入 Antigravity CLI 官方配额 ›",
+                        hint_txt,
                         &fonts.ui_micro,
                         sl_btn,
                         if sl_hov { theme.accent } else { theme.muted },
                     );
                     self.hit_boxes.push(HitBox {
                         rect: sl_btn,
-                        action: ClickAction::CopyStatuslineConfig,
+                        action: hint_act,
                     });
                 } else {
+                    let (title_txt, title_col, sub_txt, primary_lbl, primary_act, secondary_lbl, secondary_act) =
+                        match &self.cli_statusline_status {
+                            CliStatuslineStatus::ManagedCurrent { .. } => (
+                                "已接入 Antigravity CLI /statusline",
+                                theme.sage,
+                                "在 agy CLI 发起一次对话或刷新状态栏后，自动同步官方余量",
+                                "风格与桥接设置",
+                                ClickAction::OpenBudgetView,
+                                Some(("复制命令", ClickAction::CopyStatuslineCommand)),
+                                None::<()>,
+                            ),
+                            CliStatuslineStatus::ManagedOtherPath { .. } => (
+                                "Antigravity CLI /statusline 路径已变更",
+                                theme.warn,
+                                "检测到配置指向旧目录的 agy-statusline，点下方一键更新",
+                                "一键更新桥接路径",
+                                ClickAction::InstallStatuslineBridge,
+                                Some(("桥接设置", ClickAction::OpenBudgetView)),
+                                None,
+                            ),
+                            CliStatuslineStatus::ThirdParty { .. } => (
+                                "检测到其他 /statusline 配置（已保护）",
+                                theme.warn,
+                                "Gauge 不会覆盖你现有的第三方状态栏，可到桥接页查看或备份替换",
+                                "前往桥接管理",
+                                ClickAction::OpenBudgetView,
+                                Some(("复制命令", ClickAction::CopyStatuslineCommand)),
+                                None,
+                            ),
+                            CliStatuslineStatus::CliDirMissing => (
+                                "未检测到 Antigravity CLI 配置目录",
+                                theme.text,
+                                "先运行一次 agy CLI，或在 agy 内粘贴 /statusline 指令手动接入",
+                                "复制 /statusline 指令",
+                                ClickAction::CopyStatuslineCommand,
+                                Some(("预算设置", ClickAction::OpenBudgetView)),
+                                None,
+                            ),
+                            _ => (
+                                "Antigravity CLI /statusline 未接入",
+                                theme.text,
+                                "点下方一键接入（写入前自动备份，仅改 statusLine 项，绝不碰凭证）",
+                                "一键接入 /statusline",
+                                ClickAction::InstallStatuslineBridge,
+                                Some(("复制命令", ClickAction::CopyStatuslineCommand)),
+                                None,
+                            ),
+                        };
+                    let _ = secondary_act;
                     draw_text(
                         rt,
-                        "Antigravity CLI /statusline 配额桥接未接入",
+                        title_txt,
                         &fonts.ui_small,
                         rect_f(inner_l, cy + 2.0, inner_w, 16.0),
-                        theme.text,
+                        title_col,
                     );
                     draw_text(
                         rt,
-                        "仅桥接 agy 官方余量；每日/每周美元预算汇总全部已发现 Agent",
+                        sub_txt,
                         &fonts.ui_micro,
                         rect_f(inner_l, cy + 21.0, inner_w, 14.0),
                         theme.muted,
                     );
+                    let btn_y = (split_y - 25.0).max(cy + 40.0);
                     let btn_w = 136.0_f32.min(inner_w);
-                    let sl_btn = rect_f(inner_l, (split_y - 25.0).max(cy + 40.0), btn_w, 21.0);
-                    self.draw_ghost_btn(
-                        rt,
-                        fonts,
-                        theme,
-                        sl_btn,
-                        "复制 /statusline 配置",
-                        true,
-                        ClickAction::CopyStatuslineConfig,
-                    );
+                    let sl_btn = rect_f(inner_l, btn_y, btn_w, 21.0);
+                    self.draw_ghost_btn(rt, fonts, theme, sl_btn, primary_lbl, true, primary_act);
                     stroke_round_rect(rt, sl_btn, 6.0, with_alpha(theme.accent, 0.55), 0.8);
+                    if let Some((sec_lbl, sec_act)) = secondary_lbl {
+                        let sec_x = sl_btn.right + 8.0;
+                        let sec_w = (inner_l + inner_w - sec_x).min(78.0);
+                        if sec_w >= 54.0 {
+                            let sec_r = rect_f(sec_x, btn_y, sec_w, 21.0);
+                            self.draw_ghost_btn(rt, fonts, theme, sec_r, sec_lbl, false, sec_act);
+                        }
+                    }
                 }
             }
             OverviewTopMode::WeeklyCompare => {
@@ -7199,15 +7332,19 @@ impl DashboardView {
         now_local: DateTime<Local>,
     ) {
         let bw = body.right - body.left;
-        let edit_h = 136.0;
+        let edit_h = 156.0;
         let edit_c = rect_f(body.left, body.top, bw, edit_h);
         fill_round_rect(rt, edit_c, 10.0, theme.surface);
         stroke_round_rect(rt, edit_c, 10.0, theme.border, 1.0);
 
         let toggle_end = self.draw_model_view_toggle(rt, fonts, theme, edit_c.left, edit_c.top);
 
-        let copy_sl_r = rect_f(edit_c.right - 140.0, edit_c.top + 9.0, 126.0, 22.0);
-        self.draw_ghost_btn(rt, fonts, theme, copy_sl_r, "复制 /statusline 配置", true, ClickAction::CopyStatuslineConfig);
+        let copy_json_w = 78.0;
+        let copy_cmd_w = 88.0;
+        let copy_json_r = rect_f(edit_c.right - 16.0 - copy_json_w, edit_c.top + 9.0, copy_json_w, 22.0);
+        let copy_cmd_r = rect_f(copy_json_r.left - 6.0 - copy_cmd_w, edit_c.top + 9.0, copy_cmd_w, 22.0);
+        self.draw_ghost_btn(rt, fonts, theme, copy_cmd_r, "复制 /statusline", false, ClickAction::CopyStatuslineCommand);
+        self.draw_ghost_btn(rt, fonts, theme, copy_json_r, "复制 JSON", false, ClickAction::CopyStatuslineConfig);
 
         let active_status = self
             .pricing_status
@@ -7223,7 +7360,7 @@ impl DashboardView {
             ),
         };
         let st_l = toggle_end + 10.0;
-        let st_w = (copy_sl_r.left - 10.0 - st_l).max(80.0);
+        let st_w = (copy_cmd_r.left - 10.0 - st_l).max(60.0);
         draw_text(rt, &st_text, &fonts.ui_small, rect_f(st_l, edit_c.top + 10.0, st_w, 20.0), st_col);
 
         let inner_l = edit_c.left + 16.0;
@@ -7286,27 +7423,155 @@ impl DashboardView {
         draw_text(rt, "清空预算", &fonts.ui_small_center, r_clear, if clear_hov { theme.text } else { theme.sub });
         self.hit_boxes.push(HitBox { rect: r_clear, action: ClickAction::ClearBudgetEntry });
 
+        // Graphical `/statusline` bridge bar: live status + 1-click install/uninstall + style picker.
+        let bar_y = edit_c.top + 91.0;
+        let bar_h = 30.0;
+        let bar_r = rect_f(inner_l, bar_y, inner_r - inner_l, bar_h);
+        fill_round_rect(rt, bar_r, 7.0, theme.surface_subtle);
+        stroke_round_rect(rt, bar_r, 7.0, theme.border, 0.8);
+
+        let (action_lbl, action_kind, action_accent, action_warn) = match &self.cli_statusline_status {
+            CliStatuslineStatus::ManagedCurrent { .. } => {
+                ("取消接入", ClickAction::UninstallStatuslineBridge, false, false)
+            }
+            CliStatuslineStatus::ManagedOtherPath { .. } => {
+                ("更新路径", ClickAction::InstallStatuslineBridge, true, false)
+            }
+            CliStatuslineStatus::ThirdParty { .. } => {
+                ("替换接入", ClickAction::InstallStatuslineBridge, false, true)
+            }
+            CliStatuslineStatus::CliDirMissing => {
+                ("复制指令", ClickAction::CopyStatuslineCommand, false, false)
+            }
+            _ => ("一键接入", ClickAction::InstallStatuslineBridge, true, false),
+        };
+        let act_w = 74.0;
+        let act_r = rect_f(bar_r.right - 6.0 - act_w, bar_y + 4.0, act_w, 22.0);
+        let act_hov = self.mouse_dip.map(|(mx, my)| hit_rect(&act_r, mx, my)).unwrap_or(false);
+        let (act_bg, act_bd, act_fg) = if action_accent {
+            (
+                if act_hov { theme.accent } else { theme.accent_soft },
+                theme.accent,
+                if act_hov { theme.bg } else { theme.accent },
+            )
+        } else if action_warn {
+            (
+                if act_hov { with_alpha(theme.warn, 0.22) } else { theme.surface },
+                with_alpha(theme.warn, 0.65),
+                theme.warn,
+            )
+        } else {
+            (
+                if act_hov { theme.hover } else { theme.surface },
+                theme.border,
+                if act_hov { theme.text } else { theme.sub },
+            )
+        };
+        fill_round_rect(rt, act_r, 5.5, act_bg);
+        stroke_round_rect(rt, act_r, 5.5, act_bd, 0.9);
+        draw_text(rt, action_lbl, &fonts.ui_small_center, act_r, act_fg);
+        self.hit_boxes.push(HitBox { rect: act_r, action: action_kind });
+
+        // Style segmented control (`胶囊` | `进度条` | `极简`) saved to app-local `statusline_config.json`.
+        let seg_w = 148.0;
+        let seg_r = rect_f(act_r.left - 8.0 - seg_w, bar_y + 4.0, seg_w, 22.0);
+        fill_round_rect(rt, seg_r, 5.5, theme.surface);
+        stroke_round_rect(rt, seg_r, 5.5, theme.border, 0.8);
+        let each_w = (seg_w - 4.0) / 3.0;
+        for (idx, st) in StatuslineStyle::ALL.iter().enumerate() {
+            let sr = rect_f(seg_r.left + 2.0 + each_w * idx as f32, seg_r.top + 2.0, each_w, 18.0);
+            let active = self.statusline_cfg.style == *st;
+            let hov = self.mouse_dip.map(|(mx, my)| hit_rect(&sr, mx, my)).unwrap_or(false);
+            if active {
+                fill_round_rect(rt, sr, 4.0, theme.accent_soft);
+            } else if hov {
+                fill_round_rect(rt, sr, 4.0, theme.hover);
+            }
+            let col = if active {
+                theme.accent
+            } else if hov {
+                theme.text
+            } else {
+                theme.muted
+            };
+            draw_text(rt, st.label_cn(), &fonts.ui_small_center, sr, col);
+            self.hit_boxes.push(HitBox {
+                rect: sr,
+                action: ClickAction::SetStatuslineStyle(*st),
+            });
+        }
+        let style_lbl_r = rect_f(seg_r.left - 56.0, bar_y + 7.0, 52.0, 16.0);
+        draw_text(rt, "底栏风格", &fonts.ui_micro, style_lbl_r, theme.muted);
+
         let now_utc = Utc::now();
-        let sl_summary = match snapshot.statusline.as_ref() {
-            Some(sl) => {
+        let (dot_col, sl_summary) = match (&self.cli_statusline_status, snapshot.statusline.as_ref()) {
+            (CliStatuslineStatus::ManagedCurrent { .. }, Some(sl)) => {
                 let prov = sl.provenance(now_utc);
                 let age = fmt_duration_short(sl.age_secs(now_utc).max(0) as u64);
                 let b_txt: Vec<String> = sl
                     .buckets
                     .iter()
                     .filter(|b| !b.disabled)
-                    .take(3)
+                    .take(2)
                     .filter_map(|b| b.remaining_pct().map(|p| format!("{} {:.0}%", b.label, p)))
                     .collect();
-                format!(
-                    "Antigravity CLI /statusline 桥接（仅 agy 官方配额）：{}（{}前更新） · {}",
-                    prov.label_cn(),
-                    age,
-                    if b_txt.is_empty() { "尚无配额池字段".into() } else { b_txt.join(" · ") }
+                (
+                    theme.sage,
+                    format!(
+                        "agy /statusline 已接入 · {}（{}前）{}",
+                        prov.label_cn(),
+                        age,
+                        if b_txt.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", b_txt.join(" · "))
+                        }
+                    ),
                 )
             }
-            None => "Antigravity CLI /statusline 桥接（仅 agy 官方配额）：未接入 · 粘入 settings.json 即可同步真实余量".into(),
+            (CliStatuslineStatus::ManagedCurrent { .. }, None) => (
+                theme.sage,
+                "agy /statusline 已接入 · 在 agy CLI 发起一次对话即自动同步官方配额".into(),
+            ),
+            (CliStatuslineStatus::ManagedOtherPath { .. }, _) => (
+                theme.warn,
+                "agy /statusline 指向旧目录 · 点右侧「更新路径」同步到当前程序".into(),
+            ),
+            (CliStatuslineStatus::ThirdParty { .. }, _) => (
+                theme.warn,
+                "检测到其他 /statusline 配置（已自动保护未覆盖）· 可点「替换接入」先备份再切换".into(),
+            ),
+            (CliStatuslineStatus::CliDirMissing, _) => (
+                theme.muted,
+                "未检测到 ~/.gemini/antigravity-cli 目录 · 运行一次 agy CLI 后可一键接入".into(),
+            ),
+            (CliStatuslineStatus::ParseError(err), _) => (
+                theme.danger,
+                format!("settings.json 读取异常（已保护未写入）：{err}"),
+            ),
+            (CliStatuslineStatus::NotConfigured, Some(sl)) => {
+                let age = fmt_duration_short(sl.age_secs(now_utc).max(0) as u64);
+                (
+                    theme.accent,
+                    format!("agy /statusline 未配置（沿用 {}前缓存）· 点右侧「一键接入」自动备份配置", age),
+                )
+            }
+            (CliStatuslineStatus::NotConfigured, None) => (
+                theme.muted,
+                "agy /statusline 未接入 · 点右侧「一键接入」（写入前自动备份，仅修改 statusLine 字段）".into(),
+            ),
         };
+        fill_circle(rt, bar_r.left + 12.0, bar_y + bar_h * 0.5, 3.0, dot_col);
+        let summary_l = bar_r.left + 22.0;
+        let summary_w = (style_lbl_r.left - 8.0 - summary_l).max(80.0);
+        draw_text(
+            rt,
+            &sl_summary,
+            &fonts.ui_micro,
+            rect_f(summary_l, bar_y + 7.5, summary_w, 15.0),
+            theme.sub,
+        );
+
         let bpath = if self.privacy_mode {
             "./budget.json".to_string()
         } else {
@@ -7316,7 +7581,6 @@ impl DashboardView {
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "budget.json".to_string())
         };
-        draw_text(rt, &sl_summary, &fonts.ui_micro, rect_f(inner_l, edit_c.top + 90.0, inner_r - inner_l, 15.0), theme.sub);
         draw_text(
             rt,
             &format!(
@@ -7324,7 +7588,7 @@ impl DashboardView {
                 bpath, snapshot.budget.quota_warn_rem_pct, snapshot.budget.quota_crit_rem_pct
             ),
             &fonts.ui_micro,
-            rect_f(inner_l, edit_c.top + 110.0, inner_r - inner_l, 15.0),
+            rect_f(inner_l, edit_c.top + 130.0, inner_r - inner_l, 15.0),
             theme.muted,
         );
 
