@@ -3539,6 +3539,22 @@ fn apply_parsed_agy_line_record(
 
 // ---------- Ultra-Fast Today-Only Scanner for `agy-statusline.exe` ----------
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SessionLiveMetrics {
+    pub latest_tps: Option<f64>,
+    pub avg_tps: Option<f64>,
+    pub latest_cache_hit_pct: Option<f64>,
+    pub session_cache_hit_pct: Option<f64>,
+    pub session_cost_usd: f64,
+    pub session_turns: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StatuslineLocalMetrics {
+    pub today: TokenCounts,
+    pub session: SessionLiveMetrics,
+}
+
 struct TodayTurnLite {
     model: StrId,
     is_checkpoint: bool,
@@ -3546,6 +3562,8 @@ struct TodayTurnLite {
     cache_read_tokens: u64,
     cache_write_tokens: u64,
     output_tokens: u64,
+    created_at: Option<DateTime<Utc>>,
+    tool_count: usize,
     is_today: bool,
 }
 
@@ -3557,14 +3575,29 @@ pub fn scan_antigravity_today_totals(
     pricing: &PricingCatalog,
 ) -> TokenCounts {
     let today_local = Local::now().date_naive();
-    scan_antigravity_date_totals(sources, pricing, today_local)
+    scan_antigravity_date_metrics(sources, pricing, today_local, None, true).today
 }
 
-pub(crate) fn scan_antigravity_date_totals(
+/// Strictly read-only fast scanner for `agy-statusline.exe`: computes optional today's Antigravity
+/// totals together with the active (or freshest CLI) session's live TPS and cache-hit percentage
+/// directly from plain-text `transcript.jsonl` files (zero SQLite, zero network).
+pub fn scan_antigravity_statusline_metrics(
+    sources: &[(SourceKind, PathBuf)],
+    pricing: &PricingCatalog,
+    active_cid: Option<&str>,
+    include_today: bool,
+) -> StatuslineLocalMetrics {
+    let today_local = Local::now().date_naive();
+    scan_antigravity_date_metrics(sources, pricing, today_local, active_cid, include_today)
+}
+
+pub(crate) fn scan_antigravity_date_metrics(
     sources: &[(SourceKind, PathBuf)],
     pricing: &PricingCatalog,
     target_local_date: chrono::NaiveDate,
-) -> TokenCounts {
+    active_cid: Option<&str>,
+    include_today: bool,
+) -> StatuslineLocalMetrics {
     let next_local_date = target_local_date
         .succ_opt()
         .unwrap_or(target_local_date);
@@ -3591,13 +3624,19 @@ pub(crate) fn scan_antigravity_date_totals(
     } else {
         None
     };
+    let active_cid_lower: Option<String> = active_cid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
 
     // Collect candidate `brain/<cid>` dirs across all Antigravity roots, then run mtime-pruned
     // stats + single-open `GetFinalPathNameByHandleW` verification in parallel!
     struct TodayCandidate {
         cid: String,
+        kind: SourceKind,
         conv_dir: PathBuf,
         canon_root: Arc<PathBuf>,
+        is_explicit_active: bool,
     }
     let mut candidates: Vec<TodayCandidate> = Vec::new();
     for (kind, root) in sources {
@@ -3622,17 +3661,29 @@ pub(crate) fn scan_antigravity_date_totals(
             }
             let fname = entry.file_name();
             let Some(cid) = fname.to_str() else { continue };
+            let is_explicit_active = active_cid_lower
+                .as_deref()
+                .is_some_and(|a| cid.eq_ignore_ascii_case(a));
+            if !include_today && active_cid_lower.is_some() && !is_explicit_active {
+                continue;
+            }
             candidates.push(TodayCandidate {
                 cid: cid.to_string(),
+                kind: *kind,
                 conv_dir: entry.path(),
                 canon_root: Arc::clone(&canon_root),
+                is_explicit_active,
             });
         }
     }
 
     struct TodayFileTask {
         cid: String,
+        kind: SourceKind,
         len: u64,
+        mtime_key: (u64, u32),
+        is_explicit_active: bool,
+        capture_live: bool,
         fh: File,
     }
     let probe_candidate = |c: TodayCandidate| -> Option<TodayFileTask> {
@@ -3647,17 +3698,23 @@ pub(crate) fn scan_antigravity_date_totals(
         } else {
             return None;
         };
-        if let Some(cutoff) = mtime_cutoff {
-            if let Some(mtime) = pre_sig.mtime_utc() {
-                if mtime < cutoff {
-                    return None;
+        if !c.is_explicit_active {
+            if let Some(cutoff) = mtime_cutoff {
+                if let Some(mtime) = pre_sig.mtime_utc() {
+                    if mtime < cutoff {
+                        return None;
+                    }
                 }
             }
         }
         let (sig, fh) = open_and_verify_file_under_canon_root(&t_path, &c.canon_root)?;
         Some(TodayFileTask {
             cid: c.cid,
+            kind: c.kind,
             len: sig.len,
+            mtime_key: (sig.mtime_secs, sig.mtime_nanos),
+            is_explicit_active: c.is_explicit_active,
+            capture_live: c.is_explicit_active,
             fh,
         })
     };
@@ -3704,22 +3761,64 @@ pub(crate) fn scan_antigravity_date_totals(
     } else {
         candidates.into_iter().filter_map(probe_candidate).collect()
     };
+
+    // If no explicit active_cid matched, mark the freshest CLI (or overall freshest) transcript
+    // for live session TPS / cache-hit extraction without opening any extra files.
+    let has_explicit = tasks.iter().any(|t| t.is_explicit_active);
+    if !has_explicit && !tasks.is_empty() {
+        let best_idx = tasks
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, t)| (t.kind == SourceKind::Cli, t.mtime_key, t.len))
+            .map(|(i, _)| i);
+        if let Some(i) = best_idx {
+            tasks[i].capture_live = true;
+        }
+    }
+    if !include_today {
+        tasks.retain(|t| t.capture_live);
+    }
+
     let total_bytes: u64 = tasks.iter().fold(0u64, |acc, t| acc.saturating_add(t.len));
+
+    struct FileWindowOut {
+        cid: String,
+        kind: SourceKind,
+        mtime_key: (u64, u32),
+        is_explicit_active: bool,
+        total_turns: usize,
+        last_ts: Option<DateTime<Utc>>,
+        counts: TokenCounts,
+        live: Option<SessionLiveMetrics>,
+    }
 
     let mut by_cid: HashMap<String, (usize, Option<DateTime<Utc>>, TokenCounts)> =
         HashMap::with_capacity(tasks.len());
-    let mut merge_result = |cid: String, total_turns: usize, last_ts: Option<DateTime<Utc>>, counts: TokenCounts| {
-        if total_turns == 0 {
+    let mut best_live: Option<(bool, bool, (u64, u32), usize, SessionLiveMetrics)> = None;
+    let mut merge_result = |r: FileWindowOut| {
+        if let Some(lm) = r.live {
+            if lm.session_turns > 0 {
+                let rank = (r.is_explicit_active, r.kind == SourceKind::Cli, r.mtime_key, lm.session_turns);
+                let better = match &best_live {
+                    None => true,
+                    Some((ea, cli, mt, turns, _)) => rank > (*ea, *cli, *mt, *turns),
+                };
+                if better {
+                    best_live = Some((rank.0, rank.1, rank.2, rank.3, lm));
+                }
+            }
+        }
+        if !include_today || r.total_turns == 0 {
             return;
         }
-        let replace = match by_cid.get(&cid) {
+        let replace = match by_cid.get(&r.cid) {
             None => true,
             Some((prev_n, prev_ts, _)) => {
-                total_turns > *prev_n || (total_turns == *prev_n && last_ts > *prev_ts)
+                r.total_turns > *prev_n || (r.total_turns == *prev_n && r.last_ts > *prev_ts)
             }
         };
         if replace {
-            by_cid.insert(cid, (total_turns, last_ts, counts));
+            by_cid.insert(r.cid, (r.total_turns, r.last_ts, r.counts));
         }
     };
 
@@ -3733,7 +3832,7 @@ pub(crate) fn scan_antigravity_date_totals(
             .min(tasks.len());
         let queue = Mutex::new(tasks);
         let queue_ref = &queue;
-        let mut all_res: Vec<(String, usize, Option<DateTime<Utc>>, TokenCounts)> = Vec::new();
+        let mut all_res: Vec<FileWindowOut> = Vec::new();
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(n_threads);
             for _ in 0..n_threads {
@@ -3747,15 +3846,25 @@ pub(crate) fn scan_antigravity_date_totals(
                             q.pop()
                         };
                         let Some(t) = task else { break };
-                        let (total_turns, last_ts, counts) = scan_single_transcript_for_window(
+                        let (total_turns, last_ts, counts, live) = scan_single_transcript_for_window(
                             t.fh,
                             &tok_finder,
                             start_utc,
                             end_utc,
                             target_local_date,
                             &worker_pricing,
+                            t.capture_live,
                         );
-                        local.push((t.cid, total_turns, last_ts, counts));
+                        local.push(FileWindowOut {
+                            cid: t.cid,
+                            kind: t.kind,
+                            mtime_key: t.mtime_key,
+                            is_explicit_active: t.is_explicit_active,
+                            total_turns,
+                            last_ts,
+                            counts,
+                            live,
+                        });
                     }
                     local
                 }));
@@ -3766,21 +3875,31 @@ pub(crate) fn scan_antigravity_date_totals(
                 }
             }
         });
-        for (cid, total_turns, last_ts, counts) in all_res {
-            merge_result(cid, total_turns, last_ts, counts);
+        for r in all_res {
+            merge_result(r);
         }
     } else {
         let tok_finder = memmem::Finder::new(b"_tokens");
         for t in tasks {
-            let (total_turns, last_ts, counts) = scan_single_transcript_for_window(
+            let (total_turns, last_ts, counts, live) = scan_single_transcript_for_window(
                 t.fh,
                 &tok_finder,
                 start_utc,
                 end_utc,
                 target_local_date,
                 pricing,
+                t.capture_live,
             );
-            merge_result(t.cid, total_turns, last_ts, counts);
+            merge_result(FileWindowOut {
+                cid: t.cid,
+                kind: t.kind,
+                mtime_key: t.mtime_key,
+                is_explicit_active: t.is_explicit_active,
+                total_turns,
+                last_ts,
+                counts,
+                live,
+            });
         }
     }
 
@@ -3788,7 +3907,10 @@ pub(crate) fn scan_antigravity_date_totals(
     for (_, _, c) in by_cid.into_values() {
         total.merge(&c);
     }
-    total
+    StatuslineLocalMetrics {
+        today: total,
+        session: best_live.map(|x| x.4).unwrap_or_default(),
+    }
 }
 
 fn scan_single_transcript_for_window(
@@ -3798,14 +3920,21 @@ fn scan_single_transcript_for_window(
     end_utc: DateTime<Utc>,
     target_local_date: chrono::NaiveDate,
     pricing: &PricingCatalog,
-) -> (usize, Option<DateTime<Utc>>, TokenCounts) {
+    capture_live: bool,
+) -> (usize, Option<DateTime<Utc>>, TokenCounts, Option<SessionLiveMetrics>) {
     let mut reader = BufReader::with_capacity(128 * 1024, fh);
     let mut by_step: BTreeMap<i64, TodayTurnLite> = BTreeMap::new();
+    let mut generic_ts: HashMap<i64, DateTime<Utc>> = HashMap::new();
     let mut fallback_step: i64 = -1;
     let mut last_ts: Option<DateTime<Utc>> = None;
     let mut has_any_today = false;
     let mut last_model: Option<(&'static str, StrId)> = None;
     let mut unused_pool: Vec<StrId> = Vec::new();
+    let tool_mode = if capture_live {
+        ToolCaptureMode::CountOnly
+    } else {
+        ToolCaptureMode::None
+    };
 
     for_each_line_zero_copy(&mut reader, 0, |raw_line, _has_nl, _offset| {
         let trimmed_bytes = trim_ascii_ws(raw_line);
@@ -3813,7 +3942,10 @@ fn scan_single_transcript_for_window(
             return;
         }
         // Check GENERIC header on leading <=320 bytes BEFORE scanning multi-KB payloads for `_tokens`!
-        if parse_generic_step_header(header_str_prefix(trimmed_bytes)).is_some() {
+        if let Some((g_step, g_ts)) = parse_generic_step_header(header_str_prefix(trimmed_bytes)) {
+            if capture_live {
+                generic_ts.insert(g_step, g_ts);
+            }
             return;
         }
         if tok_finder.find(trimmed_bytes).is_none() {
@@ -3823,7 +3955,7 @@ fn scan_single_transcript_for_window(
         let parsed = if let Some(fast) = try_parse_agy_line_fast(
             trimmed_bytes,
             false,
-            ToolCaptureMode::None,
+            tool_mode,
             false,
             &mut last_model,
             &mut unused_pool,
@@ -3833,7 +3965,7 @@ fn scan_single_transcript_for_window(
             let line_cow = bytes_to_str_lossy(trimmed_bytes);
             let seed = AgyLineSeed {
                 capture_content: false,
-                tool_mode: ToolCaptureMode::None,
+                tool_mode,
                 capture_thinking: false,
                 tool_pool: &mut unused_pool,
             };
@@ -3892,19 +4024,21 @@ fn scan_single_transcript_for_window(
                 cache_read_tokens: parsed.cache_read_tokens,
                 cache_write_tokens: cw,
                 output_tokens: parsed.output_tokens,
+                created_at: parsed.created_at,
+                tool_count: parsed.tool_count,
                 is_today,
             },
         );
     });
 
     let total_turns = by_step.len();
-    if !has_any_today {
-        return (total_turns, last_ts, TokenCounts::default());
+    if !has_any_today && !capture_live {
+        return (total_turns, last_ts, TokenCounts::default(), None);
     }
 
-    // Compute fallback dominant model only if any today turn is a checkpoint/unknown.
+    // Compute fallback dominant model only if any relevant turn is a checkpoint/unknown.
     let need_fallback = by_step.values().any(|t| {
-        t.is_today
+        (t.is_today || capture_live)
             && (t.is_checkpoint
                 || is_compaction_model(t.model.as_str())
                 || t.model == StrId::UNKNOWN)
@@ -3931,7 +4065,15 @@ fn scan_single_transcript_for_window(
 
     let mut counts = TokenCounts::default();
     let mut last_real: Option<StrId> = None;
-    for t in by_step.values() {
+    let mut sess_in: u64 = 0;
+    let mut sess_cr: u64 = 0;
+    let mut sess_cost_usd: f64 = 0.0;
+    let mut latest_cache_hit_pct: Option<f64> = None;
+    let mut latest_tps: Option<f64> = None;
+    let mut speed_out_sum: u64 = 0;
+    let mut speed_secs_sum: f64 = 0.0;
+
+    for (&si, t) in &by_step {
         let m_str = t.model.as_str();
         let eff_model: &str =
             if !t.is_checkpoint && !is_compaction_model(m_str) && t.model != StrId::UNKNOWN {
@@ -3945,15 +4087,20 @@ fn scan_single_transcript_for_window(
                 fallback_model.unwrap_or(t.model).as_str()
             };
 
-        if t.is_today {
-            let cost = pricing.price_turn(
+        let cost = if t.is_today || capture_live {
+            pricing.price_turn(
                 eff_model,
                 t.input_tokens,
                 t.cache_read_tokens,
                 t.cache_write_tokens,
                 t.output_tokens,
                 Some(target_local_date),
-            );
+            )
+        } else {
+            CostBreakdown::default()
+        };
+
+        if t.is_today {
             counts.add_call_with_cost(
                 t.input_tokens,
                 t.cache_read_tokens,
@@ -3962,8 +4109,60 @@ fn scan_single_transcript_for_window(
                 cost,
             );
         }
+
+        if capture_live {
+            sess_in = sess_in.saturating_add(t.input_tokens);
+            sess_cr = sess_cr.saturating_add(t.cache_read_tokens);
+            sess_cost_usd += cost.total_usd();
+            let step_total_in = t.input_tokens.saturating_add(t.cache_read_tokens);
+            if !t.is_checkpoint && step_total_in > 0 {
+                latest_cache_hit_pct = Some((t.cache_read_tokens as f64 / step_total_in as f64) * 100.0);
+            }
+            // End-to-end tok/s from paired GENERIC tool step timestamps; skip compaction & short samples.
+            if !t.is_checkpoint && t.tool_count > 0 && si >= 0 && t.output_tokens >= 30 {
+                if let Some(start) = t.created_at {
+                    let mut end = start;
+                    let mut all_present = true;
+                    for k in 1..=t.tool_count as i64 {
+                        if let Some(&ts) = generic_ts.get(&(si + k)) {
+                            if ts > end {
+                                end = ts;
+                            }
+                        } else {
+                            all_present = false;
+                            break;
+                        }
+                    }
+                    if all_present {
+                        let secs = (end - start).num_milliseconds() as f64 / 1000.0;
+                        if (1.0..=3600.0).contains(&secs) {
+                            latest_tps = Some(t.output_tokens as f64 / secs);
+                            speed_out_sum = speed_out_sum.saturating_add(t.output_tokens);
+                            speed_secs_sum += secs;
+                        }
+                    }
+                }
+            }
+        }
     }
-    (total_turns, last_ts, counts)
+
+    let live = capture_live.then(|| {
+        let tot_in = sess_in.saturating_add(sess_cr);
+        let session_cache_hit_pct =
+            (tot_in > 0).then(|| (sess_cr as f64 / tot_in as f64) * 100.0);
+        let avg_tps = (speed_secs_sum >= 1.0 && speed_out_sum > 0)
+            .then(|| speed_out_sum as f64 / speed_secs_sum);
+        SessionLiveMetrics {
+            latest_tps,
+            avg_tps,
+            latest_cache_hit_pct,
+            session_cache_hit_pct,
+            session_cost_usd: sess_cost_usd,
+            session_turns: total_turns,
+        }
+    });
+
+    (total_turns, last_ts, counts, live)
 }
 
 fn parse_step_status_running(line: &str) -> Option<bool> {
@@ -4618,7 +4817,8 @@ mod tests {
         assert_eq!(sum_in, 1000 + 1100 + 1200 + 1300);
 
         let pricing = PricingCatalog::new(None);
-        let today_tc = scan_antigravity_date_totals(&[(SourceKind::Cli, base.clone())], &pricing, today);
+        let today_tc =
+            scan_antigravity_date_metrics(&[(SourceKind::Cli, base.clone())], &pricing, today, None, true).today;
         assert_eq!(today_tc.calls, 4);
         assert_eq!(today_tc.input_tokens, sum_in);
         assert_eq!(today_tc.cache_read_tokens, 8000);

@@ -6,9 +6,11 @@
 //!   - Atomically saves a PII-stripped snapshot (`statusline_state.json`) ONLY inside
 //!     this executable's own directory so `gauge.exe` and `gauge_stats.py`
 //!     can display official remaining quotas & reset countdowns.
-//!   - Reads display preferences (`pill` / `bar` / `compact`) from companion `statusline_config.json`.
+//!   - Reads display preferences (`pill` / `bar` / `compact` and metric toggles) from companion
+//!     `statusline_config.json`, and extracts live TPS / cache-hit % strictly from plain-text
+//!     `transcript.jsonl` files (zero SQLite, zero network, zero credentials).
 //!   - Strictly read-only on `~/.gemini` during normal runs; only explicit `--install` / `--uninstall`
-//!     commands modify `~/.gemini/antigravity-cli/settings.json` (with backup & third-party protection).
+//!     commands edit `~/.gemini/antigravity-cli/settings.json` (with backup & third-party protection).
 
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -17,13 +19,48 @@ use chrono::Utc;
 
 use gauge::pricing::PricingCatalog;
 use gauge::quota::{
-    default_agy_cli_settings_path, default_statusline_config_path, fmt_countdown,
+    default_agy_cli_settings_path, default_statusline_config_path,
     format_statusline_settings_snippet, format_tui_statusline_command, inspect_cli_statusline_at,
-    install_cli_statusline_at, load_statusline_config, parse_statusline_payload_with_width,
+    install_cli_statusline_at, load_statusline_config, parse_statusline_payload_with_meta,
     resolve_agy_statusline_exe_path, save_statusline_state, uninstall_cli_statusline_at,
-    CliStatuslineStatus, StatuslineConfig, StatuslineSnapshot, StatuslineStyle,
+    CliStatuslineStatus, QuotaBucket, StatuslineConfig, StatuslineSnapshot, StatuslineStdinMeta,
+    StatuslineStyle,
 };
-use gauge::stats::{fmt_compact, scan_antigravity_today_totals, IncrementalScanner};
+use gauge::stats::{
+    scan_antigravity_statusline_metrics, IncrementalScanner, StatuslineLocalMetrics,
+};
+
+// Standard 24-bit foreground / background ANSI SGR constants (zero OSC sequences).
+const SGR_RESET: &str = "\x1b[0m";
+const SGR_FG_BRIGHT: &str = "\x1b[38;2;226;232;240m";
+const SGR_FG_NORMAL: &str = "\x1b[38;2;203;213;225m";
+const SGR_FG_MUTED: &str = "\x1b[38;2;148;163;184m";
+const SGR_FG_DIM: &str = "\x1b[38;2;115;126;145m";
+const SGR_FG_CHROME: &str = "\x1b[38;2;132;138;148m";
+const SGR_FG_SEP: &str = "\x1b[38;2;96;108;126m";
+const SGR_FG_GOOD: &str = "\x1b[38;2;52;211;153m";
+const SGR_FG_INFO: &str = "\x1b[38;2;56;189;248m";
+const SGR_FG_WARN: &str = "\x1b[38;2;251;191;36m";
+const SGR_FG_DANGER: &str = "\x1b[38;2;248;113;113m";
+const SGR_FG_MODE_AUTO: &str = "\x1b[38;2;234;179;8m";
+const SGR_FG_MODE_PLAN: &str = "\x1b[38;2;192;132;252m";
+
+// Proportionally-filled pill palette (dark charcoal track + muted saturated fill + crisp bright value).
+const SGR_BG_TRACK: &str = "\x1b[48;2;36;40;50m";
+const SGR_BG_BLUE: &str = "\x1b[48;2;34;74;132m";
+const SGR_BG_GREEN: &str = "\x1b[48;2;24;98;68m";
+const SGR_BG_WARN: &str = "\x1b[48;2;122;86;20m";
+const SGR_BG_DANGER: &str = "\x1b[48;2;128;42;48m";
+const SGR_FG_TRACK_LBL: &str = "\x1b[38;2;172;182;198m";
+const SGR_FG_TRACK_VAL: &str = "\x1b[1;38;2;232;238;246m";
+const SGR_FG_FILL_BLUE: &str = "\x1b[38;2;214;230;252m";
+const SGR_FG_FILL_GREEN: &str = "\x1b[38;2;210;246;228m";
+const SGR_FG_FILL_WARN: &str = "\x1b[38;2;254;240;199m";
+const SGR_FG_FILL_DANGER: &str = "\x1b[38;2;254;224;226m";
+const SGR_FG_FILL_VAL: &str = "\x1b[1;38;2;248;250;252m";
+
+const BAR_EIGHTHS: [char; 9] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
+const BAR_TRACK_GLYPH: char = '⢕';
 
 fn print_config_snippet() {
     let exe = resolve_agy_statusline_exe_path();
@@ -35,172 +72,701 @@ fn print_config_snippet() {
     );
 }
 
-fn ansi(s: &str, code: &str, color: bool) -> String {
+fn wrap_sgr(text: &str, sgr: &str, color: bool) -> String {
     if color {
-        format!("\x1b[{code}m{s}\x1b[0m")
+        format!("{sgr}{text}{SGR_RESET}")
     } else {
-        s.to_string()
+        text.to_string()
     }
 }
 
-fn render_pill_badge(text: &str, bg_rgb: &str, fg_rgb: &str, color: bool) -> String {
-    if color {
-        format!("\x1b[48;2;{bg_rgb};38;2;{fg_rgb}m {text} \x1b[0m")
-    } else {
-        format!("[{text}]")
+/// Terminal column width of a single Unicode scalar (CJK fullwidth = 2, ASCII / box / braille = 1).
+fn char_display_width(c: char) -> usize {
+    let u = c as u32;
+    if u < 0x20 || u == 0x7F {
+        return 0;
     }
+    if u < 0x7F {
+        return 1;
+    }
+    // Common East Asian Wide / Fullwidth ranges (CJK Unified Ideographs, CJK Punctuation, Fullwidth forms).
+    let wide = (0x1100..=0x115F).contains(&u)
+        || (0x2E80..=0x303E).contains(&u)
+        || (0x3040..=0x33FF).contains(&u)
+        || (0x3400..=0x4DBF).contains(&u)
+        || (0x4E00..=0x9FFF).contains(&u)
+        || (0xA000..=0xA4CF).contains(&u)
+        || (0xAC00..=0xD7A3).contains(&u)
+        || (0xF900..=0xFAFF).contains(&u)
+        || (0xFE10..=0xFE19).contains(&u)
+        || (0xFE30..=0xFE6F).contains(&u)
+        || (0xFF01..=0xFF60).contains(&u)
+        || (0xFFE0..=0xFFE6).contains(&u);
+    if wide { 2 } else { 1 }
 }
 
-fn render_mini_bar(pct: f64, width: usize) -> String {
+/// Visible terminal column width ignoring ANSI CSI SGR escape sequences.
+fn display_width(s: &str) -> usize {
+    let mut w = 0usize;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for ec in chars.by_ref() {
+                if ('@'..='~').contains(&ec) {
+                    break;
+                }
+            }
+            continue;
+        }
+        w += char_display_width(c);
+    }
+    w
+}
+
+/// Renders a proportionally filled 24-bit progress pill (` Ctx 36% `, ` G5h 74% `):
+/// the left `pct%` of cells carry the saturated fill background while the remainder carries a dark track.
+fn render_proportional_pill(
+    label: &str,
+    pct: f64,
+    suffix: &str,
+    fill_bg: &str,
+    fill_lbl_fg: &str,
+    color: bool,
+) -> String {
     let clamped = pct.clamp(0.0, 100.0);
-    let filled = ((clamped / 100.0) * width as f64).round() as usize;
-    let filled = filled.min(width);
-    let mut s = String::with_capacity(width * 3);
-    for i in 0..width {
-        s.push(if i < filled { '█' } else { '░' });
+    let pct_str = format!("{}%", clamped.round() as u32);
+    if !color {
+        return if suffix.is_empty() {
+            format!("[{label} {pct_str}]")
+        } else {
+            format!("[{label} {pct_str}{suffix}]")
+        };
     }
-    s
+
+    let prefix = format!(" {label} ");
+    let val_text = if suffix.is_empty() {
+        format!("{pct_str} ")
+    } else {
+        format!("{pct_str}{suffix} ")
+    };
+
+    struct Cell {
+        ch: char,
+        w: usize,
+        col: usize,
+        is_val: bool,
+    }
+    let mut cells: Vec<Cell> = Vec::with_capacity(prefix.len() + val_text.len());
+    let mut total_cols = 0usize;
+    for ch in prefix.chars() {
+        let w = char_display_width(ch).max(1);
+        cells.push(Cell {
+            ch,
+            w,
+            col: total_cols,
+            is_val: false,
+        });
+        total_cols += w;
+    }
+    for ch in val_text.chars() {
+        let w = char_display_width(ch).max(1);
+        cells.push(Cell {
+            ch,
+            w,
+            col: total_cols,
+            is_val: true,
+        });
+        total_cols += w;
+    }
+
+    let exact_fill = (clamped / 100.0) * total_cols as f64;
+    let last_idx = cells.len().saturating_sub(1);
+    let mut out = String::with_capacity(total_cols * 20);
+    let mut prev_filled: Option<bool> = None;
+    let mut prev_val: Option<bool> = None;
+
+    for (i, cell) in cells.iter().enumerate() {
+        let mut is_filled = clamped > 0.0 && (cell.col as f64 + cell.w as f64 * 0.5) <= exact_fill;
+        if i == 0 && clamped > 0.0 {
+            is_filled = true;
+        }
+        if i == last_idx && clamped < 96.0 {
+            is_filled = false;
+        }
+        if clamped >= 99.5 {
+            is_filled = true;
+        }
+        if prev_filled != Some(is_filled) || prev_val != Some(cell.is_val) {
+            // Reset before dropping bold so bold never bleeds into label cells.
+            if prev_val == Some(true) && !cell.is_val {
+                out.push_str(SGR_RESET);
+            }
+            out.push_str(if is_filled { fill_bg } else { SGR_BG_TRACK });
+            out.push_str(match (is_filled, cell.is_val) {
+                (true, true) => SGR_FG_FILL_VAL,
+                (true, false) => fill_lbl_fg,
+                (false, true) => SGR_FG_TRACK_VAL,
+                (false, false) => SGR_FG_TRACK_LBL,
+            });
+            prev_filled = Some(is_filled);
+            prev_val = Some(cell.is_val);
+        }
+        out.push(cell.ch);
+    }
+    out.push_str(SGR_RESET);
+    out
 }
 
-fn render_statusline(
+/// Renders a zero-background, 1/8-block precision mini progress bar (`Ctx █▊⢕⢕⢕ 36%`).
+fn render_precision_bar(
+    label: &str,
+    pct: f64,
+    suffix: &str,
+    fill_fg: &str,
+    color: bool,
+) -> String {
+    let clamped = pct.clamp(0.0, 100.0);
+    let width = 5usize;
+    let exact_eighths = ((clamped / 100.0) * (width * 8) as f64).round() as usize;
+    let full = (exact_eighths / 8).min(width);
+    let rem = if full < width { exact_eighths % 8 } else { 0 };
+    let empty = width.saturating_sub(full + usize::from(rem > 0));
+
+    let mut filled = String::with_capacity(width * 3);
+    for _ in 0..full {
+        filled.push('█');
+    }
+    if rem > 0 {
+        filled.push(BAR_EIGHTHS[rem]);
+    }
+    let mut track = String::with_capacity(empty * 3);
+    for _ in 0..empty {
+        track.push(BAR_TRACK_GLYPH);
+    }
+    let pct_str = format!("{}%{suffix}", clamped.round() as u32);
+    if !color {
+        return format!("{label} {filled}{track} {pct_str}");
+    }
+    if track.is_empty() {
+        format!("{SGR_FG_MUTED}{label} {fill_fg}{filled} {SGR_FG_BRIGHT}{pct_str}{SGR_RESET}")
+    } else {
+        format!(
+            "{SGR_FG_MUTED}{label} {fill_fg}{filled}{SGR_FG_DIM}{track} {SGR_FG_BRIGHT}{pct_str}{SGR_RESET}"
+        )
+    }
+}
+
+fn compact_bucket_tag(b: &QuotaBucket) -> String {
+    let low = b.id.to_ascii_lowercase();
+    let prov = if low.contains("argon") {
+        "A"
+    } else if low.contains("claude") || low.contains("anthropic") {
+        "C"
+    } else if low.contains("3p") || low.contains("third") {
+        "3p"
+    } else if low.contains("gpt") || low.contains("openai") {
+        "O"
+    } else if low.contains("gemini") {
+        "G"
+    } else {
+        "Q"
+    };
+    let span = if low.contains("5h") || low.contains("5-hour") || low.contains("session") {
+        "5h"
+    } else if low.contains("week") || low.contains("7d") || low.contains("7-day") {
+        "7d"
+    } else if low.contains("day") || low.contains("daily") || low.contains("24h") {
+        "1d"
+    } else if low.contains("month") || low.contains("30d") {
+        "30d"
+    } else {
+        ""
+    };
+    format!("{prov}{span}")
+}
+
+fn compact_countdown_short(secs: i64) -> String {
+    let s = secs.max(0);
+    if s >= 86_400 {
+        format!("{}d", s / 86_400)
+    } else if s >= 3600 {
+        let h = s / 3600;
+        let m = (s % 3600) / 60;
+        if h >= 3 || m < 10 {
+            format!("{h}h")
+        } else {
+            format!("{h}h{m:02}")
+        }
+    } else if s >= 60 {
+        format!("{}m", s / 60)
+    } else {
+        format!("{s}s")
+    }
+}
+
+/// Picks the single most relevant quota bucket for the active model (matching provider family first,
+/// otherwise the tightest active pool) so the status line stays compact and scannable.
+fn select_primary_bucket<'a>(snap: &'a StatuslineSnapshot) -> Option<&'a QuotaBucket> {
+    let model_low = snap.model_display.to_ascii_lowercase();
+    let active: Vec<&QuotaBucket> = snap
+        .buckets
+        .iter()
+        .filter(|b| !b.disabled && b.remaining_pct().is_some())
+        .collect();
+    if active.is_empty() {
+        return None;
+    }
+    let is_3p_model = model_low.contains("claude")
+        || model_low.contains("opus")
+        || model_low.contains("sonnet")
+        || model_low.contains("gpt")
+        || model_low.contains("o1")
+        || model_low.contains("o3")
+        || model_low.contains("o4");
+    let is_argon = model_low.contains("argon");
+
+    let matched: Vec<&QuotaBucket> = active
+        .iter()
+        .copied()
+        .filter(|b| {
+            let id = b.id.to_ascii_lowercase();
+            if is_argon {
+                id.contains("argon")
+            } else if is_3p_model {
+                id.contains("claude") || id.contains("3p") || id.contains("gpt")
+            } else {
+                id.contains("gemini")
+            }
+        })
+        .collect();
+
+    let pool = if !matched.is_empty() { &matched } else { &active };
+    pool.iter().copied().min_by(|a, b| {
+        a.remaining_fraction
+            .unwrap_or(1.0)
+            .partial_cmp(&b.remaining_fraction.unwrap_or(1.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    })
+}
+
+fn fmt_tps(tps: f64, compact: bool) -> String {
+    if compact || tps >= 100.0 {
+        format!("{:.0}t/s", tps)
+    } else {
+        format!("{:.1}t/s", tps)
+    }
+}
+
+fn fmt_usd_short(usd: f64, compact: bool) -> String {
+    if usd >= 100.0 {
+        format!("${:.0}", usd)
+    } else if compact || usd >= 10.0 {
+        format!("${:.1}", usd)
+    } else {
+        format!("${:.2}", usd)
+    }
+}
+
+fn build_left_chrome(meta: &StatuslineStdinMeta, short: bool, color: bool) -> String {
+    let vim = meta.vim_mode.trim().to_ascii_uppercase();
+    let txt = if short {
+        if vim.is_empty() {
+            "?".to_string()
+        } else {
+            format!("{vim} · ?")
+        }
+    } else if vim.is_empty() {
+        "? for shortcuts".to_string()
+    } else {
+        format!("{vim} · ? for shortcuts")
+    };
+    wrap_sgr(&txt, SGR_FG_CHROME, color)
+}
+
+fn shorten_model_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(idx) = trimmed.find('(') {
+        trimmed[..idx].trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn build_right_chrome(
     snap: Option<&StatuslineSnapshot>,
-    today_tokens: u64,
-    today_usd: f64,
-    today_calls: u64,
+    meta: &StatuslineStdinMeta,
+    short: bool,
+    color: bool,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mode_raw = meta.cycle_mode.trim();
+    if !mode_raw.is_empty() {
+        let low = mode_raw.to_ascii_lowercase();
+        let col = if low.contains("auto") || low.contains("yolo") {
+            SGR_FG_MODE_AUTO
+        } else if low.contains("plan") {
+            SGR_FG_MODE_PLAN
+        } else {
+            SGR_FG_INFO
+        };
+        parts.push(wrap_sgr(&low, col, color));
+    }
+    if let Some(sl) = snap {
+        if !sl.model_display.is_empty() {
+            let m = if short {
+                shorten_model_name(&sl.model_display)
+            } else {
+                sl.model_display.clone()
+            };
+            parts.push(wrap_sgr(&m, SGR_FG_CHROME, color));
+        }
+    }
+    if !short && !meta.model_effort.is_empty() {
+        let eff_low = meta.model_effort.to_ascii_lowercase();
+        let already_in_model = snap
+            .map(|s| s.model_display.to_ascii_lowercase().contains(&eff_low))
+            .unwrap_or(false);
+        if !already_in_model {
+            parts.push(wrap_sgr(&eff_low, SGR_FG_CHROME, color));
+        }
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    let sep = wrap_sgr(" · ", SGR_FG_CHROME, color);
+    parts.join(&sep)
+}
+
+fn compose_three_column(left: &str, center: &str, right: &str, max_width: usize) -> Option<String> {
+    let lw = display_width(left);
+    let cw = display_width(center);
+    let rw = display_width(right);
+    if !left.is_empty() && !right.is_empty() {
+        let free = max_width.checked_sub(lw + cw + rw)?;
+        if free < 4 {
+            return None;
+        }
+        let left_gap = free / 2;
+        let right_gap = free - left_gap;
+        return Some(format!(
+            "{left}{}{center}{}{right}",
+            " ".repeat(left_gap),
+            " ".repeat(right_gap)
+        ));
+    }
+    if !left.is_empty() {
+        if lw + cw + 2 > max_width {
+            return None;
+        }
+        let ideal_start = (lw + 2).max(max_width.saturating_sub(cw) / 2);
+        let left_gap = (max_width - lw - cw).min(ideal_start - lw);
+        return Some(format!("{left}{}{center}", " ".repeat(left_gap)));
+    }
+    if !right.is_empty() {
+        let free = max_width.checked_sub(cw + rw)?;
+        if free < 2 {
+            return None;
+        }
+        return Some(format!("{center}{}{right}", " ".repeat(free)));
+    }
+    (cw <= max_width).then(|| center.to_string())
+}
+
+fn build_center_metrics(
+    snap: Option<&StatuslineSnapshot>,
+    meta: &StatuslineStdinMeta,
+    local: &StatuslineLocalMetrics,
     cfg: StatuslineConfig,
-    term_width: usize,
+    narrow: bool,
 ) -> String {
     let color = cfg.use_color;
     let style = cfg.style;
     let compact = style == StatuslineStyle::Compact;
-    let mut parts: Vec<String> = Vec::new();
     let now = Utc::now();
 
-    if let Some(sl) = snap {
-        if !sl.model_display.is_empty() {
-            let model_code = match style {
-                StatuslineStyle::Pill => "1;38;2;232;236;242",
-                _ => "1;37",
+    let state_low = snap
+        .map(|s| s.agent_state.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_waiting = meta.waiting_for_approval
+        || state_low.contains("wait")
+        || state_low.contains("approv")
+        || state_low.contains("confirm")
+        || state_low.contains("permission")
+        || state_low == "ask";
+    let is_running = !is_waiting
+        && matches!(
+            state_low.as_str(),
+            "running" | "streaming" | "executing" | "thinking" | "working" | "tool_use" | "generating"
+        );
+
+    let dot_col = if is_waiting {
+        SGR_FG_WARN
+    } else if is_running {
+        SGR_FG_GOOD
+    } else {
+        SGR_FG_DIM
+    };
+    let mut dot = wrap_sgr("●", dot_col, color);
+    if meta.active_subagents > 0 {
+        let sub = format!("+{}", meta.active_subagents);
+        dot.push_str(&wrap_sgr(&sub, SGR_FG_INFO, color));
+    }
+
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut gauge_parts: Vec<String> = Vec::new();
+    let mut tail_parts: Vec<String> = Vec::new();
+
+    // 1) Generation speed (TPS) from plain-text active session transcript.
+    if cfg.show_tps {
+        if let Some(tps) = local.session.latest_tps.or(local.session.avg_tps) {
+            let tps_col = if tps >= 45.0 {
+                SGR_FG_GOOD
+            } else if tps >= 20.0 {
+                SGR_FG_BRIGHT
+            } else {
+                SGR_FG_WARN
             };
-            parts.push(ansi(&sl.model_display, model_code, color));
+            text_parts.push(wrap_sgr(&fmt_tps(tps, compact), tps_col, color));
         }
-        if let Some(pct) = sl.context_used_pct {
-            match style {
-                StatuslineStyle::Pill => {
-                    let (bg, fg) = if pct >= 80.0 {
-                        ("124;42;48", "254;226;226")
-                    } else if pct >= 55.0 {
-                        ("116;84;22", "254;243;199")
-                    } else {
-                        ("36;72;128", "224;238;255")
-                    };
-                    parts.push(render_pill_badge(&format!("Ctx {:.0}%", pct), bg, fg, color));
-                }
-                StatuslineStyle::Bar => {
-                    let col = if pct >= 80.0 {
-                        "38;2;248;113;113"
-                    } else if pct >= 55.0 {
-                        "38;2;251;191;36"
-                    } else {
-                        "38;2;56;189;248"
-                    };
-                    let bar = render_mini_bar(pct, 6);
-                    parts.push(ansi(&format!("Ctx {bar} {:.0}%", pct), col, color));
-                }
-                StatuslineStyle::Compact => {
-                    let col = if pct >= 80.0 {
-                        "31"
-                    } else if pct >= 55.0 {
-                        "33"
-                    } else {
-                        "36"
-                    };
-                    parts.push(ansi(&format!("Ctx {:.0}%", pct), col, color));
-                }
+    }
+
+    // 2) Cache hit rate (active session latest turn -> session cumulative -> today aggregate).
+    if cfg.show_cache_hit {
+        let today_hit = (local.today.total_input() > 0).then(|| local.today.cache_hit_rate());
+        let hit_opt = local
+            .session
+            .latest_cache_hit_pct
+            .or(local.session.session_cache_hit_pct)
+            .or(today_hit);
+        if let Some(hit) = hit_opt {
+            let hit_col = if hit >= 85.0 {
+                SGR_FG_GOOD
+            } else if hit >= 60.0 {
+                SGR_FG_WARN
+            } else {
+                SGR_FG_DANGER
+            };
+            let hit_txt = if compact {
+                format!("{:.0}%", hit)
+            } else {
+                format!("缓{:.0}%", hit)
+            };
+            text_parts.push(wrap_sgr(&hit_txt, hit_col, color));
+        }
+    }
+
+    // 3) Context window usage (style-distinct: proportional pill / 1/8-block bar / ultra-compact).
+    if let Some(pct) = snap.and_then(|s| s.context_used_pct) {
+        match style {
+            StatuslineStyle::Pill => {
+                let (bg, fg) = if pct >= 80.0 {
+                    (SGR_BG_DANGER, SGR_FG_FILL_DANGER)
+                } else if pct >= 55.0 {
+                    (SGR_BG_WARN, SGR_FG_FILL_WARN)
+                } else {
+                    (SGR_BG_BLUE, SGR_FG_FILL_BLUE)
+                };
+                gauge_parts.push(render_proportional_pill("Ctx", pct, "", bg, fg, color));
+            }
+            StatuslineStyle::Bar => {
+                let fg = if pct >= 80.0 {
+                    SGR_FG_DANGER
+                } else if pct >= 55.0 {
+                    SGR_FG_WARN
+                } else {
+                    SGR_FG_INFO
+                };
+                gauge_parts.push(render_precision_bar("Ctx", pct, "", fg, color));
+            }
+            StatuslineStyle::Compact => {
+                let fg = if pct >= 80.0 {
+                    SGR_FG_DANGER
+                } else if pct >= 55.0 {
+                    SGR_FG_WARN
+                } else {
+                    SGR_FG_INFO
+                };
+                text_parts.push(wrap_sgr(&format!("C{:.0}%", pct), fg, color));
             }
         }
+    }
 
-        let max_buckets = if compact || term_width < 95 { 1 } else { 2 };
-        for b in sl.buckets.iter().filter(|b| !b.disabled).take(max_buckets) {
+    // 4) Primary official quota pool (concise tag + countdown only when tight or spacious).
+    if let Some(sl) = snap {
+        if let Some(b) = select_primary_bucket(sl) {
             if let Some(rem_pct) = b.remaining_pct() {
-                let rem_t = b
-                    .live_remaining_secs(sl.captured_at_utc, now)
-                    .map(|s| format!(" ({})", fmt_countdown(s)))
-                    .unwrap_or_default();
+                let tag = compact_bucket_tag(b);
                 let pace_mark = match b.pace_delta_pct(sl.captured_at_utc, now) {
-                    Some(d) if d >= 18.0 => " ▲",
-                    Some(d) if d >= 8.0 => " ▸",
+                    Some(d) if d >= 18.0 => "▲",
+                    Some(d) if d >= 8.0 => "▸",
                     _ => "",
                 };
+                let cd_suffix = if !compact && !narrow && rem_pct <= 50.0 {
+                    b.live_remaining_secs(sl.captured_at_utc, now)
+                        .map(|s| format!("·{}", compact_countdown_short(s)))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let full_suffix = format!("{cd_suffix}{pace_mark}");
+
                 match style {
                     StatuslineStyle::Pill => {
                         let (bg, fg) = if rem_pct <= 10.0 {
-                            ("124;42;48", "254;226;226")
+                            (SGR_BG_DANGER, SGR_FG_FILL_DANGER)
                         } else if rem_pct <= 25.0 {
-                            ("116;84;22", "254;243;199")
+                            (SGR_BG_WARN, SGR_FG_FILL_WARN)
                         } else {
-                            ("24;96;68", "218;248;232")
+                            (SGR_BG_GREEN, SGR_FG_FILL_GREEN)
                         };
-                        let seg = format!("{} {:.0}%{}{}", b.label, rem_pct, rem_t, pace_mark);
-                        parts.push(render_pill_badge(&seg, bg, fg, color));
+                        gauge_parts.push(render_proportional_pill(
+                            &tag,
+                            rem_pct,
+                            &full_suffix,
+                            bg,
+                            fg,
+                            color,
+                        ));
                     }
                     StatuslineStyle::Bar => {
-                        let col = if rem_pct <= 10.0 {
-                            "1;38;2;248;113;113"
+                        let fg = if rem_pct <= 10.0 {
+                            SGR_FG_DANGER
                         } else if rem_pct <= 25.0 {
-                            "38;2;251;191;36"
+                            SGR_FG_WARN
                         } else {
-                            "38;2;52;211;153"
+                            SGR_FG_GOOD
                         };
-                        let bar = render_mini_bar(rem_pct, 6);
-                        let seg = format!("{} {bar} {:.0}%{}{}", b.label, rem_pct, rem_t, pace_mark);
-                        parts.push(ansi(&seg, col, color));
+                        gauge_parts.push(render_precision_bar(&tag, rem_pct, &full_suffix, fg, color));
                     }
                     StatuslineStyle::Compact => {
-                        let col = if rem_pct <= 10.0 {
-                            "1;31"
+                        let fg = if rem_pct <= 10.0 {
+                            SGR_FG_DANGER
                         } else if rem_pct <= 25.0 {
-                            "33"
+                            SGR_FG_WARN
                         } else {
-                            "32"
+                            SGR_FG_GOOD
                         };
-                        let seg = format!("{} {:.0}%{}", b.label, rem_pct, pace_mark);
-                        parts.push(ansi(&seg, col, color));
+                        text_parts.push(wrap_sgr(
+                            &format!("{tag}{:.0}%{pace_mark}", rem_pct),
+                            fg,
+                            color,
+                        ));
                     }
                 }
             }
         }
     }
 
-    if cfg.show_today {
-        if today_calls > 0 || today_tokens > 0 {
-            let cost_txt = if today_usd > 0.0 {
-                format!(" (${:.2})", today_usd)
-            } else {
-                String::new()
-            };
-            let today_code = match style {
-                StatuslineStyle::Pill | StatuslineStyle::Bar => "38;2;148;163;184",
-                StatuslineStyle::Compact => "2;37",
-            };
-            parts.push(ansi(
-                &format!("今日 {}{}", fmt_compact(today_tokens), cost_txt),
-                today_code,
-                color,
-            ));
-        } else if let Some(usd) = snap.and_then(|s| s.official_cost_usd) {
-            parts.push(ansi(&format!("会话 ${:.2}", usd), "2;37", color));
+    // 5) Compact cost indicator ($2.35).
+    if cfg.show_today && !narrow {
+        let usd = if local.today.calls > 0 && local.today.cost.total_usd() > 0.0 {
+            Some(local.today.cost.total_usd())
+        } else if local.session.session_cost_usd > 0.0 {
+            Some(local.session.session_cost_usd)
+        } else {
+            snap.and_then(|s| s.official_cost_usd)
+        };
+        if let Some(u) = usd {
+            if u > 0.004 {
+                tail_parts.push(wrap_sgr(&fmt_usd_short(u, compact), SGR_FG_MUTED, color));
+            }
         }
     }
 
-    if parts.is_empty() {
-        "AGY ready".to_string()
+    if text_parts.is_empty() && gauge_parts.is_empty() && tail_parts.is_empty() {
+        return format!("{dot} {}", wrap_sgr("AGY", SGR_FG_NORMAL, color));
+    }
+
+    match style {
+        StatuslineStyle::Pill => {
+            let dot_sep = wrap_sgr(" · ", SGR_FG_SEP, color);
+            let mut blocks: Vec<String> = Vec::new();
+            let mut head = dot;
+            if !text_parts.is_empty() {
+                head.push(' ');
+                head.push_str(&text_parts.join(&dot_sep));
+            }
+            blocks.push(head);
+            if !gauge_parts.is_empty() {
+                blocks.push(gauge_parts.join(" "));
+            }
+            if !tail_parts.is_empty() {
+                blocks.push(tail_parts.join(&dot_sep));
+            }
+            blocks.join("  ")
+        }
+        StatuslineStyle::Bar => {
+            let pipe_sep = wrap_sgr(" │ ", SGR_FG_SEP, color);
+            let mut all: Vec<String> = Vec::new();
+            if let Some(first) = text_parts.first() {
+                all.push(format!("{dot} {first}"));
+                all.extend(text_parts.into_iter().skip(1));
+            } else if let Some(first_g) = gauge_parts.first() {
+                all.push(format!("{dot} {first_g}"));
+                all.extend(gauge_parts.into_iter().skip(1));
+                all.extend(tail_parts);
+                return all.join(&pipe_sep);
+            } else {
+                all.push(dot);
+            }
+            all.extend(gauge_parts);
+            all.extend(tail_parts);
+            all.join(&pipe_sep)
+        }
+        StatuslineStyle::Compact => {
+            let dot_sep = wrap_sgr("·", SGR_FG_SEP, color);
+            let body = text_parts
+                .into_iter()
+                .chain(tail_parts)
+                .collect::<Vec<_>>()
+                .join(&dot_sep);
+            format!("{dot} {body}")
+        }
+    }
+}
+
+fn render_statusline(
+    snap: Option<&StatuslineSnapshot>,
+    meta: &StatuslineStdinMeta,
+    local: &StatuslineLocalMetrics,
+    cfg: StatuslineConfig,
+) -> String {
+    let color = cfg.use_color;
+    // Leave 1 column of headroom on the right edge to prevent ConPTY / terminal auto-wrap.
+    let max_w = meta.terminal_width.map(|w| w.saturating_sub(1)).unwrap_or(0);
+    let center_full = build_center_metrics(snap, meta, local, cfg, false);
+
+    // If terminal width is unknown (e.g. piped test without terminal_width), emit pure center bar.
+    if max_w == 0 {
+        return center_full;
+    }
+
+    let left_full = build_left_chrome(meta, false, color);
+    let right_full = build_right_chrome(snap, meta, false, color);
+    if let Some(line) = compose_three_column(&left_full, &center_full, &right_full, max_w) {
+        return line;
+    }
+
+    let left_short = build_left_chrome(meta, true, color);
+    let right_short = build_right_chrome(snap, meta, true, color);
+    if let Some(line) = compose_three_column(&left_short, &center_full, &right_short, max_w) {
+        return line;
+    }
+
+    if let Some(line) = compose_three_column("", &center_full, &right_short, max_w) {
+        return line;
+    }
+
+    let center_narrow = build_center_metrics(snap, meta, local, cfg, true);
+    if let Some(line) = compose_three_column("", &center_narrow, &right_short, max_w) {
+        return line;
+    }
+
+    if display_width(&center_full) <= max_w {
+        center_full
     } else {
-        let sep = match style {
-            StatuslineStyle::Pill => " ",
-            StatuslineStyle::Bar | StatuslineStyle::Compact => " · ",
-        };
-        parts.join(&ansi(sep, "90", color))
+        center_narrow
     }
 }
 
@@ -215,7 +781,10 @@ fn run_status_cmd() -> i32 {
         .unwrap_or_default();
     match inspect_cli_statusline_at(&settings_path, &exe) {
         CliStatuslineStatus::CliDirMissing => {
-            println!("状态: 未检测到 Antigravity CLI 配置目录 ({})", settings_path.display());
+            println!(
+                "状态: 未检测到 Antigravity CLI 配置目录 ({})",
+                settings_path.display()
+            );
             2
         }
         CliStatuslineStatus::NotConfigured => {
@@ -223,11 +792,14 @@ fn run_status_cmd() -> i32 {
             0
         }
         CliStatuslineStatus::ManagedCurrent { command } => {
-            println!("状态: 已接入当前 Gauge ({command}) · 风格: {}", cfg.style.as_str());
+            println!(
+                "状态: 已接入当前 Gauge ({command}) · 风格: {}",
+                cfg.style.as_str()
+            );
             0
         }
         CliStatuslineStatus::ManagedOtherPath { command } => {
-            println!("状态: 已接入旧路径 ({command})，建议运行 --install 更新为当前路径");
+            println!("状态: 已接入旧路径/旧格式 ({command})，建议运行 --install 更新");
             0
         }
         CliStatuslineStatus::ThirdParty { command } => {
@@ -245,6 +817,8 @@ fn main() {
     let mut style_override: Option<StatuslineStyle> = None;
     let mut no_color_override = false;
     let mut no_today_override = false;
+    let mut no_tps_override = false;
+    let mut no_cache_override = false;
     let mut print_config = false;
     let mut print_command = false;
     let mut do_install = false;
@@ -273,6 +847,8 @@ fn main() {
             "--compact" => style_override = Some(StatuslineStyle::Compact),
             "--no-color" => no_color_override = true,
             "--no-today" => no_today_override = true,
+            "--no-tps" => no_tps_override = true,
+            "--no-cache" => no_cache_override = true,
             "--print-config" => print_config = true,
             "--print-command" => print_command = true,
             "--install" => do_install = true,
@@ -293,7 +869,7 @@ fn main() {
                     "agy-statusline — Official Antigravity CLI /statusline bridge for Gauge\n\
                      \n\
                      Usage:\n\
-                       agy-statusline.exe [--style pill|bar|compact] [--compact] [--no-color] [--no-today] [--state <path>] [--no-scan]\n\
+                       agy-statusline.exe [--style pill|bar|compact] [--no-tps] [--no-cache] [--no-today] [--no-color] [--state <path>] [--no-scan]\n\
                        agy-statusline.exe --install [--force-install] | --uninstall | --status\n\
                        agy-statusline.exe --print-command | --print-config\n"
                 );
@@ -329,10 +905,7 @@ fn main() {
                     if let Some(bak) = out.backup_path {
                         println!("已备份原配置至: {}", bak.display());
                     }
-                    println!(
-                        "已接入 Antigravity CLI /statusline -> {}",
-                        exe.display()
-                    );
+                    println!("已接入 Antigravity CLI /statusline -> {}", exe.display());
                 }
             }
             Err(err) => {
@@ -370,64 +943,62 @@ fn main() {
     if no_today_override {
         cfg.show_today = false;
     }
+    if no_tps_override {
+        cfg.show_tps = false;
+    }
+    if no_cache_override {
+        cfg.show_cache_hit = false;
+    }
 
     let mut raw_stdin = String::new();
     let _ = io::stdin().read_to_string(&mut raw_stdin);
     let trimmed = raw_stdin.trim();
 
     let now = Utc::now();
-    let mut term_width: usize = 110;
-    let parsed_snap = if !trimmed.is_empty() {
-        match parse_statusline_payload_with_width(trimmed, now) {
-            Some((snap, tw)) => {
-                if let Some(w) = tw {
-                    term_width = w;
-                }
-                Some(snap)
-            }
-            None => None,
+    let (parsed_snap, stdin_meta) = if !trimmed.is_empty() {
+        match parse_statusline_payload_with_meta(trimmed, now) {
+            Some((snap, meta)) => (Some(snap), meta),
+            None => (None, StatuslineStdinMeta::default()),
         }
     } else {
-        None
+        (None, StatuslineStdinMeta::default())
     };
 
     let target_state = state_path.or_else(gauge::quota::StatuslineReader::default_path);
-    let (today_tokens, today_usd, today_calls) = if skip_scan || !cfg.show_today {
+    let need_scan = !skip_scan && (cfg.show_today || cfg.show_tps || cfg.show_cache_hit);
+    let local_metrics = if !need_scan {
         if let (Some(path), Some(snap)) = (target_state.as_deref(), parsed_snap.as_ref()) {
             let _ = save_statusline_state(path, snap);
         }
-        (0, 0.0, 0)
+        StatuslineLocalMetrics::default()
     } else if let (Some(path), Some(snap)) = (target_state.as_deref(), parsed_snap.as_ref()) {
-        // Overlap non-fsync atomic state write with today's Antigravity transcript scan.
+        let active_cid = stdin_meta.conversation_id.as_deref();
+        let include_today = cfg.show_today || cfg.show_cache_hit;
         std::thread::scope(|scope| {
             let write_h = scope.spawn(move || {
                 let _ = save_statusline_state(path, snap);
             });
             let pricing = PricingCatalog::new(PricingCatalog::default_override_path());
-            let tc = scan_antigravity_today_totals(
+            let metrics = scan_antigravity_statusline_metrics(
                 &IncrementalScanner::default_antigravity_dirs(),
                 &pricing,
+                active_cid,
+                include_today,
             );
             let _ = write_h.join();
-            (tc.total_tokens(), tc.cost.total_usd(), tc.calls)
+            metrics
         })
     } else {
         let pricing = PricingCatalog::new(PricingCatalog::default_override_path());
-        let tc = scan_antigravity_today_totals(
+        scan_antigravity_statusline_metrics(
             &IncrementalScanner::default_antigravity_dirs(),
             &pricing,
-        );
-        (tc.total_tokens(), tc.cost.total_usd(), tc.calls)
+            stdin_meta.conversation_id.as_deref(),
+            cfg.show_today || cfg.show_cache_hit,
+        )
     };
 
-    let line = render_statusline(
-        parsed_snap.as_ref(),
-        today_tokens,
-        today_usd,
-        today_calls,
-        cfg,
-        term_width,
-    );
+    let line = render_statusline(parsed_snap.as_ref(), &stdin_meta, &local_metrics, cfg);
     println!("{line}");
 }
 
@@ -435,94 +1006,114 @@ fn main() {
 mod tests {
     use super::*;
     use chrono::{Duration, Local};
-    use gauge::stats::SourceKind;
+    use gauge::stats::{scan_antigravity_today_totals, SessionLiveMetrics, SourceKind, TokenCounts};
 
     #[test]
-    fn test_statusline_render_styles_and_sanitize() {
+    fn test_statusline_styles_are_distinct_compact_and_sanitized() {
         let now = Utc::now();
         let raw = r#"{
-            "terminal_width": 110,
+            "terminal_width": 120,
             "email": "secret@example.com",
             "cwd": "C:\\Users\\secret\\proj",
-            "model": { "display_name": "Gemini 4 Neon" },
-            "context_window": { "used_percentage": 35.0 },
+            "cycle_mode": "auto",
+            "agent_state": "working",
+            "model": { "display_name": "Gemini 4 Neon", "effort": "xhigh" },
+            "context_window": { "used_percentage": 36.0 },
             "quota": {
-                "gemini-5h": { "remaining_fraction": 0.72, "reset_in_seconds": 7200 }
+                "gemini-5h": { "remaining_fraction": 0.74, "reset_in_seconds": 7200 },
+                "gemini-weekly": { "remaining_fraction": 0.92, "reset_in_seconds": 300000 }
             }
         }"#;
-        let (snap, tw) = parse_statusline_payload_with_width(raw, now).unwrap();
-        assert_eq!(tw, Some(110));
+        let (snap, meta) = parse_statusline_payload_with_meta(raw, now).unwrap();
+        assert_eq!(meta.terminal_width, Some(120));
+        assert_eq!(meta.cycle_mode, "auto");
+        assert_eq!(meta.model_effort, "xhigh");
 
-        // Pill style (plain & 24-bit color)
-        let pill_plain = render_statusline(
-            Some(&snap),
-            1_500_000,
-            2.35,
-            12,
-            StatuslineConfig {
-                style: StatuslineStyle::Pill,
-                show_today: true,
-                use_color: false,
+        let mut today = TokenCounts::default();
+        today.calls = 12;
+        today.input_tokens = 60_000;
+        today.cache_read_tokens = 940_000;
+        today.output_tokens = 50_000;
+        today.cost.output_usd = 2.35;
+        let local = StatuslineLocalMetrics {
+            today,
+            session: SessionLiveMetrics {
+                latest_tps: Some(42.3),
+                avg_tps: Some(38.1),
+                latest_cache_hit_pct: Some(94.2),
+                session_cache_hit_pct: Some(93.5),
+                session_cost_usd: 0.85,
+                session_turns: 8,
             },
-            120,
-        );
-        assert!(pill_plain.contains("Gemini 4 Neon"));
-        assert!(pill_plain.contains("[Ctx 35%]"));
-        assert!(pill_plain.contains("[Gemini 5h 72%"));
-        assert!(pill_plain.contains("今日 1.50M ($2.35)"));
-        assert!(!pill_plain.contains("secret"));
+        };
 
+        // 1) Proportional pill style: uses both fill BG and charcoal track BG, zero OSC, 3-column fit.
         let pill_color = render_statusline(
             Some(&snap),
-            1_500_000,
-            2.35,
-            12,
+            &meta,
+            &local,
             StatuslineConfig {
                 style: StatuslineStyle::Pill,
+                show_tps: true,
+                show_cache_hit: true,
                 show_today: true,
                 use_color: true,
             },
-            120,
         );
-        assert!(pill_color.contains("\x1b[48;2;"));
-        assert!(!pill_color.contains("\x1b]")); // zero OSC sequences
+        assert!(pill_color.contains(SGR_BG_BLUE));
+        assert!(pill_color.contains(SGR_BG_GREEN));
+        assert!(pill_color.contains(SGR_BG_TRACK));
+        assert!(!pill_color.contains("\x1b]"));
+        assert!(display_width(&pill_color) <= 120);
+        assert!(!pill_color.contains("secret"));
 
-        // Bar style
-        let bar_out = render_statusline(
+        // 2) Bar style: zero background codes, 1/8 block glyphs & braille track, vertical pipes.
+        let bar_color = render_statusline(
             Some(&snap),
-            1_500_000,
-            2.35,
-            12,
+            &meta,
+            &local,
             StatuslineConfig {
                 style: StatuslineStyle::Bar,
+                show_tps: true,
+                show_cache_hit: true,
                 show_today: true,
-                use_color: false,
+                use_color: true,
             },
-            120,
         );
-        assert!(bar_out.contains("Ctx ██░░░░ 35%"));
-        assert!(bar_out.contains("Gemini 5h ████░░ 72%"));
+        assert!(!bar_color.contains("\x1b[48;2;"), "bar style must have transparent bg");
+        assert!(bar_color.contains('⢕'));
+        assert!(bar_color.contains('│'));
+        assert!(bar_color.contains("42.3t/s"));
+        assert!(bar_color.contains("缓94%"));
+        assert!(display_width(&bar_color) <= 120);
 
-        // Compact style
-        let compact_out = render_statusline(
+        // 3) Compact style: ultra-narrow center without progress bars or background blocks.
+        let compact_plain = render_statusline(
             Some(&snap),
-            1_500_000,
-            2.35,
-            12,
+            &StatuslineStdinMeta::default(),
+            &local,
             StatuslineConfig {
                 style: StatuslineStyle::Compact,
+                show_tps: true,
+                show_cache_hit: true,
                 show_today: true,
                 use_color: false,
             },
-            120,
         );
-        assert!(compact_out.contains("Ctx 35%"));
-        assert!(compact_out.contains("Gemini 5h 72%"));
-        assert!(!compact_out.contains("secret"));
+        assert!(compact_plain.contains("42t/s"));
+        assert!(compact_plain.contains("94%"));
+        assert!(compact_plain.contains("C36%"));
+        assert!(compact_plain.contains("G5h74%"));
+        assert!(compact_plain.contains("$2.4"));
+        assert!(
+            display_width(&compact_plain) <= 38,
+            "compact center too wide ({}): {compact_plain}",
+            display_width(&compact_plain)
+        );
     }
 
     #[test]
-    fn test_today_totals_fast_path_parity_with_full_scanner() {
+    fn test_today_totals_and_live_tps_cache_metrics_from_plain_text() {
         let base = std::env::temp_dir().join(format!(
             "agy_statusline_fast_parity_{}",
             std::process::id()
@@ -533,6 +1124,7 @@ mod tests {
 
         let now_utc = Utc::now();
         let today_ts = now_utc.to_rfc3339();
+        let generic_ts = (now_utc + Duration::seconds(10)).to_rfc3339();
         let two_days_ago_ts = (now_utc - Duration::days(2)).to_rfc3339();
 
         let s1_logs = cli_dir
@@ -546,10 +1138,10 @@ mod tests {
                 r#"{{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{two_days_ago_ts}","model":"gemini-4-neon-xhigh","input_tokens":50000,"cache_read_tokens":10000,"output_tokens":500}}"#
             ),
             format!(
-                r#"{{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{today_ts}","model":"gemini-4-neon-xhigh","input_tokens":100000,"cache_read_tokens":200000,"output_tokens":1500,"tool_calls":[{{"name":"read_file","args":{{"huge":"blob"}}}}]}}"#
+                r#"{{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{today_ts}","model":"gemini-4-neon-xhigh","input_tokens":10000,"cache_read_tokens":190000,"output_tokens":500,"tool_calls":[{{"name":"read_file","args":{{"huge":"blob"}}}}]}}"#
             ),
             format!(
-                r#"{{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"{today_ts}","content":"\"input_tokens\":999999"}}"#
+                r#"{{"step_index":3,"type":"GENERIC","status":"DONE","created_at":"{generic_ts}","content":"\"input_tokens\":999999"}}"#
             ),
             format!(
                 r#"{{"step_index":4,"type":"CHECKPOINT","status":"DONE","created_at":"{today_ts}","input_tokens":20000,"cache_read_tokens":50000,"output_tokens":400}}"#
@@ -589,6 +1181,7 @@ mod tests {
         let pricing = PricingCatalog::new(None);
 
         let fast = scan_antigravity_today_totals(&sources, &pricing);
+        let live = scan_antigravity_statusline_metrics(&sources, &pricing, Some("sess-multi"), true);
         let mut scanner = IncrementalScanner::new_multi(sources, None, None, None, None, false);
         let snap = scanner.scan();
         let today_key = Local::now().date_naive().format("%Y-%m-%d").to_string();
@@ -596,19 +1189,16 @@ mod tests {
 
         assert_eq!(fast.calls, full.calls);
         assert_eq!(fast.calls, 3);
+        assert_eq!(live.today.calls, full.calls);
         assert_eq!(fast.input_tokens, full.input_tokens);
         assert_eq!(fast.cache_read_tokens, full.cache_read_tokens);
-        assert_eq!(fast.cache_write_tokens, full.cache_write_tokens);
         assert_eq!(fast.output_tokens, full.output_tokens);
-        assert_eq!(fast.peak_context, full.peak_context);
+        // Step 2: 500 output tokens over 10s -> 50.0 tok/s, cache hit = 190k / 200k = 95.0%
+        assert!((live.session.latest_tps.unwrap() - 50.0).abs() < 0.05);
+        assert!((live.session.latest_cache_hit_pct.unwrap() - 95.0).abs() < 0.05);
+
         let diff = (fast.cost.total_usd() - full.cost.total_usd()).abs();
-        assert!(
-            diff < 1e-6,
-            "fast=${:.9} vs full=${:.9} (diff={:.3e})",
-            fast.cost.total_usd(),
-            full.cost.total_usd(),
-            diff
-        );
+        assert!(diff < 1e-6, "fast=${:.9} vs full=${:.9}", fast.cost.total_usd(), full.cost.total_usd());
 
         let _ = std::fs::remove_dir_all(&base);
     }

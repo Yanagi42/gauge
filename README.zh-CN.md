@@ -46,7 +46,7 @@
 - **四端 AI 编程 Agent 自动聚合 + 跨端一键续聊**：启动自动发现 **Antigravity（CLI / App / IDE）**、**Claude Code**、**OpenAI Codex CLI** 与 **Grok Build** 日志（兼顾 Gemini CLI 只读兼容），自动归组子代理，选中历史会话按 `Enter` 按来源唤起终端继续（`agy --conversation` / `claude --resume` / `codex resume` / `grok --resume`），并自动识别本机 Windows Terminal Profiles。
 - **严格只读纯文本，不锁库、不碰凭证、不注入宿主**：仅打开白名单文本日志，打开句柄后校验 `GetFinalPathNameByHandleW` 拒绝符号链接越界；不访问活跃 SQLite（避免 Windows 锁库影响宿主会话）、不读账号凭证、无网络请求、不改 `app.asar` 也不开 CDP 调试端口。Python CLI 通过单元测试的 AST 审计锁定只读约束。
 - **按 `P` 一键脱敏，截图与导出无侧信道**：一键把会话标题、项目名、会话 ID 与含本机用户名的路径替换成稳定代号，同步覆盖面板、搜索框（仅匹配脱敏后文本，不泄露原关键词）、剪贴板与 CSV/JSON 导出。
-- **美元费用双视图（`D`）+ 图形化一键接入 `/statusline`**：实时按新输入、缓存读、输出拆解估算成本与缓存省下的金额，支持在线改单价与全源日/周预算预警；在面板或托盘右键可直接一键接入 Antigravity CLI 官方 `/statusline`（写入前自动备份，默认绝不覆盖第三方配置），并在界面直接切换 `胶囊` / `进度条` / `极简` 三种终端底栏风格，免手改 JSON。
+- **美元费用双视图（`D`）+ 图形化一键接入 `/statusline`**：实时按新输入、缓存读、输出拆解估算成本与缓存省下的金额，支持在线改单价与全源日/周预算预警；在面板或托盘右键可直接一键接入 Antigravity CLI 官方 `/statusline`（写入前自动备份，默认绝不覆盖第三方配置），单行三栏紧凑展示实时速度 (`t/s`)、缓存命中率、上下文与官方配额，并在面板内提供所见即所得实时预览、指标开关与 `胶囊` / `进度条` / `极简` 三种高区分度风格切换，免手改 JSON。
 - **多锚点顶栏停靠、顶边自动隐藏与防丢归档**：右键「停靠位置」可一键切到顶部居中（灵动岛）、顶部右上（自动避让窗口关闭按钮）、顶部左上、右下角或左下角，手拖靠近屏幕边缘或顶栏自动磁吸对齐；开启「顶边自动隐藏」后平时缩成 4 px 呼吸细条、鼠标碰顶即展开，也可切 `--tray-hover` 隐入托盘。胶囊同步集成 CPU 波形与内存环，本地轻量归档 `archive.json` 在宿主清理旧目录后仍自动回填 `[归档]` 且不重复计数。
 
 ## 界面预览
@@ -202,7 +202,7 @@ Gauge 无任何网络请求，日常统计扫描对所有 Agent 目录严格只�
 
 - **六大视图**：`1` 概览（分时/近 7–14 天堆叠柱图、官方额度与同比、模型/项目/工具/来源四维钻取排行、最近活跃会话）；`2` 按天（全量历史近 30 天柱图 + 20 周 × 7 天陶土色阶热力图）；`3` 按周/月（按完整自然周期聚合，周环比与日均）；`4`/`B` 模型（命中率与 tok/s 对比、在线单价表、全源预算与配额桥接）；`5` 会话（子代理归组、`/` 实时检索、活跃时长与 Thinking 占比、逐轮柱图与一键恢复）；`L` 调用记录（倒序平铺全部模型调用的端到端总耗时与 tok/s；不拦截流量，不含 TTFT）；`6` 系统监控（90 秒 CPU 与物理内存折线图、双圆环硬件表、数据源与缓存命中状态）。
 - **胶囊停靠与自由组合**：右键「停靠位置」支持 5 个锚点预设（顶部居中灵动岛、顶部右上避让窗口关闭按钮、顶部左上、右下角、左下角）和「顶边自动隐藏（鼠标碰顶展开）」，手动拖拽靠近四角或顶边也会自动磁吸对齐；右键「胶囊显示内容」可任意开关 8 项指标（今日总 Token、估算费用 `$`、官方配额 `Q · AGY`、非缓存增量 `Δ`、缓存命中率 `%`、活跃上下文 `Ctx`、CPU 波形、内存环），支持免提权开机自启（`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Gauge`）。
-- **官方 `/statusline` 图形化桥接**：从托盘/胶囊右键点击「官方配额桥接 (`/statusline`)…」或面板按 `B`，可一键接入/取消接入 Antigravity CLI，或直接切换 `胶囊` / `进度条` / `极简` 三种终端底栏风格（写入同目录 `statusline_config.json`，后续切风格不碰 `~/.gemini`）。配额池仅桥接 `agy` 官方余量（标注 `官方实时` / `官方缓存` / `本地估算`），每日/每周美元预算及胶囊、顶栏统计自动汇总全部已发现 Agent。
+- **官方 `/statusline` 图形化桥接**：从托盘/胶囊右键点击「官方配额桥接 (`/statusline`)…」或面板按 `B`，可一键接入/取消接入 Antigravity CLI，勾选底栏显示指标（`速度 t/s` / `缓存率` / `费用 $`），并通过面板实时预览条切换三种风格：`胶囊`（双色比例填充条）、`进度条`（无底色 1/8 精细刻度条）与 `极简`（超窄纯文字，约 30 列）（写入同目录 `statusline_config.json`，后续调整不碰 `~/.gemini`）。配额池仅桥接 `agy` 官方余量（标注 `官方实时` / `官方缓存` / `本地估算`），每日/每周美元预算及胶囊、顶栏统计自动汇总全部已发现 Agent。
 - **可配置恢复终端**：默认通过 Windows Terminal + PowerShell 7（`pwsh.exe`，缺失回退 Windows PowerShell）启动，加载用户 `$PROFILE` 且退出会话后保留交互 Shell；右键自动展示本机已安装终端与兼容的 Windows Terminal Profiles（过滤 WSL / Azure Cloud Shell），也支持 `terminal.json` 多配置与自定义模板。
 
 </details>
@@ -217,7 +217,7 @@ Gauge 无任何网络请求，日常统计扫描对所有 Agent 目录严格只�
 - `archive.json`：按 Agent 家族隔离的轻量轮次归档（可用 `--no-archive` 关闭）。
 - `budget.json`：全源每日/每周美元预算与预警、临界阈值（可在 `B` 页在线编辑）。
 - `statusline_state.json`：`agy-statusline.exe` 原子写入的脱敏官方配额缓存（自动剥离工作区路径、会话 ID 与对话正文）。
-- `statusline_config.json`：终端底栏显示风格（`pill` / `bar` / `compact`），在图形面板点选后即时写入本目录。
+- `statusline_config.json`：终端底栏显示风格（`pill` / `bar` / `compact`）与指标开关（`show_tps` / `show_cache_hit` / `show_today`），在图形面板点选后即时写入本目录。
 - `session_meta.json`：会话置顶标记。
 - `pricing.json`：自定义模型单价热覆盖（精确模型名优先于前缀匹配，单位 USD / 1M tokens）：
   ```json
@@ -234,6 +234,7 @@ Gauge 无任何网络请求，日常统计扫描对所有 Agent 目录严格只�
     "statusLine": {
       "type": "command",
       "command": "C:\\path\\to\\agy-statusline.exe",
+      "padding": 0,
       "stack_with_default": false
     }
   }

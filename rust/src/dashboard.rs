@@ -21,7 +21,7 @@ use std::time::Instant;
 use windows::core::Result;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
-use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
+use windows::Win32::Graphics::Direct2D::{D2D1_ANTIALIAS_MODE_ALIASED, ID2D1RenderTarget};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::d2d::{
@@ -899,6 +899,9 @@ pub enum ClickAction {
     InstallStatuslineBridge,
     UninstallStatuslineBridge,
     SetStatuslineStyle(StatuslineStyle),
+    ToggleStatuslineTps,
+    ToggleStatuslineCacheHit,
+    ToggleStatuslineToday,
     ExportMenu,
     ApplyCustomDate,
     ClearSearch,
@@ -3613,6 +3616,45 @@ impl DashboardView {
                         }
                         Err(err) => {
                             self.set_pricing_status(format!("保存底栏风格失败：{err}"), true);
+                        }
+                    }
+                }
+                (false, false)
+            }
+            ClickAction::ToggleStatuslineTps
+            | ClickAction::ToggleStatuslineCacheHit
+            | ClickAction::ToggleStatuslineToday => {
+                let mut next = self.statusline_cfg;
+                let (label, enabled) = match action {
+                    ClickAction::ToggleStatuslineTps => {
+                        next.show_tps = !next.show_tps;
+                        ("速度 t/s", next.show_tps)
+                    }
+                    ClickAction::ToggleStatuslineCacheHit => {
+                        next.show_cache_hit = !next.show_cache_hit;
+                        ("缓存率", next.show_cache_hit)
+                    }
+                    ClickAction::ToggleStatuslineToday => {
+                        next.show_today = !next.show_today;
+                        ("费用 $", next.show_today)
+                    }
+                    _ => unreachable!(),
+                };
+                if let Some(path) = default_statusline_config_path() {
+                    match save_statusline_config(&path, &next) {
+                        Ok(()) => {
+                            self.statusline_cfg = next;
+                            self.set_pricing_status(
+                                format!(
+                                    "已{}底栏「{}」（下次底栏刷新生效）",
+                                    if enabled { "开启" } else { "关闭" },
+                                    label
+                                ),
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            self.set_pricing_status(format!("保存底栏指标设置失败：{err}"), true);
                         }
                     }
                 }
@@ -6720,7 +6762,7 @@ impl DashboardView {
             return;
         }
         if self.model_view == ModelViewMode::Budget {
-            self.draw_budget_subview(rt, fonts, theme, body, snapshot, human, now_local);
+            self.draw_budget_subview(factories, rt, fonts, theme, body, snapshot, human, now_local);
             return;
         }
 
@@ -7323,6 +7365,7 @@ impl DashboardView {
     #[allow(clippy::too_many_arguments)]
     fn draw_budget_subview(
         &mut self,
+        factories: &D2DFactories,
         rt: &ID2D1RenderTarget,
         fonts: &DashFonts,
         theme: &Theme,
@@ -7332,7 +7375,7 @@ impl DashboardView {
         now_local: DateTime<Local>,
     ) {
         let bw = body.right - body.left;
-        let edit_h = 156.0;
+        let edit_h = 208.0;
         let edit_c = rect_f(body.left, body.top, bw, edit_h);
         fill_round_rect(rt, edit_c, 10.0, theme.surface);
         stroke_round_rect(rt, edit_c, 10.0, theme.border, 1.0);
@@ -7424,7 +7467,7 @@ impl DashboardView {
         self.hit_boxes.push(HitBox { rect: r_clear, action: ClickAction::ClearBudgetEntry });
 
         // Graphical `/statusline` bridge bar: live status + 1-click install/uninstall + style picker.
-        let bar_y = edit_c.top + 91.0;
+        let bar_y = edit_c.top + 89.0;
         let bar_h = 30.0;
         let bar_r = rect_f(inner_l, bar_y, inner_r - inner_l, bar_h);
         fill_round_rect(rt, bar_r, 7.0, theme.surface_subtle);
@@ -7572,6 +7615,71 @@ impl DashboardView {
             theme.sub,
         );
 
+        // Metric toggles row (`速度 t/s` / `缓存率` / `费用 $`) + style description.
+        let opt_y = edit_c.top + 123.0;
+        let opt_h = 21.0;
+        draw_text(
+            rt,
+            "显示指标",
+            &fonts.ui_micro,
+            rect_f(inner_l, opt_y + 3.0, 48.0, 15.0),
+            theme.muted,
+        );
+        let mut ox = inner_l + 52.0;
+        let metric_chips = [
+            (
+                if self.statusline_cfg.show_tps { "✓ 速度 t/s" } else { "速度 t/s" },
+                self.statusline_cfg.show_tps,
+                70.0_f32,
+                ClickAction::ToggleStatuslineTps,
+            ),
+            (
+                if self.statusline_cfg.show_cache_hit { "✓ 缓存率" } else { "缓存率" },
+                self.statusline_cfg.show_cache_hit,
+                60.0_f32,
+                ClickAction::ToggleStatuslineCacheHit,
+            ),
+            (
+                if self.statusline_cfg.show_today { "✓ 费用 $" } else { "费用 $" },
+                self.statusline_cfg.show_today,
+                60.0_f32,
+                ClickAction::ToggleStatuslineToday,
+            ),
+        ];
+        for (lbl, active, cw, act) in metric_chips {
+            let cr = rect_f(ox, opt_y, cw, opt_h);
+            let hov = self.mouse_dip.map(|(mx, my)| hit_rect(&cr, mx, my)).unwrap_or(false);
+            let (bg, bd, fg) = if active {
+                (theme.accent_soft, with_alpha(theme.accent, 0.72), theme.accent)
+            } else if hov {
+                (theme.hover, theme.border, theme.text)
+            } else {
+                (theme.surface_subtle, theme.border, theme.muted)
+            };
+            fill_round_rect(rt, cr, 5.0, bg);
+            stroke_round_rect(rt, cr, 5.0, bd, 0.85);
+            draw_text(rt, lbl, &fonts.ui_small_center, cr, fg);
+            self.hit_boxes.push(HitBox { rect: cr, action: act });
+            ox += cw + 6.0;
+        }
+        let style_desc = match self.statusline_cfg.style {
+            StatuslineStyle::Pill => "比例填充胶囊 · 双色底直观醒目",
+            StatuslineStyle::Bar => "无底色 1/8 刻度条 · 清爽原生",
+            StatuslineStyle::Compact => "极窄纯文字 · 仅占约 32 列",
+        };
+        let desc_w = (inner_r - ox - 8.0).max(60.0);
+        draw_text(
+            rt,
+            style_desc,
+            &fonts.ui_small_right,
+            rect_f(ox + 8.0, opt_y + 2.0, desc_w, 17.0),
+            theme.muted,
+        );
+
+        // Live WYSIWYG terminal statusline preview bar.
+        let prev_r = rect_f(inner_l, edit_c.top + 149.0, inner_r - inner_l, 33.0);
+        self.draw_statusline_preview_bar(factories, rt, fonts, prev_r, snapshot, now_local);
+
         let bpath = if self.privacy_mode {
             "./budget.json".to_string()
         } else {
@@ -7588,7 +7696,7 @@ impl DashboardView {
                 bpath, snapshot.budget.quota_warn_rem_pct, snapshot.budget.quota_crit_rem_pct
             ),
             &fonts.ui_micro,
-            rect_f(inner_l, edit_c.top + 130.0, inner_r - inner_l, 15.0),
+            rect_f(inner_l, edit_c.top + 187.0, inner_r - inner_l, 15.0),
             theme.muted,
         );
 
@@ -7688,6 +7796,413 @@ impl DashboardView {
                 None
             },
         );
+    }
+
+    /// Renders a live WYSIWYG preview of how `agy-statusline.exe` looks in the terminal under the
+    /// active `StatuslineStyle` (`Pill` / `Bar` / `Compact`) and metric toggles.
+    fn draw_statusline_preview_bar(
+        &self,
+        factories: &D2DFactories,
+        rt: &ID2D1RenderTarget,
+        fonts: &DashFonts,
+        prev_r: D2D_RECT_F,
+        snapshot: &ScanSnapshot,
+        now_local: DateTime<Local>,
+    ) {
+        let term_bg = crate::d2d::rgb(18, 21, 28);
+        let term_bd = crate::d2d::rgb(46, 53, 66);
+        let col_chrome = crate::d2d::rgb(132, 138, 148);
+        let col_auto = crate::d2d::rgb(234, 179, 8);
+        let col_sep = crate::d2d::rgb(88, 100, 118);
+        let col_bright = crate::d2d::rgb(232, 238, 246);
+        let col_muted = crate::d2d::rgb(148, 163, 184);
+        let col_good = crate::d2d::rgb(52, 211, 153);
+        let col_info = crate::d2d::rgb(56, 189, 248);
+        let col_warn = crate::d2d::rgb(251, 191, 36);
+        let col_danger = crate::d2d::rgb(248, 113, 113);
+        let col_track = crate::d2d::rgb(36, 41, 52);
+
+        fill_round_rect(rt, prev_r, 6.5, term_bg);
+        stroke_round_rect(rt, prev_r, 6.5, term_bd, 0.9);
+
+        let today_key = now_local.date_naive().format("%Y-%m-%d").to_string();
+        let today_c = snapshot.agg.by_day.get(&today_key).copied().unwrap_or_default();
+
+        let tps_val = 42.3_f64;
+        let cache_hit = if today_c.total_input() > 0 {
+            today_c.cache_hit_rate()
+        } else {
+            94.0
+        };
+        let sl = snapshot.statusline.as_ref();
+        let ctx_pct = sl.and_then(|s| s.context_used_pct).unwrap_or(36.0).clamp(0.0, 100.0);
+        let (quota_tag, quota_rem) = sl
+            .and_then(|s| {
+                let model_low = s.model_display.to_ascii_lowercase();
+                let active: Vec<_> = s.buckets.iter().filter(|b| !b.disabled && b.remaining_pct().is_some()).collect();
+                let picked = active
+                    .iter()
+                    .copied()
+                    .find(|b| {
+                        let bid = b.id.to_ascii_lowercase();
+                        (model_low.contains("claude") && (bid.contains("claude") || bid.contains("3p")))
+                            || (model_low.contains("gemini") && bid.contains("gemini"))
+                            || (model_low.contains("argon") && bid.contains("argon"))
+                    })
+                    .or_else(|| active.first().copied())?;
+                let tag = preview_compact_bucket_tag(&picked.id, &picked.label);
+                Some((tag, picked.remaining_pct()?.clamp(0.0, 100.0)))
+            })
+            .unwrap_or_else(|| ("G5h".to_string(), 74.0));
+        let usd_val = if today_c.calls > 0 && today_c.cost.total_usd() > 0.004 {
+            today_c.cost.total_usd()
+        } else {
+            sl.and_then(|s| s.official_cost_usd)
+                .filter(|&u| u > 0.004)
+                .unwrap_or(2.35)
+        };
+        let model_short = sl
+            .map(|s| preview_short_model(&s.model_display))
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "Gemini 3.1 Pro".to_string());
+
+        let cfg = self.statusline_cfg;
+        let style = cfg.style;
+        let compact = style == StatuslineStyle::Compact;
+
+        enum PreviewPart {
+            Dot(D2D1_COLOR_F),
+            Text { text: String, col: D2D1_COLOR_F, w: f32 },
+            PropPill { label: String, pct: f64, fill: D2D1_COLOR_F, w: f32 },
+            MiniBar { label: String, pct: f64, pct_txt: String, fill: D2D1_COLOR_F, lbl_w: f32, bar_w: f32, pct_w: f32 },
+            Gap(f32),
+        }
+
+        let m_w = |s: &str| factories.measure_text_width_uncached(s, &fonts.mono_small).ceil();
+        let mut parts: Vec<PreviewPart> = Vec::new();
+        parts.push(PreviewPart::Dot(col_good));
+        parts.push(PreviewPart::Gap(5.0));
+
+        let push_sep = |parts: &mut Vec<PreviewPart>, sep: &str, pad: f32| {
+            if pad > 0.0 {
+                parts.push(PreviewPart::Gap(pad));
+            }
+            parts.push(PreviewPart::Text {
+                text: sep.to_string(),
+                col: col_sep,
+                w: m_w(sep),
+            });
+            if pad > 0.0 {
+                parts.push(PreviewPart::Gap(pad));
+            }
+        };
+
+        let mut had_item = false;
+        if cfg.show_tps {
+            let txt = if compact {
+                format!("{:.0}t/s", tps_val)
+            } else {
+                format!("{:.1}t/s", tps_val)
+            };
+            parts.push(PreviewPart::Text {
+                w: m_w(&txt),
+                text: txt,
+                col: col_bright,
+            });
+            had_item = true;
+        }
+        if cfg.show_cache_hit {
+            if had_item {
+                match style {
+                    StatuslineStyle::Pill => push_sep(&mut parts, "·", 3.5),
+                    StatuslineStyle::Bar => push_sep(&mut parts, "│", 4.5),
+                    StatuslineStyle::Compact => push_sep(&mut parts, "·", 1.5),
+                }
+            }
+            let hit_col = if cache_hit >= 85.0 {
+                col_good
+            } else if cache_hit >= 60.0 {
+                col_warn
+            } else {
+                col_danger
+            };
+            let txt = if compact {
+                format!("{:.0}%", cache_hit)
+            } else {
+                format!("缓{:.0}%", cache_hit)
+            };
+            parts.push(PreviewPart::Text {
+                w: m_w(&txt),
+                text: txt,
+                col: hit_col,
+            });
+            had_item = true;
+        }
+
+        // Context + primary quota gauges.
+        match style {
+            StatuslineStyle::Pill => {
+                if had_item {
+                    parts.push(PreviewPart::Gap(9.0));
+                }
+                let ctx_fill = if ctx_pct >= 80.0 {
+                    crate::d2d::rgb(128, 42, 48)
+                } else if ctx_pct >= 55.0 {
+                    crate::d2d::rgb(122, 86, 20)
+                } else {
+                    crate::d2d::rgb(34, 74, 132)
+                };
+                let ctx_lbl = format!("Ctx {:.0}%", ctx_pct);
+                let ctx_w = (factories.measure_text_width_uncached(&ctx_lbl, &fonts.mono_small_center) + 14.0).max(58.0);
+                parts.push(PreviewPart::PropPill {
+                    label: ctx_lbl,
+                    pct: ctx_pct,
+                    fill: ctx_fill,
+                    w: ctx_w,
+                });
+                parts.push(PreviewPart::Gap(6.0));
+                let q_fill = if quota_rem <= 10.0 {
+                    crate::d2d::rgb(128, 42, 48)
+                } else if quota_rem <= 25.0 {
+                    crate::d2d::rgb(122, 86, 20)
+                } else {
+                    crate::d2d::rgb(24, 98, 68)
+                };
+                let q_lbl = format!("{} {:.0}%", quota_tag, quota_rem);
+                let q_w = (factories.measure_text_width_uncached(&q_lbl, &fonts.mono_small_center) + 14.0).max(58.0);
+                parts.push(PreviewPart::PropPill {
+                    label: q_lbl,
+                    pct: quota_rem,
+                    fill: q_fill,
+                    w: q_w,
+                });
+                had_item = true;
+            }
+            StatuslineStyle::Bar => {
+                if had_item {
+                    push_sep(&mut parts, "│", 4.5);
+                }
+                let ctx_col = if ctx_pct >= 80.0 {
+                    col_danger
+                } else if ctx_pct >= 55.0 {
+                    col_warn
+                } else {
+                    col_info
+                };
+                let ctx_pct_txt = format!("{:.0}%", ctx_pct);
+                parts.push(PreviewPart::MiniBar {
+                    lbl_w: m_w("Ctx"),
+                    label: "Ctx".to_string(),
+                    pct: ctx_pct,
+                    pct_w: m_w(&ctx_pct_txt),
+                    pct_txt: ctx_pct_txt,
+                    fill: ctx_col,
+                    bar_w: 28.0,
+                });
+                push_sep(&mut parts, "│", 4.5);
+                let q_col = if quota_rem <= 10.0 {
+                    col_danger
+                } else if quota_rem <= 25.0 {
+                    col_warn
+                } else {
+                    col_good
+                };
+                let q_pct_txt = format!("{:.0}%", quota_rem);
+                parts.push(PreviewPart::MiniBar {
+                    lbl_w: m_w(&quota_tag),
+                    label: quota_tag.clone(),
+                    pct: quota_rem,
+                    pct_w: m_w(&q_pct_txt),
+                    pct_txt: q_pct_txt,
+                    fill: q_col,
+                    bar_w: 28.0,
+                });
+                had_item = true;
+            }
+            StatuslineStyle::Compact => {
+                if had_item {
+                    push_sep(&mut parts, "·", 1.5);
+                }
+                let ctx_col = if ctx_pct >= 80.0 {
+                    col_danger
+                } else if ctx_pct >= 55.0 {
+                    col_warn
+                } else {
+                    col_info
+                };
+                let c_txt = format!("C{:.0}%", ctx_pct);
+                parts.push(PreviewPart::Text {
+                    w: m_w(&c_txt),
+                    text: c_txt,
+                    col: ctx_col,
+                });
+                push_sep(&mut parts, "·", 1.5);
+                let q_col = if quota_rem <= 10.0 {
+                    col_danger
+                } else if quota_rem <= 25.0 {
+                    col_warn
+                } else {
+                    col_good
+                };
+                let q_txt = format!("{}{:.0}%", quota_tag, quota_rem);
+                parts.push(PreviewPart::Text {
+                    w: m_w(&q_txt),
+                    text: q_txt,
+                    col: q_col,
+                });
+                had_item = true;
+            }
+        }
+
+        if cfg.show_today {
+            if had_item {
+                match style {
+                    StatuslineStyle::Pill => parts.push(PreviewPart::Gap(9.0)),
+                    StatuslineStyle::Bar => push_sep(&mut parts, "│", 4.5),
+                    StatuslineStyle::Compact => push_sep(&mut parts, "·", 1.5),
+                }
+            }
+            let usd_txt = if compact {
+                if usd_val >= 100.0 {
+                    format!("${:.0}", usd_val)
+                } else {
+                    format!("${:.1}", usd_val)
+                }
+            } else {
+                format!("${:.2}", usd_val)
+            };
+            parts.push(PreviewPart::Text {
+                w: m_w(&usd_txt),
+                text: usd_txt,
+                col: col_muted,
+            });
+        }
+
+        let center_w: f32 = parts
+            .iter()
+            .map(|p| match p {
+                PreviewPart::Dot(_) => 6.0,
+                PreviewPart::Text { w, .. } => *w,
+                PreviewPart::PropPill { w, .. } => *w,
+                PreviewPart::MiniBar { lbl_w, bar_w, pct_w, .. } => lbl_w + 4.0 + bar_w + 4.0 + pct_w,
+                PreviewPart::Gap(g) => *g,
+            })
+            .sum();
+
+        let prev_w = prev_r.right - prev_r.left;
+        let pad_x = 12.0;
+        let left_chrome = "? for shortcuts";
+        let left_w = m_w(left_chrome);
+        let right_auto = "auto";
+        let right_tail = format!(" · {model_short}");
+        let right_auto_w = m_w(right_auto);
+        let right_tail_w = m_w(&right_tail);
+        let right_w = right_auto_w + right_tail_w;
+
+        let show_both = left_w + center_w + right_w + pad_x * 2.0 + 28.0 <= prev_w;
+        let show_left = show_both || (left_w + center_w + pad_x * 2.0 + 16.0 <= prev_w);
+
+        let cy = (prev_r.top + prev_r.bottom) * 0.5;
+        let text_r_y = prev_r.top + 6.0;
+        let text_r_h = prev_r.bottom - prev_r.top - 12.0;
+
+        if show_left {
+            draw_text(
+                rt,
+                left_chrome,
+                &fonts.mono_small,
+                rect_f(prev_r.left + pad_x, text_r_y, left_w + 4.0, text_r_h),
+                col_chrome,
+            );
+        }
+        if show_both {
+            let rx = prev_r.right - pad_x - right_w;
+            draw_text(
+                rt,
+                right_auto,
+                &fonts.mono_small,
+                rect_f(rx, text_r_y, right_auto_w + 2.0, text_r_h),
+                col_auto,
+            );
+            draw_text(
+                rt,
+                &right_tail,
+                &fonts.mono_small,
+                rect_f(rx + right_auto_w, text_r_y, right_tail_w + 4.0, text_r_h),
+                col_chrome,
+            );
+        }
+
+        let min_cx = if show_left {
+            prev_r.left + pad_x + left_w + 10.0
+        } else {
+            prev_r.left + pad_x
+        };
+        let max_cx = if show_both {
+            (prev_r.right - pad_x - right_w - 10.0 - center_w).max(min_cx)
+        } else {
+            (prev_r.right - pad_x - center_w).max(min_cx)
+        };
+        let mut x = (prev_r.left + (prev_w - center_w) * 0.5).clamp(min_cx, max_cx);
+
+        for part in parts {
+            match part {
+                PreviewPart::Dot(col) => {
+                    fill_circle(rt, x + 3.0, cy, 3.0, col);
+                    x += 6.0;
+                }
+                PreviewPart::Gap(g) => {
+                    x += g;
+                }
+                PreviewPart::Text { text, col, w } => {
+                    draw_text(rt, &text, &fonts.mono_small, rect_f(x, text_r_y, w + 2.0, text_r_h), col);
+                    x += w;
+                }
+                PreviewPart::PropPill { label, pct, fill, w } => {
+                    let pr = rect_f(x, cy - 10.0, w, 20.0);
+                    fill_round_rect(rt, pr, 4.0, col_track);
+                    let fw = (w * (pct as f32 / 100.0)).clamp(0.0, w);
+                    if fw > 0.5 {
+                        let clip = rect_f(pr.left, pr.top, fw, pr.bottom - pr.top);
+                        unsafe {
+                            rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                        }
+                        fill_round_rect(rt, pr, 4.0, fill);
+                        unsafe {
+                            rt.PopAxisAlignedClip();
+                        }
+                    }
+                    draw_text(rt, &label, &fonts.mono_small_center, pr, col_bright);
+                    x += w;
+                }
+                PreviewPart::MiniBar {
+                    label,
+                    pct,
+                    pct_txt,
+                    fill,
+                    lbl_w,
+                    bar_w,
+                    pct_w,
+                } => {
+                    draw_text(rt, &label, &fonts.mono_small, rect_f(x, text_r_y, lbl_w + 2.0, text_r_h), col_muted);
+                    let bx = x + lbl_w + 4.0;
+                    let br = rect_f(bx, cy - 3.0, bar_w, 6.0);
+                    fill_round_rect(rt, br, 1.5, col_track);
+                    let fw = (bar_w * (pct as f32 / 100.0)).clamp(0.0, bar_w);
+                    if fw > 0.5 {
+                        fill_round_rect(rt, rect_f(bx, cy - 3.0, fw, 6.0), 1.5, fill);
+                    }
+                    draw_text(
+                        rt,
+                        &pct_txt,
+                        &fonts.mono_small,
+                        rect_f(bx + bar_w + 4.0, text_r_y, pct_w + 2.0, text_r_h),
+                        col_bright,
+                    );
+                    x += lbl_w + 4.0 + bar_w + 4.0 + pct_w;
+                }
+            }
+        }
     }
 
     // ---------- Tab 4: Session Explorer + Per-Session Cache Hit Rate & Turn Anatomy ----------
@@ -9537,6 +10052,61 @@ impl DashboardView {
             mouse_dip,
             scrollbar_dragging,
         );
+    }
+}
+
+fn preview_compact_bucket_tag(id: &str, label: &str) -> String {
+    let low = id.to_ascii_lowercase();
+    let prov = if low.contains("argon") {
+        "A"
+    } else if low.contains("claude") || low.contains("anthropic") {
+        "C"
+    } else if low.contains("3p") || low.contains("third") {
+        "3p"
+    } else if low.contains("gpt") || low.contains("openai") {
+        "O"
+    } else if low.contains("gemini") {
+        "G"
+    } else {
+        "Q"
+    };
+    let span = if low.contains("5h") || low.contains("5-hour") || low.contains("session") {
+        "5h"
+    } else if low.contains("week") || low.contains("7d") || low.contains("7-day") {
+        "7d"
+    } else if low.contains("day") || low.contains("daily") || low.contains("24h") {
+        "1d"
+    } else if low.contains("month") || low.contains("30d") {
+        "30d"
+    } else {
+        ""
+    };
+    let tag = format!("{prov}{span}");
+    if tag == "Q" && !label.trim().is_empty() {
+        label.trim().chars().take(4).collect()
+    } else {
+        tag
+    }
+}
+
+fn preview_short_model(display: &str) -> String {
+    let t = display.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let clean = t
+        .strip_prefix("models/")
+        .unwrap_or(t)
+        .replace(" (Preview)", "")
+        .replace(" (preview)", "")
+        .replace(" (High)", "")
+        .replace(" (Low)", "");
+    if clean.chars().count() > 20 {
+        let mut s: String = clean.chars().take(19).collect();
+        s.push('…');
+        s
+    } else {
+        clean
     }
 }
 

@@ -24,7 +24,10 @@ use crate::sources::{
     retain_latest_turn_for_summary, AdapterPoll, ParsedSession, SessionSummaryData, SourceAdapter,
 };
 
-pub use crate::sources::antigravity::{parse_pbtxt_title, scan_antigravity_today_totals};
+pub use crate::sources::antigravity::{
+    parse_pbtxt_title, scan_antigravity_statusline_metrics, scan_antigravity_today_totals,
+    SessionLiveMetrics, StatuslineLocalMetrics,
+};
 pub use crate::sources::{
     compute_running_hint, SourceDiscoveryFilter, ACTIVE_MTIME_WINDOW_SECS, RUNNING_STEP_STALE_SECS,
 };

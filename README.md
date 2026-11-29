@@ -46,7 +46,7 @@
 - **Four coding agents aggregated in one place + one-key terminal resume**: Auto-discovers **Antigravity (CLI / App / IDE)**, **Claude Code**, **OpenAI Codex CLI**, and **Grok Build** (plus read-only Gemini CLI compatibility). Groups subagent trees automatically and resumes any CLI session via `Enter` (`agy --conversation`, `claude --resume`, `codex resume`, `grok --resume`), with automatic Windows Terminal profile discovery.
 - **Strict read-only plain-text access**: Opens only whitelisted JSONL/text logs and verifies canonical handle paths via `GetFinalPathNameByHandleW` against symlink escape. Never opens live SQLite databases (avoiding Windows lock contention on active agent sessions), reads credentials, makes network calls, or injects into host `app.asar` / CDP ports. `gauge_stats.py` enforces this via AST static tests.
 - **Side-channel-safe redaction (`P`)**: Press `P` before sharing screenshots or exports to replace titles, projects, session IDs, and username-bearing paths with stable aliases across the UI, live search box (matching only redacted text), clipboard, and CSV/JSON exports.
-- **Dual Token / USD cost view (`D`) + 1-click official `/statusline` bridge**: Splits uncached input, cache reads, and output into estimated API spend and cache savings, with live pricing overrides and daily/weekly budget alerts. Enable Antigravity CLI's official `/statusline` directly inside the UI (backs up `settings.json`, never overwrites third-party configs) and switch terminal bar styles (`Pill` / `Bar` / `Compact`) with zero manual JSON editing.
+- **Dual Token / USD cost view (`D`) + 1-click official `/statusline` bridge**: Splits uncached input, cache reads, and output into estimated API spend and cache savings, with live pricing overrides and daily/weekly budget alerts. Connect Antigravity CLI's official `/statusline` directly inside the UI (backs up `settings.json`, never overwrites third-party configs) for a compact single-line 3-column terminal bar with live TPS, cache-hit %, context, and quota—complete with an in-panel WYSIWYG preview, metric toggles, and 3 distinct styles (`Pill` / `Bar` / `Compact`).
 - **Flexible top-bar / edge docking, tray-hover & durable local archive**: Right-click *Dock position* to snap to Top Center (island style), Top Right (clears window buttons), Top Left, Bottom Right, or Bottom Left, or drag near any edge for magnetic snapping. Turn on **Top-edge auto-hide** to collapse into a slim 4 px hover strip, or use `--tray-hover` to pop out from the taskbar tray. Tracks live CPU/RAM and keeps compact turn summaries in `archive.json` so wiped upstream folders remain searchable without double-counting.
 
 ## Preview
@@ -202,7 +202,7 @@ Gauge makes zero network requests, keeps routine scanning strictly read-only on 
 
 - **6 dashboard views**: `1` Overview (hourly/daily stacks, official quota pools, model/project/tool/source rankings with click-to-drill-down), `2` Daily (30-day bar chart + 20-week terracotta calendar heatmap), `3` Weekly/Monthly (full ISO calendar periods with WoW delta), `4`/`B` Models (cache hit & tok/s comparison, inline USD price editor, daily/weekly budget thresholds & quota bridge), `5` Sessions (grouped subagents, `/` search, active duration, thinking ratio, per-turn bars & terminal resume), `L` Call Log (flat reverse-chronological model calls with end-to-end duration / tok/s; no traffic interception, so no TTFT), `6` System Monitor (90 s CPU & RAM charts, hardware rings, active source roots & cache status).
 - **Composable capsule & docking**: Right-click *Dock position* to switch between 5 anchors (Top Center, Top Right with titlebar-button clearance, Top Left, Bottom Right, Bottom Left), toggle *Top-edge auto-hide*, or drag near screen corners/top bar to snap automatically. Right-click *Capsule items* to mix any subset of 8 indicators (Today Tokens, Today USD, Official Quota, Non-cached Delta, Cache Hit %, Active Context, CPU sparkline, RAM ring), plus non-admin autostart via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Gauge`.
-- **Official `/statusline` bridge**: Right-click the tray/capsule (*Official Quota Bridge...*) or press `B` to connect/disconnect Antigravity CLI `/statusline` with one click, copy the TUI `/statusline` command, or switch between `Pill`, `Bar`, and `Compact` terminal styles (stored locally in `statusline_config.json`). Quota buckets bridge `agy` only (`Official Live` / `Official Cached` / `Local Estimate`), while daily/weekly USD budgets and pill/header totals aggregate all discovered agents.
+- **Official `/statusline` bridge**: Right-click the tray/capsule (*Official Quota Bridge...*) or press `B` to connect/disconnect Antigravity CLI `/statusline` with one click, copy the TUI `/statusline` command, toggle metrics (`TPS`, `Cache Hit %`, `Cost $`), and preview 3 distinct single-line 3-column terminal styles (`Pill` proportionally filled bars, `Bar` zero-bg 1/8-block bars, `Compact` ultra-narrow text — stored locally in `statusline_config.json`). Quota buckets bridge `agy` only (`Official Live` / `Official Cached` / `Local Estimate`), while daily/weekly USD budgets and pill/header totals aggregate all discovered agents.
 - **Configurable resume terminal**: Defaults to Windows Terminal + PowerShell 7 (`pwsh.exe`, falling back to Windows PowerShell), loads `$PROFILE`, and keeps the shell open after exit. Auto-discovers installed terminals and compatible Windows Terminal profiles (filtering WSL / Azure Cloud Shell) and supports named profiles or custom templates in `terminal.json`.
 
 </details>
@@ -217,7 +217,7 @@ All state and user configs stay next to `gauge.exe` (never written into `~/.gemi
 - `archive.json` — lightweight per-agent historical turn archive (disable with `--no-archive`).
 - `budget.json` — daily/weekly USD caps and warn/critical alert percentages (editable in-app under `B`).
 - `statusline_state.json`: PII-stripped Antigravity quota snapshot written atomically by `agy-statusline.exe`.
-- `statusline_config.json`: terminal statusline style (`pill` / `bar` / `compact`), synced directly from the UI style picker without touching `~/.gemini`.
+- `statusline_config.json`: terminal statusline style (`pill` / `bar` / `compact`) and metric toggles (`show_tps`, `show_cache_hit`, `show_today`), synced directly from the UI without touching `~/.gemini`.
 - `session_meta.json` — pinned session flags.
 - `pricing.json` — hot-reloaded USD / 1M token overrides (exact model name takes precedence over prefix match):
   ```json
@@ -234,6 +234,7 @@ All state and user configs stay next to `gauge.exe` (never written into `~/.gemi
     "statusLine": {
       "type": "command",
       "command": "C:\\path\\to\\agy-statusline.exe",
+      "padding": 0,
       "stack_with_default": false
     }
   }

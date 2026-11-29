@@ -307,10 +307,44 @@ impl StatuslineSnapshot {
     }
 }
 
+/// Ephemeral per-render CLI metadata extracted from `agy`'s `stdin` JSON payload.
+/// Kept strictly in memory (NEVER persisted to `statusline_state.json`).
+#[derive(Debug, Clone, Default)]
+pub struct StatuslineStdinMeta {
+    pub terminal_width: Option<usize>,
+    pub conversation_id: Option<String>,
+    pub cycle_mode: String,
+    pub model_effort: String,
+    pub vim_mode: String,
+    pub waiting_for_approval: bool,
+    pub active_subagents: usize,
+}
+
+fn extract_uuid_from_str(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 36 {
+        return None;
+    }
+    for i in 0..=bytes.len() - 36 {
+        let seg = &bytes[i..i + 36];
+        if seg[8] == b'-'
+            && seg[13] == b'-'
+            && seg[18] == b'-'
+            && seg[23] == b'-'
+            && seg.iter().enumerate().all(|(idx, &b)| {
+                matches!(idx, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit()
+            })
+        {
+            return std::str::from_utf8(seg).ok().map(str::to_ascii_lowercase);
+        }
+    }
+    None
+}
+
 /// Parses an official Antigravity CLI `statusLine` JSON payload (as documented at
 /// `https://antigravity.google/docs/cli/statusline`) or our saved wrapper file.
 pub fn parse_statusline_payload(text: &str, fallback_now: DateTime<Utc>) -> Option<StatuslineSnapshot> {
-    parse_statusline_payload_with_width(text, fallback_now).map(|(snap, _)| snap)
+    parse_statusline_payload_with_meta(text, fallback_now).map(|(snap, _)| snap)
 }
 
 /// Parses an official Antigravity CLI `statusLine` JSON payload once, also extracting
@@ -319,12 +353,21 @@ pub fn parse_statusline_payload_with_width(
     text: &str,
     fallback_now: DateTime<Utc>,
 ) -> Option<(StatuslineSnapshot, Option<usize>)> {
+    parse_statusline_payload_with_meta(text, fallback_now).map(|(snap, meta)| (snap, meta.terminal_width))
+}
+
+/// Parses an official Antigravity CLI `statusLine` JSON payload together with ephemeral
+/// in-memory terminal/session metadata (for live local TPS/cache lookup & 3-column rendering).
+pub fn parse_statusline_payload_with_meta(
+    text: &str,
+    fallback_now: DateTime<Utc>,
+) -> Option<(StatuslineSnapshot, StatuslineStdinMeta)> {
     let val: Value = serde_json::from_str(text).ok()?;
     let root = val.as_object()?;
     let terminal_width = root
         .get("terminal_width")
         .and_then(Value::as_u64)
-        .map(|tw| (tw as usize).clamp(40, 300));
+        .map(|tw| (tw as usize).clamp(40, 320));
 
     let captured_at_utc = root
         .get("captured_at")
@@ -337,6 +380,75 @@ pub fn parse_statusline_payload_with_width(
         .get("payload")
         .and_then(Value::as_object)
         .unwrap_or(root);
+
+    let conversation_id = [
+        payload.get("conversation_id"),
+        payload.get("conversationId"),
+        payload.get("session_id"),
+        payload.get("sessionId"),
+        payload.get("transcript_path"),
+        payload.get("transcriptPath"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .find_map(extract_uuid_from_str)
+    .or_else(|| {
+        std::env::var("ANTIGRAVITY_CONVERSATION_ID")
+            .ok()
+            .and_then(|v| extract_uuid_from_str(&v))
+    });
+
+    let cycle_mode = payload
+        .get("cycle_mode")
+        .or_else(|| payload.get("mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let model_effort = payload
+        .get("model")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("effort"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let vim_mode = payload
+        .get("vim")
+        .and_then(Value::as_object)
+        .and_then(|v| v.get("mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let waiting_for_approval = payload
+        .get("waiting_for_approval")
+        .or_else(|| payload.get("awaiting_approval"))
+        .or_else(|| payload.get("has_pending_approval"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let active_subagents = payload
+        .get("subagents")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|s| {
+                    let st = s
+                        .as_object()
+                        .and_then(|o| o.get("state").or_else(|| o.get("status")))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_uppercase();
+                    !st.contains("DONE") && !st.contains("KILLED") && !st.contains("COMPLETED")
+                })
+                .count()
+        })
+        .unwrap_or(0);
 
     let plan_tier = payload
         .get("plan_tier")
@@ -430,7 +542,15 @@ pub fn parse_statusline_payload_with_width(
             official_cost_usd,
             buckets,
         },
-        terminal_width,
+        StatuslineStdinMeta {
+            terminal_width,
+            conversation_id,
+            cycle_mode,
+            model_effort,
+            vim_mode,
+            waiting_for_approval,
+            active_subagents,
+        },
     ))
 }
 
@@ -982,6 +1102,8 @@ impl StatuslineStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatuslineConfig {
     pub style: StatuslineStyle,
+    pub show_tps: bool,
+    pub show_cache_hit: bool,
     pub show_today: bool,
     pub use_color: bool,
 }
@@ -990,6 +1112,8 @@ impl Default for StatuslineConfig {
     fn default() -> Self {
         Self {
             style: StatuslineStyle::Pill,
+            show_tps: true,
+            show_cache_hit: true,
             show_today: true,
             use_color: true,
         }
@@ -1020,6 +1144,12 @@ pub fn load_statusline_config(path: &Path) -> StatuslineConfig {
     {
         cfg.style = st;
     }
+    if let Some(v) = obj.get("show_tps").and_then(Value::as_bool) {
+        cfg.show_tps = v;
+    }
+    if let Some(v) = obj.get("show_cache_hit").and_then(Value::as_bool) {
+        cfg.show_cache_hit = v;
+    }
     if let Some(v) = obj.get("show_today").and_then(Value::as_bool) {
         cfg.show_today = v;
     }
@@ -1032,6 +1162,8 @@ pub fn load_statusline_config(path: &Path) -> StatuslineConfig {
 pub fn save_statusline_config(path: &Path, cfg: &StatuslineConfig) -> Result<(), String> {
     let val = json!({
         "style": cfg.style.as_str(),
+        "show_tps": cfg.show_tps,
+        "show_cache_hit": cfg.show_cache_hit,
         "show_today": cfg.show_today,
         "use_color": cfg.use_color,
     });
@@ -1157,12 +1289,13 @@ pub fn format_statusline_settings_snippet(exe_path: &Path) -> String {
         "statusLine": {
             "type": "command",
             "command": cmd,
+            "padding": 0,
             "stack_with_default": false
         }
     });
     serde_json::to_string_pretty(&val).unwrap_or_else(|_| {
         format!(
-            "{{\n  \"statusLine\": {{\n    \"type\": \"command\",\n    \"command\": \"{}\",\n    \"stack_with_default\": false\n  }}\n}}",
+            "{{\n  \"statusLine\": {{\n    \"type\": \"command\",\n    \"command\": \"{}\",\n    \"padding\": 0,\n    \"stack_with_default\": false\n  }}\n}}",
             cmd.replace('\\', "\\\\")
         )
     })
@@ -1359,6 +1492,7 @@ pub fn install_cli_statusline_at(
                         && normalize_cmd_path_for_compare(&existing_cmd) == desired_norm;
                     let already_std = existing_sl.as_object().is_some_and(|m| {
                         m.get("type").and_then(Value::as_str) == Some("command")
+                            && m.get("padding").and_then(Value::as_u64) == Some(0)
                             && m.get("stack_with_default").and_then(Value::as_bool) == Some(false)
                             && m.get("enabled").and_then(Value::as_bool) != Some(false)
                     });
@@ -1397,6 +1531,7 @@ pub fn install_cli_statusline_at(
         json!({
             "type": "command",
             "command": desired_cmd,
+            "padding": 0,
             "stack_with_default": false
         }),
     );
@@ -1555,6 +1690,8 @@ mod tests {
         assert_eq!(load_statusline_config(&cfg_path), StatuslineConfig::default());
         let custom_cfg = StatuslineConfig {
             style: StatuslineStyle::Bar,
+            show_tps: true,
+            show_cache_hit: false,
             show_today: false,
             use_color: true,
         };
