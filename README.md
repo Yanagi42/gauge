@@ -10,6 +10,7 @@
 </p>
 
 <p>
+  <a href="https://github.com/Yanagi42/gauge/releases/latest"><img src="https://img.shields.io/github/v/release/Yanagi42/gauge?style=flat-square&color=D96B2C&label=Release" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-1B1B20?style=flat-square" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/Core-Rust%20%2B%20Direct2D-D96B2C?style=flat-square" alt="Rust + Direct2D" />
   <img src="https://img.shields.io/badge/Idle%20RAM-4.6%20MB-4A8768?style=flat-square" alt="Idle RAM 4.6 MB" />
@@ -252,6 +253,10 @@ Python CLI（`gauge_stats.py`）通过 `test_gauge_stats.py` 中的 AST 静态�
 </details>
 
 ## 快速开始
+
+### 下载预编译版（Windows x64 便携版）
+
+前往 [GitHub Releases](https://github.com/Yanagi42/gauge/releases/latest) 下载最新的 `gauge-v*-windows-x64.zip`（含 `gauge.exe`、`agy-statusline.exe`、`gauge_stats.py` 及配套 `.cmd` 启动脚本），解压到任意目录后直接运行 `gauge.exe` 即可。可执行文件仅依赖 Windows 系统自带 DLL，无需安装额外运行时。
 
 ### 从源码编译（Rust GNU 工具链 + MinGW `windres`）
 
