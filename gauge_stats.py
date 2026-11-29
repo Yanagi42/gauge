@@ -288,8 +288,12 @@ _ISO_WEEK_RE = re.compile(r"^(\d{4})-W(\d{2})$")
 _WIN_DRIVE_URI_RE = re.compile(r"^/[A-Za-z]:/")
 _FRAC_SEC_RE = re.compile(r"(\.\d{6})\d+")
 _JSON_WS_RE = re.compile(r"[ \t\n\r]*")
+_ARCHIVE_SRC_RE = re.compile(r'"source":"([^"\\]*)"')
+_ARCHIVE_CID_RE = re.compile(r'"conversation_id":"([^"\\]*)"')
 _AGY_FAST_RE = re.compile(
-    r'^\{"step_index":(\d+),"source":"[^"\\]*","type":"([^"\\]+)","status":"([^"\\]+)","created_at":"([^"\\]+)"'
+    r'^\{"step_index":(\d+),"source":"[^"\\]*","type":"([^"\\]+)","status":"([^"\\]+)"'
+    r'(?:,"error":"[^"\\]*(?:\\.[^"\\]*)*")?'
+    r',"created_at":"([^"\\]+)"'
     r'(?:,"model":"([^"\\]*)")?'
     r',"input_tokens":(\d+),"cache_read_tokens":(\d+)'
     r'(?:,"cache_write_tokens":(\d+))?'
@@ -299,6 +303,8 @@ _PY311_PLUS = sys.version_info >= (3, 11)
 _UTC = dt.timezone.utc
 _FROMISOFORMAT = dt.datetime.fromisoformat
 _JSON_DECODE = json.JSONDecoder().decode
+_JSON_SCANSTRING = json.decoder.scanstring
+_NT_GETFINAL = getattr(os.path, "_getfinalpathname", None) if os.name == "nt" else None
 
 _EFFORT_SUFFIXES = ("-xhigh", "-high", "-medium", "-med", "-low", "-minimal", "-max", "-none")
 _CARBON_STD_DATE = dt.date(2026, 12, 1)
@@ -1285,12 +1291,62 @@ def _configure_stdio() -> None:
                 pass
 
 
+def _get_final_root_key(root: pathlib.Path) -> str | None:
+    """Return normalized Windows kernel final path for containment prefix checks."""
+    if _NT_GETFINAL is None:
+        return None
+    try:
+        return _NT_GETFINAL(str(root)).rstrip("\\/").lower()
+    except OSError:
+        return None
+
+
+def _is_within_dir_str(
+    path_str: str,
+    root: pathlib.Path,
+    *,
+    resolved_root: pathlib.Path | None = None,
+    resolved_root_key: str | None = None,
+) -> bool:
+    if _NT_GETFINAL is not None:
+        root_key = resolved_root_key
+        if root_key is None:
+            root_key = _get_final_root_key(resolved_root if resolved_root is not None else root)
+        if root_key is not None:
+            try:
+                fp = _NT_GETFINAL(path_str).rstrip("\\/").lower()
+                return fp == root_key or (
+                    len(fp) > len(root_key)
+                    and fp[len(root_key)] == "\\"
+                    and fp.startswith(root_key)
+                )
+            except (FileNotFoundError, NotADirectoryError):
+                return False
+            except OSError:
+                pass
+    try:
+        resolved_path = pathlib.Path(path_str).resolve(strict=True)
+        res_root = resolved_root if resolved_root is not None else root.resolve(strict=True)
+        resolved_path.relative_to(res_root)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def _is_within_dir(
     path: pathlib.Path,
     root: pathlib.Path,
     *,
     resolved_root: pathlib.Path | None = None,
+    resolved_root_key: str | None = None,
 ) -> bool:
+    if _NT_GETFINAL is not None:
+        return _is_within_dir_str(
+            str(path),
+            root,
+            resolved_root=resolved_root,
+            resolved_root_key=resolved_root_key,
+        )
     try:
         resolved_path = path.resolve(strict=True)
         res_root = resolved_root if resolved_root is not None else root.resolve(strict=True)
@@ -1332,11 +1388,15 @@ def _safe_read_text(
     root: pathlib.Path,
     *,
     resolved_root: pathlib.Path | None = None,
+    resolved_root_key: str | None = None,
     skip_lstat: bool = False,
+    skip_within_check: bool = False,
 ) -> str | None:
     if not skip_lstat and _lstat_regular_file(path) is None:
         return None
-    if not _is_within_dir(path, root, resolved_root=resolved_root):
+    if not skip_within_check and not _is_within_dir(
+        path, root, resolved_root=resolved_root, resolved_root_key=resolved_root_key
+    ):
         return None
     try:
         with path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -1389,9 +1449,18 @@ def _parse_annotation_title(
     root: pathlib.Path,
     *,
     resolved_root: pathlib.Path | None = None,
+    resolved_root_key: str | None = None,
     skip_lstat: bool = False,
+    skip_within_check: bool = False,
 ) -> str:
-    text = _safe_read_text(path, root, resolved_root=resolved_root, skip_lstat=skip_lstat)
+    text = _safe_read_text(
+        path,
+        root,
+        resolved_root=resolved_root,
+        resolved_root_key=resolved_root_key,
+        skip_lstat=skip_lstat,
+        skip_within_check=skip_within_check,
+    )
     if not text:
         return ""
     match = _PBTXT_TITLE_RE.search(text)
@@ -1674,8 +1743,26 @@ def _parse_transcript_file(
         for line in fh:
             if not line:
                 continue
-            if '_tokens"' not in line:
-                if skip_meta:
+            llen = len(line)
+            # Fast-skip large Antigravity GENERIC tool-output lines without scanning multi-KB content bodies.
+            # Prefix + suffix checks ensure any synthetic/real line with token metrics falls through safely.
+            if (
+                llen > 320
+                and line[0] == "{"
+                and line.find('"type":"GENERIC","status":"', 0, 100) != -1
+                and line.find('_tokens":', 0, 260) == -1
+                and line.find('_tokens":', llen - 180) == -1
+            ):
+                if (
+                    (line[-1] == "\n" and (line[-2] == "}" or (line[-2] == "\r" and line[-3] == "}")))
+                    or line[-1] == "}"
+                ):
+                    continue
+                stripped = line.strip()
+                if not stripped or (stripped[0] == "{" and stripped[-1] == "}"):
+                    continue
+            elif '_tokens"' not in line:
+                if skip_meta or seen_user_input:
                     if line[0] == "{" and (
                         (line[-1] == "\n" and (line[-2] == "}" or (line[-2] == "\r" and line[-3] == "}")))
                         or line[-1] == "}"
@@ -1685,17 +1772,32 @@ def _parse_transcript_file(
                     if not stripped or (stripped[0] == "{" and stripped[-1] == "}"):
                         continue
                 else:
-                    if seen_user_input or (
-                        "USER_INPUT" not in line
-                        and (
-                            turns_by_step
-                            or (
-                                (subagent_parent_id is not None or subagent_preview)
-                                and not subagent_meta_is_swarm_ping
+                    # On canonical compact Antigravity lines, "type" sits in the first ~160 chars;
+                    # restricting the scan prevents subagent sessions (no USER_INPUT) from scanning
+                    # megabytes of non-token content bodies.
+                    need_meta = False
+                    if line.startswith('{"step_index":') and line.find('"source":"', 0, 32) != -1:
+                        if line.find('"type":"USER_INPUT"', 0, 160) != -1:
+                            need_meta = True
+                        elif (
+                            not turns_by_step
+                            and (
+                                (subagent_parent_id is None and not subagent_preview)
+                                or subagent_meta_is_swarm_ping
                             )
-                            or "SYSTEM_MESSAGE" not in line
+                            and line.find('"type":"SYSTEM_MESSAGE"', 0, 160) != -1
+                        ):
+                            need_meta = True
+                    elif "USER_INPUT" in line or (
+                        not turns_by_step
+                        and (
+                            (subagent_parent_id is None and not subagent_preview)
+                            or subagent_meta_is_swarm_ping
                         )
+                        and "SYSTEM_MESSAGE" in line
                     ):
+                        need_meta = True
+                    if not need_meta:
                         if line[0] == "{" and (
                             (line[-1] == "\n" and (line[-2] == "}" or (line[-2] == "\r" and line[-3] == "}")))
                             or line[-1] == "}"
@@ -1705,34 +1807,20 @@ def _parse_transcript_file(
                         if not stripped or (stripped[0] == "{" and stripped[-1] == "}"):
                             continue
             else:
-                # Fast prefix-regex extraction for standard Antigravity token lines (0/21.7K scalar-after-blob).
-                # Skip regex completely on in-date tool_calls lines when full tool extraction is required,
-                # and use zero-copy str.find/startswith instead of slicing line[end_pos:].
-                try_fast = scalar_only
-                if not try_fast:
-                    if '"tool_calls"' not in line:
-                        try_fast = True
-                    elif has_day_bounds:
-                        ca_idx = line.find('"created_at":"', 0, 220)
-                        if ca_idx != -1:
-                            d_pfx = line[ca_idx + 14 : ca_idx + 24]
-                            if len(d_pfx) == 10 and d_pfx[4] == "-" and d_pfx[7] == "-":
-                                if (min_day_str is not None and d_pfx < min_day_str) or (
-                                    max_day_str is not None and d_pfx > max_day_str
-                                ):
-                                    try_fast = True
-                if try_fast and line[0] == "{" and (
+                # Fast prefix-regex + pure-C str.find extraction for standard compact Antigravity token lines.
+                if line[0] == "{" and (
                     (line[-1] == "\n" and (line[-2] == "}" or (line[-2] == "\r" and line[-3] == "}")))
                     or line[-1] == "}"
                 ):
                     m = fast_match(line)
                     if m is not None:
                         end_pos = m.end()
-                        if end_pos < len(line):
+                        if end_pos < llen:
                             ch = line[end_pos]
                             if ch == "," or ch == "}":
                                 use_fast = False
                                 thinking_chars = 0
+                                tool_names: tuple[str, ...] = ()
                                 g_step, g_type, g_status, ca_str, g_model, g_in, g_cr, g_cw, g_out = m.groups()
                                 out_of_date = False
                                 if (
@@ -1752,15 +1840,107 @@ def _parse_transcript_file(
                                         use_fast = True
                                 elif ch == "}":
                                     use_fast = True
+                                elif not retain_thinking_len:
+                                    # RFC 8259 invariant: unescaped ',"tool_calls":[', ',"thinking":"',
+                                    # '{"name":', and ',"name":' cannot appear inside JSON string literals.
+                                    tc_pos = line.find(',"tool_calls":[', end_pos)
+                                    if tc_pos == -1:
+                                        if (
+                                            line.find('"tool_calls"', end_pos) == -1
+                                            and line.find('"cache_creation', end_pos) == -1
+                                        ):
+                                            if line.startswith(',"thinking":"', end_pos):
+                                                thinking_chars = 0 if line.startswith(',"thinking":""', end_pos) else 1
+                                                use_fast = True
+                                            else:
+                                                th_pos = line.find(',"thinking":"', end_pos)
+                                                if th_pos != -1:
+                                                    thinking_chars = 0 if line.startswith(',"thinking":""', th_pos) else 1
+                                                    use_fast = True
+                                                elif line.find('"thinking"', end_pos) == -1:
+                                                    use_fast = True
+                                    else:
+                                        arr_start = tc_pos + 15
+                                        trim_end = llen - 1 if line[-1] == "\n" else llen
+                                        if trim_end > 0 and line[trim_end - 1] == "\r":
+                                            trim_end -= 1
+                                        # Confirm tool_calls is the final field (or only followed by truncated_fields)
+                                        tc_arr_end = -1
+                                        if trim_end >= 2 and line[trim_end - 2] == "]":
+                                            tf_pos = line.find('],"truncated_fields":[', max(arr_start, trim_end - 256), trim_end)
+                                            if tf_pos != -1:
+                                                if (
+                                                    line.find(',"thinking":', tf_pos, trim_end) == -1
+                                                    and line.find('"cache_creation', tf_pos, trim_end) == -1
+                                                ):
+                                                    tc_arr_end = tf_pos
+                                            else:
+                                                tc_arr_end = trim_end - 2
+                                        if (
+                                            tc_arr_end >= arr_start
+                                            and (tc_pos == end_pos or line.find('"cache_creation', end_pos, tc_pos) == -1)
+                                        ):
+                                            th_ok = True
+                                            if tc_pos == end_pos:
+                                                thinking_chars = 0
+                                            elif line.startswith(',"thinking":"', end_pos):
+                                                thinking_chars = 0 if line.startswith(',"thinking":""', end_pos) else 1
+                                            else:
+                                                th_pos = line.find(',"thinking":"', end_pos, tc_pos)
+                                                if th_pos != -1:
+                                                    thinking_chars = 0 if line.startswith(',"thinking":""', th_pos) else 1
+                                                elif line.find('"thinking"', end_pos, tc_pos) != -1:
+                                                    th_ok = False
+                                            if th_ok:
+                                                if arr_start == tc_arr_end:
+                                                    use_fast = True
+                                                elif (
+                                                    line.startswith('{"name":"', arr_start)
+                                                    and line.find(',"name":', arr_start, tc_arr_end) == -1
+                                                ):
+                                                    tlist_fast: list[str] = []
+                                                    p_tc = arr_start
+                                                    tc_ok = True
+                                                    while True:
+                                                        if p_tc + 9 >= tc_arr_end or line[p_tc + 8] != '"':
+                                                            tc_ok = False
+                                                            break
+                                                        q_tc = line.find('"', p_tc + 9, tc_arr_end)
+                                                        if q_tc == -1:
+                                                            tc_ok = False
+                                                            break
+                                                        tn_raw = line[p_tc + 9 : q_tc]
+                                                        if "\\" in tn_raw or not line.startswith('","args":{', q_tc):
+                                                            tc_ok = False
+                                                            break
+                                                        cached_tn = tool_cache.get(tn_raw)
+                                                        if cached_tn is not None:
+                                                            if cached_tn:
+                                                                tlist_fast.append(cached_tn)
+                                                        else:
+                                                            st_tn = tn_raw.strip()
+                                                            val_tn = intern(st_tn) if st_tn else ""
+                                                            tool_cache[tn_raw] = val_tn
+                                                            if val_tn:
+                                                                tlist_fast.append(val_tn)
+                                                        nxt_tc = line.find('{"name":', q_tc + 10, tc_arr_end)
+                                                        if nxt_tc == -1:
+                                                            if tc_arr_end < 2 or line[tc_arr_end - 2 : tc_arr_end] != "}}":
+                                                                tc_ok = False
+                                                            break
+                                                        if nxt_tc < 3 or not line.startswith('}},{"name":"', nxt_tc - 3):
+                                                            tc_ok = False
+                                                            break
+                                                        p_tc = nxt_tc
+                                                    if tc_ok:
+                                                        tool_names = tuple(tlist_fast) if tlist_fast else ()
+                                                        use_fast = True
                                 elif (
                                     line.find('"tool_calls"', end_pos) == -1
                                     and line.find('"cache_creation', end_pos) == -1
+                                    and line.find('"thinking"', end_pos) == -1
                                 ):
-                                    if line.find('"thinking"', end_pos) == -1:
-                                        use_fast = True
-                                    elif not retain_thinking_len and line.startswith(',"thinking":"', end_pos):
-                                        thinking_chars = 0 if line.startswith(',"thinking":""', end_pos) else 1
-                                        use_fast = True
+                                    use_fast = True
                                 if use_fast:
                                     in_tok = int(g_in)
                                     cache_read = int(g_cr)
@@ -1798,7 +1978,7 @@ def _parse_transcript_file(
                                         cache_read,
                                         cache_write,
                                         out_tok,
-                                        (),
+                                        tool_names,
                                         thinking_chars,
                                         0,
                                         0,
@@ -3039,18 +3219,25 @@ def _iter_archive_sessions(
     path: pathlib.Path | None,
     *,
     chunk_size: int = 262144,
+    skip_live_keys: set[tuple[str, str]] | None = None,
 ) -> Iterator[tuple[str, Any]]:
     """Stream-decode top-level entries of archive.json's 'sessions' object in chunks.
 
     Avoids loading the entire file into one giant str (which inflates 2x-4x to
     UCS-2/UCS-4 if any title contains CJK/emoji) and holds only one session dict
-    in memory at a time.
+    in memory at a time. When `skip_live_keys` is given, compact archive entries
+    whose verified `(agent_family, cid)` is already present on disk are skipped
+    without JSON-decoding their `turns` arrays.
     """
     if path is None or _lstat_regular_file(path) is None:
         return
     dec = json.JSONDecoder()
     ws_match = _JSON_WS_RE.match
+    scanstring = _JSON_SCANSTRING
+    src_search = _ARCHIVE_SRC_RE.search
+    cid_search = _ARCHIVE_CID_RE.search
     step_size = max(16, chunk_size)
+    max_skip_buf = max(1_048_576, step_size * 4)
     try:
         with path.open("r", encoding="utf-8", errors="replace", newline="\n", buffering=max(65536, step_size)) as fh:
             buf = fh.read(step_size)
@@ -3108,6 +3295,179 @@ def _iter_archive_sessions(
                         buf = buf[idx:] + more
                         idx = 0
 
+            def try_skip_live_session(skey: str) -> bool:
+                """Fast-skip a compact session object already shadowed by a live file.
+
+                Never loses buffered bytes: on any pretty-printed, nested, or
+                unexpected structure returns False with `buf[idx:]` intact so
+                `decode_next()` decodes normally.
+                """
+                nonlocal buf, idx, eof
+                if not skip_live_keys or idx >= len(buf) or buf[idx] != "{":
+                    return False
+                if ":" in skey:
+                    pfx, rest = skey.split(":", 1)
+                    pl = pfx.strip().lower()
+                    if pl in _AGENT_ALIASES and rest.strip():
+                        cand_fam = _AGENT_ALIASES[pl]
+                        cand_cid = rest.strip()
+                    else:
+                        cand_fam = "antigravity"
+                        cand_cid = skey
+                else:
+                    cand_fam = "antigravity"
+                    cand_cid = skey
+                if (cand_fam, cand_cid) not in skip_live_keys:
+                    return False
+
+                # Ensure header up to compact '"turns":[' is in buffer (bail if pretty-printed).
+                ti = buf.find('"turns":[', idx)
+                while ti == -1 and not eof and (len(buf) - idx) < 16384:
+                    more = fh.read(step_size)
+                    if not more:
+                        eof = True
+                        break
+                    buf = buf[idx:] + more
+                    idx = 0
+                    ti = buf.find('"turns":[', idx)
+                if ti == -1 or "\n" in buf[idx:ti]:
+                    return False
+
+                # Bail if header has escaped source/conversation_id (let raw_decode handle it).
+                if '"source":"' not in buf[idx:ti] and '"source"' in buf[idx:ti]:
+                    return False
+                if '"conversation_id":"' not in buf[idx:ti] and '"conversation_id"' in buf[idx:ti]:
+                    return False
+                sm = src_search(buf, idx, ti)
+                actual_fam = (
+                    source_to_agent_family(_normalize_source_name(sm.group(1)))
+                    if sm is not None
+                    else "antigravity"
+                )
+                cm = cid_search(buf, idx, ti)
+                actual_cid = cm.group(1).strip() if (cm is not None and cm.group(1).strip()) else cand_cid
+                if (actual_fam, actual_cid) not in skip_live_keys:
+                    return False
+
+                # Locate end of "turns":[...] and validate trailing scalar fields up to closing '}'.
+                # Keep full session in `buf[idx:]` (capped at max_skip_buf) until validated so fallback
+                # to `decode_next()` is always 100% lossless.
+                scan = ti + 9
+                while True:
+                    if scan >= len(buf):
+                        if eof or (len(buf) - idx) >= max_skip_buf:
+                            return False
+                        more = fh.read(step_size)
+                        if not more:
+                            eof = True
+                            return False
+                        shift = idx
+                        buf = buf[shift:] + more
+                        idx = 0
+                        ti -= shift
+                        scan -= shift
+                        continue
+                    if scan == ti + 9 and buf[scan] == "]":
+                        after_arr = scan + 1
+                    else:
+                        te = buf.find("}]", scan)
+                        if te == -1:
+                            if eof or (len(buf) - idx) >= max_skip_buf:
+                                return False
+                            more = fh.read(step_size)
+                            if not more:
+                                eof = True
+                                return False
+                            shift = idx
+                            buf = buf[shift:] + more
+                            idx = 0
+                            ti -= shift
+                            scan = max(ti + 9, len(buf) - len(more) - 2)
+                            continue
+                        after_arr = te + 2
+
+                    # Ensure at least 4KB (or EOF) after ']' to scan trailing scalar fields (e.g. "workspace").
+                    while (len(buf) - after_arr) < 4096 and not eof and (len(buf) - idx) < max_skip_buf:
+                        more = fh.read(step_size)
+                        if not more:
+                            eof = True
+                            break
+                        shift = idx
+                        buf = buf[shift:] + more
+                        idx = 0
+                        ti -= shift
+                        after_arr -= shift
+
+                    if after_arr >= len(buf):
+                        return False
+                    ch = buf[after_arr]
+                    if ch == "}":
+                        end_obj = after_arr + 1
+                    elif ch == ",":
+                        # Parse remaining trailing fields (normally just ,"workspace":"..."}):
+                        # bail safely if any trailing key is source/conversation_id or non-scalar.
+                        p_cur = after_arr + 1
+                        end_obj = -1
+                        while p_cur < len(buf):
+                            if buf[p_cur] != '"':
+                                return False
+                            try:
+                                tkey, p_cur = scanstring(buf, p_cur + 1)
+                            except json.JSONDecodeError:
+                                return False
+                            if tkey in ("source", "conversation_id"):
+                                return False
+                            if p_cur >= len(buf) or buf[p_cur] != ":":
+                                return False
+                            p_cur += 1
+                            if p_cur >= len(buf):
+                                return False
+                            vch = buf[p_cur]
+                            if vch == '"':
+                                try:
+                                    _, p_cur = scanstring(buf, p_cur + 1)
+                                except json.JSONDecodeError:
+                                    return False
+                            elif vch in "{[":
+                                return False
+                            else:
+                                while p_cur < len(buf) and buf[p_cur] not in ",}":
+                                    p_cur += 1
+                            if p_cur >= len(buf):
+                                return False
+                            sep = buf[p_cur]
+                            if sep == ",":
+                                p_cur += 1
+                                continue
+                            if sep == "}":
+                                end_obj = p_cur + 1
+                                break
+                            return False
+                        if end_obj == -1:
+                            return False
+                    else:
+                        # False '}]' inside a turn string literal -> keep scanning.
+                        scan = after_arr
+                        continue
+
+                    # Confirm next char after closing '}' is ',' or '}' (valid session boundary).
+                    if end_obj >= len(buf) and not eof:
+                        more = fh.read(step_size)
+                        if not more:
+                            eof = True
+                        else:
+                            shift = idx
+                            buf = buf[shift:] + more
+                            idx = 0
+                            end_obj -= shift
+                    if end_obj < len(buf) and buf[end_obj] in (",", "}"):
+                        idx = end_obj
+                        if idx >= step_size:
+                            buf = buf[idx:]
+                            idx = 0
+                        return True
+                    return False
+
             if not skip_ws() or buf[idx] != "{":
                 return
             idx += 1
@@ -3137,10 +3497,11 @@ def _iter_archive_sessions(
                         idx += 1
                         if not skip_ws():
                             return
-                        ok_v, sval = decode_next()
-                        if not ok_v:
-                            return
-                        yield skey, sval
+                        if not try_skip_live_session(skey):
+                            ok_v, sval = decode_next()
+                            if not ok_v:
+                                return
+                            yield skey, sval
                         if not skip_ws():
                             return
                         if buf[idx] == ",":
@@ -3241,6 +3602,7 @@ class IncrementalScanner:
         *,
         resolved_root: pathlib.Path | None = None,
         ann_entries: dict[str, os.DirEntry[str]] | None = None,
+        ann_dir_verified: bool = False,
     ) -> str:
         fname = f"{cid}.pbtxt"
         if ann_entries is not None:
@@ -3270,7 +3632,11 @@ class IncrementalScanner:
             if cached is not None and cached[0] == mtime_ns and cached[1] == size:
                 return cached[2]
         title = _parse_annotation_title(
-            ann_path, root_dir, resolved_root=resolved_root, skip_lstat=True
+            ann_path,
+            root_dir,
+            resolved_root=resolved_root,
+            skip_lstat=True,
+            skip_within_check=ann_dir_verified and (ann_entries is not None),
         )
         if self.use_cache:
             self._ann_cache[key] = (mtime_ns, size, title)
@@ -3413,23 +3779,52 @@ class IncrementalScanner:
                 fallback_model = max(real_totals.items(), key=lambda kv: kv[1])[0]
 
         last_real_model = ""
-        resolve_rate = self.pricing.resolve_rate
+        rule_cache = self.pricing._rule_cache
+        lookup_spec = self.pricing._lookup_rule_spec
         is_utc = tz == _UTC
+        fixed_offset = tz.utcoffset(None) if (isinstance(tz, dt.timezone) and not is_utc) else None
+        has_date_filter = (since is not None) or (until is not None)
         inv_m = 1e-6
 
-        counts = TokenCounts()
-        models: set[str] = set()
-        first_time: dt.datetime | None = None
-        last_time: dt.datetime | None = None
-        times: list[dt.datetime] = []
-        by_model: dict[str, TokenCounts] = {}
-        by_day: dict[str, TokenCounts] = {}
-        by_hour: dict[int, TokenCounts] = {}
+        last_eff: str | None = None
+        last_spec: tuple[str, str, ModelRate, int | None, ModelRate | None, dt.date | None, ModelRate | None] | None = None
+
+        # Exact turn-order flat accumulators with 1-entry hot caches: eliminates 88K+ add_call_inline
+        # method calls while preserving bit-identical IEEE-754 float summation order with retain_turns=True.
+        c_calls = 0
+        c_in = 0
+        c_cr = 0
+        c_cw = 0
+        c_out = 0
+        c_peak = 0
+        c_in_u = 0.0
+        c_cr_u = 0.0
+        c_cw_u = 0.0
+        c_out_u = 0.0
+        c_saved_u = 0.0
+        c_unp = 0
+
+        by_model_b: dict[str, list[Any]] = {}
+        by_day_b: dict[str, list[Any]] = {}
+        by_hour_b: dict[int, list[Any]] = {}
+        last_m_key: str | None = None
+        last_m_b: list[Any] | None = None
+        last_d_key: str | None = None
+        last_d_b: list[Any] | None = None
+        last_h_key = -2
+        last_h_b: list[Any] | None = None
+
         day_to_wm: dict[str, tuple[str, str]] = {}
         date_cache: dict[tuple[int, int, int], str] = {}
         tool_counts: dict[str, int] = {}
         model_tokens: dict[str, tuple[bool, int]] = {}
         thinking_turns = 0
+        first_time: dt.datetime | None = None
+        last_time: dt.datetime | None = None
+        prev_ts: dt.datetime | None = None
+        active_secs = 0
+        ts_count = 0
+        out_of_order = False
 
         for turn in raw_turns:
             tm = turn.model
@@ -3450,24 +3845,37 @@ class IncrementalScanner:
                 local_ts = None
             elif is_utc and (ts.tzinfo is tz or ts.tzinfo == tz):
                 local_ts = ts
+            elif fixed_offset is not None and ts.tzinfo is _UTC:
+                local_ts = (ts + fixed_offset).replace(tzinfo=tz)
             else:
                 local_ts = ts.astimezone(tz)
 
-            local_date = local_ts.date() if local_ts is not None else None
-            if since is not None and (local_date is None or local_date < since):
-                continue
-            if until is not None and (local_date is None or local_date > until):
-                continue
+            local_date: dt.date | None = None
+            if has_date_filter:
+                local_date = local_ts.date() if local_ts is not None else None
+                if since is not None and (local_date is None or local_date < since):
+                    continue
+                if until is not None and (local_date is None or local_date > until):
+                    continue
             if model_needle and model_needle not in tm.lower():
                 continue
+
+            if eff_model == last_eff:
+                spec = last_spec
+            else:
+                spec = rule_cache.get(eff_model)
+                if spec is None and eff_model not in rule_cache:
+                    spec = lookup_spec(eff_model)
+                last_eff = eff_model
+                last_spec = spec
 
             in_t = turn.input_tokens
             cr_t = turn.cache_read_tokens
             cw_t = turn.cache_write_tokens
             out_t = turn.output_tokens
             ctx = in_t + cr_t + cw_t
-            rate = resolve_rate(eff_model, ctx, local_date)
-            if rate is None:
+
+            if spec is None:
                 in_usd = 0.0
                 cr_usd = 0.0
                 cw_usd = 0.0
@@ -3475,6 +3883,20 @@ class IncrementalScanner:
                 saved_usd = 0.0
                 unpriced = 1
             else:
+                _, _, base, th, lr, intro_before, intro_rate = spec
+                if intro_before is not None and intro_rate is not None:
+                    if local_date is None and local_ts is not None:
+                        local_date = local_ts.date()
+                    if local_date is not None and local_date < intro_before:
+                        rate = intro_rate
+                    elif th is not None and lr is not None and ctx > th:
+                        rate = lr
+                    else:
+                        rate = base
+                elif th is not None and lr is not None and ctx > th:
+                    rate = lr
+                else:
+                    rate = base
                 in_usd = in_t * inv_m * rate.input
                 cr_usd = cr_t * inv_m * rate.cache_read
                 if cw_t > 0:
@@ -3497,19 +3919,42 @@ class IncrementalScanner:
                 )
                 unpriced = 0
 
-            counts.add_call_inline(
-                in_t, cr_t, cw_t, out_t, ctx, in_usd, cr_usd, cw_usd, out_usd, saved_usd, unpriced
-            )
-            if tm:
-                models.add(tm)
+            c_calls += 1
+            c_in += in_t
+            c_cr += cr_t
+            c_cw += cw_t
+            c_out += out_t
+            if ctx > c_peak:
+                c_peak = ctx
+            c_in_u += in_usd
+            c_cr_u += cr_usd
+            c_cw_u += cw_usd
+            c_out_u += out_usd
+            c_saved_u += saved_usd
+            c_unp += unpriced
 
-            bm = by_model.get(tm)
-            if bm is None:
-                bm = TokenCounts()
-                by_model[tm] = bm
-            bm.add_call_inline(
-                in_t, cr_t, cw_t, out_t, ctx, in_usd, cr_usd, cw_usd, out_usd, saved_usd, unpriced
-            )
+            if tm == last_m_key:
+                mb = last_m_b
+            else:
+                mb = by_model_b.get(tm)
+                if mb is None:
+                    mb = [0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0]
+                    by_model_b[tm] = mb
+                last_m_key = tm
+                last_m_b = mb
+            mb[0] += 1  # type: ignore[index]
+            mb[1] += in_t  # type: ignore[index]
+            mb[2] += cr_t  # type: ignore[index]
+            mb[3] += cw_t  # type: ignore[index]
+            mb[4] += out_t  # type: ignore[index]
+            if ctx > mb[5]:  # type: ignore[index]
+                mb[5] = ctx  # type: ignore[index]
+            mb[6] += in_usd  # type: ignore[index]
+            mb[7] += cr_usd  # type: ignore[index]
+            mb[8] += cw_usd  # type: ignore[index]
+            mb[9] += out_usd  # type: ignore[index]
+            mb[10] += saved_usd  # type: ignore[index]
+            mb[11] += unpriced  # type: ignore[index]
 
             is_cp_step = turn.step_type == "CHECKPOINT"
             tot_tok = ctx + out_t
@@ -3526,11 +3971,24 @@ class IncrementalScanner:
                     tool_counts[tn] = tool_counts.get(tn, 0) + 1
 
             if local_ts is not None:
-                times.append(local_ts)
-                if first_time is None or local_ts < first_time:
+                ts_count += 1
+                if prev_ts is None:
                     first_time = local_ts
-                if last_time is None or local_ts > last_time:
                     last_time = local_ts
+                    prev_ts = local_ts
+                else:
+                    if local_ts < first_time:  # type: ignore[operator]
+                        first_time = local_ts
+                    if local_ts > last_time:  # type: ignore[operator]
+                        last_time = local_ts
+                    if not out_of_order:
+                        if local_ts < prev_ts:
+                            out_of_order = True
+                        else:
+                            d_sec = int((local_ts - prev_ts).total_seconds())
+                            if d_sec > 0:
+                                active_secs += d_sec if d_sec < 600 else 600
+                            prev_ts = local_ts
                 ymd = (local_ts.year, local_ts.month, local_ts.day)
                 day_key = date_cache.get(ymd)
                 if day_key is None:
@@ -3539,26 +3997,114 @@ class IncrementalScanner:
                     day_to_wm[day_key] = (f"{iso.year}-W{iso.week:02d}", day_key[:7])
                     date_cache[ymd] = day_key
                 hr = local_ts.hour
-                bh = by_hour.get(hr)
-                if bh is None:
-                    bh = TokenCounts()
-                    by_hour[hr] = bh
-                bh.add_call_inline(
-                    in_t, cr_t, cw_t, out_t, ctx, in_usd, cr_usd, cw_usd, out_usd, saved_usd, unpriced
-                )
+                if hr == last_h_key:
+                    hb = last_h_b
+                else:
+                    hb = by_hour_b.get(hr)
+                    if hb is None:
+                        hb = [0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0]
+                        by_hour_b[hr] = hb
+                    last_h_key = hr
+                    last_h_b = hb
+                hb[0] += 1  # type: ignore[index]
+                hb[1] += in_t  # type: ignore[index]
+                hb[2] += cr_t  # type: ignore[index]
+                hb[3] += cw_t  # type: ignore[index]
+                hb[4] += out_t  # type: ignore[index]
+                if ctx > hb[5]:  # type: ignore[index]
+                    hb[5] = ctx  # type: ignore[index]
+                hb[6] += in_usd  # type: ignore[index]
+                hb[7] += cr_usd  # type: ignore[index]
+                hb[8] += cw_usd  # type: ignore[index]
+                hb[9] += out_usd  # type: ignore[index]
+                hb[10] += saved_usd  # type: ignore[index]
+                hb[11] += unpriced  # type: ignore[index]
             else:
                 day_key = "unknown"
 
-            bd = by_day.get(day_key)
-            if bd is None:
-                bd = TokenCounts()
-                by_day[day_key] = bd
-            bd.add_call_inline(
-                in_t, cr_t, cw_t, out_t, ctx, in_usd, cr_usd, cw_usd, out_usd, saved_usd, unpriced
-            )
+            if day_key == last_d_key:
+                db = last_d_b
+            else:
+                db = by_day_b.get(day_key)
+                if db is None:
+                    db = [0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0]
+                    by_day_b[day_key] = db
+                last_d_key = day_key
+                last_d_b = db
+            db[0] += 1  # type: ignore[index]
+            db[1] += in_t  # type: ignore[index]
+            db[2] += cr_t  # type: ignore[index]
+            db[3] += cw_t  # type: ignore[index]
+            db[4] += out_t  # type: ignore[index]
+            if ctx > db[5]:  # type: ignore[index]
+                db[5] = ctx  # type: ignore[index]
+            db[6] += in_usd  # type: ignore[index]
+            db[7] += cr_usd  # type: ignore[index]
+            db[8] += cw_usd  # type: ignore[index]
+            db[9] += out_usd  # type: ignore[index]
+            db[10] += saved_usd  # type: ignore[index]
+            db[11] += unpriced  # type: ignore[index]
 
-        if counts.calls == 0:
+        if c_calls == 0:
             return None
+
+        counts = TokenCounts(
+            c_calls, c_in, c_cr, c_cw, c_out, c_peak,
+            CostBreakdown(c_in_u, c_cr_u, c_cw_u, c_out_u, c_saved_u, c_unp),
+        )
+        models = {m for m in by_model_b if m}
+        by_model = {
+            k: TokenCounts(
+                b[0], b[1], b[2], b[3], b[4], b[5],
+                CostBreakdown(b[6], b[7], b[8], b[9], b[10], b[11]),
+            )
+            for k, b in by_model_b.items()
+        }
+        by_day = {
+            k: TokenCounts(
+                b[0], b[1], b[2], b[3], b[4], b[5],
+                CostBreakdown(b[6], b[7], b[8], b[9], b[10], b[11]),
+            )
+            for k, b in by_day_b.items()
+        }
+        by_hour = {
+            k: TokenCounts(
+                b[0], b[1], b[2], b[3], b[4], b[5],
+                CostBreakdown(b[6], b[7], b[8], b[9], b[10], b[11]),
+            )
+            for k, b in by_hour_b.items()
+        }
+
+        if ts_count == 0:
+            final_active = 0
+        elif ts_count == 1:
+            final_active = 15
+        elif out_of_order:
+            # Rare non-monotonic timestamps: reconstruct exact filtered timestamps and sort.
+            filtered_times: list[dt.datetime] = []
+            for turn in raw_turns:
+                ts = turn.timestamp
+                if ts is None:
+                    continue
+                if is_utc and (ts.tzinfo is tz or ts.tzinfo == tz):
+                    lt = ts
+                elif fixed_offset is not None and ts.tzinfo is _UTC:
+                    lt = (ts + fixed_offset).replace(tzinfo=tz)
+                else:
+                    lt = ts.astimezone(tz)
+                if has_date_filter:
+                    ld = lt.date()
+                    if since is not None and ld < since:
+                        continue
+                    if until is not None and ld > until:
+                        continue
+                if model_needle and model_needle not in turn.model.lower():
+                    continue
+                filtered_times.append(lt)
+            final_active = _active_duration_from_times(filtered_times)
+        else:
+            final_active = active_secs if active_secs > 15 else 15
+
         digest = _SessionDigest(
             by_model=by_model,
             by_day=by_day,
@@ -3566,7 +4112,7 @@ class IncrementalScanner:
             day_to_wm=day_to_wm,
             tool_counts=tool_counts,
             model_tokens=model_tokens,
-            active_duration_secs=_active_duration_from_times(times),
+            active_duration_secs=final_active,
             thinking_turns=thinking_turns,
         )
         return counts, models, first_time, last_time, digest
@@ -3592,7 +4138,7 @@ class IncrementalScanner:
         parse_utc = _parse_utc_timestamp_fast
 
         out: list[SessionInfo] = []
-        for raw_key, s_obj in _iter_archive_sessions(self.archive_path):
+        for raw_key, s_obj in _iter_archive_sessions(self.archive_path, skip_live_keys=live_keys):
             if not isinstance(s_obj, dict):
                 continue
             raw_src = str(s_obj.get("source") or "cli")
@@ -3751,22 +4297,27 @@ class IncrementalScanner:
             resolved_root = root_dir.resolve(strict=True)
         except OSError:
             return False, 0, 0, 0, 0
+        resolved_root_key = _get_final_root_key(resolved_root)
 
         source_name = spec.source_name
         ann_entries: dict[str, os.DirEntry[str]] = {}
+        ann_dir_verified = False
         if skip_meta:
             meta_cache: dict[str, dict[str, Any]] = {}
         else:
             meta_cache = self._get_metadata_cache(root_dir, resolved_root=resolved_root)
             ann_dir = root_dir / "annotations"
-            if _lstat_dir(ann_dir) is not None:
+            if _lstat_dir(ann_dir) is not None and _is_within_dir(
+                ann_dir, root_dir, resolved_root=resolved_root, resolved_root_key=resolved_root_key
+            ):
+                ann_dir_verified = True
                 try:
                     with os.scandir(ann_dir) as it:
                         for ent in it:
                             if ent.name.endswith(".pbtxt"):
                                 ann_entries[ent.name] = ent
                 except OSError:
-                    pass
+                    ann_dir_verified = False
             ann_indices[str(root_dir)] = (ann_entries, resolved_root)
 
         skipped_empty = 0
@@ -3816,9 +4367,14 @@ class IncrementalScanner:
                 skipped_empty += 1
                 continue
 
-            transcript_path = pathlib.Path(transcript_str)
-            if not _is_within_dir(transcript_path, root_dir, resolved_root=resolved_root):
+            if not _is_within_dir_str(
+                transcript_str,
+                root_dir,
+                resolved_root=resolved_root,
+                resolved_root_key=resolved_root_key,
+            ):
                 continue
+            transcript_path = pathlib.Path(transcript_str)
 
             cached = self._transcript_cache.get(cache_key) if self.use_cache else None
             if cached is not None and cached[0] == mtime_ns and cached[1] == size:
@@ -3899,7 +4455,11 @@ class IncrementalScanner:
                 workspace = "(unknown)"
             else:
                 ann_title = self._get_annotation_title(
-                    root_dir, cid, resolved_root=resolved_root, ann_entries=ann_entries
+                    root_dir,
+                    cid,
+                    resolved_root=resolved_root,
+                    ann_entries=ann_entries,
+                    ann_dir_verified=ann_dir_verified,
                 )
                 meta = meta_cache.get(cid)
                 if meta is not None:
@@ -3983,6 +4543,7 @@ class IncrementalScanner:
             resolved_root = root_dir.resolve(strict=True)
         except OSError:
             return False, 0, 0, 0, 0
+        resolved_root_key = _get_final_root_key(resolved_root)
 
         skipped_empty = 0
         skipped_lines = 0
@@ -4004,7 +4565,9 @@ class IncrementalScanner:
             except OSError:
                 continue
             proj_dir = pathlib.Path(proj_ent.path)
-            if not _is_within_dir(proj_dir, root_dir, resolved_root=resolved_root):
+            if not _is_within_dir(
+                proj_dir, root_dir, resolved_root=resolved_root, resolved_root_key=resolved_root_key
+            ):
                 continue
 
             idx_path = proj_dir / "sessions-index.json"
@@ -4079,7 +4642,9 @@ class IncrementalScanner:
                     skipped_empty += 1
                     continue
 
-                if not _is_within_dir(fpath, root_dir, resolved_root=resolved_root):
+                if not _is_within_dir(
+                    fpath, root_dir, resolved_root=resolved_root, resolved_root_key=resolved_root_key
+                ):
                     continue
 
                 cached = self._agent_file_cache.get(cache_key) if self.use_cache else None
@@ -4237,6 +4802,7 @@ class IncrementalScanner:
             resolved_root = root_dir.resolve(strict=True)
         except OSError:
             return False, 0, 0, 0, 0
+        resolved_root_key = _get_final_root_key(resolved_root)
 
         idx_path = root_dir / "session_index.jsonl"
         index_titles: dict[str, str] = self._get_cached_aux(
@@ -4363,7 +4929,9 @@ class IncrementalScanner:
                 skipped_empty += 1
                 continue
 
-            if not _is_within_dir(fpath, root_dir, resolved_root=resolved_root):
+            if not _is_within_dir(
+                fpath, root_dir, resolved_root=resolved_root, resolved_root_key=resolved_root_key
+            ):
                 continue
 
             cached = self._agent_file_cache.get(cache_key) if self.use_cache else None
@@ -4478,6 +5046,7 @@ class IncrementalScanner:
             resolved_home = home_root.resolve(strict=True)
         except OSError:
             return False, 0, 0, 0, 0
+        resolved_tmp_key = _get_final_root_key(resolved_tmp)
 
         proj_json_path = home_root / "projects.json"
         projects_map: dict[str, str] = self._get_cached_aux(
@@ -4506,7 +5075,9 @@ class IncrementalScanner:
             except OSError:
                 continue
             proj_dir = pathlib.Path(proj_ent.path)
-            if not _is_within_dir(proj_dir, tmp_dir, resolved_root=resolved_tmp):
+            if not _is_within_dir(
+                proj_dir, tmp_dir, resolved_root=resolved_tmp, resolved_root_key=resolved_tmp_key
+            ):
                 continue
             chats_dir = proj_dir / "chats"
             if _lstat_dir(chats_dir) is None:
@@ -4554,7 +5125,9 @@ class IncrementalScanner:
                     skipped_empty += 1
                     continue
 
-                if not _is_within_dir(fpath, tmp_dir, resolved_root=resolved_tmp):
+                if not _is_within_dir(
+                    fpath, tmp_dir, resolved_root=resolved_tmp, resolved_root_key=resolved_tmp_key
+                ):
                     continue
 
                 cached = self._agent_file_cache.get(cache_key) if self.use_cache else None
@@ -4736,7 +5309,11 @@ class IncrementalScanner:
                             ann_pair = ann_indices.get(rk)
                             if ann_pair is not None:
                                 p_ann = self._get_annotation_title(
-                                    root_dir, pid, resolved_root=ann_pair[1], ann_entries=ann_pair[0]
+                                    root_dir,
+                                    pid,
+                                    resolved_root=ann_pair[1],
+                                    ann_entries=ann_pair[0],
+                                    ann_dir_verified=bool(ann_pair[0]),
                                 )
                             else:
                                 p_ann = self._get_annotation_title(root_dir, pid)
@@ -6324,13 +6901,217 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_CLI_VIEW_CHOICES = frozenset(
+    ("summary", "all", "daily", "weekly", "monthly", "hourly", "model", "session", "workspace", "tools", "sources", "pricing")
+)
+_CLI_FORMAT_CHOICES = frozenset(("table", "json", "csv"))
+_CLI_SORT_CHOICES = frozenset(("time", "cost", "total", "non-cached", "hit", "output", "input", "calls", "peak"))
+
+_CLI_BOOL_FLAGS: dict[str, str] = {
+    "--single-source": "single_source",
+    "--agy-only": "agy_only",
+    "--compact": "compact",
+    "--no-archive": "no_archive",
+    "--check-budget": "check_budget",
+    "--today": "today",
+    "--utc": "utc",
+    "--human": "human",
+    "--show-subagents": "show_subagents",
+    "--redact": "redact",
+    "--privacy": "redact",
+    "--no-color": "no_color",
+}
+
+
+class _SimpleArgs:
+    __slots__ = (
+        "data_dir",
+        "single_source",
+        "agy_only",
+        "agents",
+        "view",
+        "format",
+        "compact",
+        "no_archive",
+        "statusline_state",
+        "budget_daily",
+        "budget_weekly",
+        "warn_pct",
+        "crit_pct",
+        "check_budget",
+        "today",
+        "days",
+        "since",
+        "until",
+        "utc",
+        "model",
+        "session",
+        "workspace",
+        "pricing",
+        "sort",
+        "limit",
+        "human",
+        "show_subagents",
+        "redact",
+        "no_color",
+    )
+
+    def __init__(self) -> None:
+        self.data_dir: pathlib.Path | None = None
+        self.single_source = False
+        self.agy_only = False
+        self.agents: list[str] | None = None
+        self.view = "summary"
+        self.format = "table"
+        self.compact = False
+        self.no_archive = False
+        self.statusline_state: pathlib.Path | None = DEFAULT_STATUSLINE_PATH
+        self.budget_daily: float | None = None
+        self.budget_weekly: float | None = None
+        self.warn_pct: float | None = None
+        self.crit_pct: float | None = None
+        self.check_budget = False
+        self.today = False
+        self.days: int | None = None
+        self.since: dt.date | None = None
+        self.until: dt.date | None = None
+        self.utc = False
+        self.model: str | None = None
+        self.session: str | None = None
+        self.workspace: str | None = None
+        self.pricing: pathlib.Path | None = DEFAULT_PRICING_PATH
+        self.sort = "time"
+        self.limit = 15
+        self.human = False
+        self.show_subagents = False
+        self.redact = False
+        self.no_color = False
+
+
+def _fast_parse_args(argv: Sequence[str] | None) -> _SimpleArgs | None:
+    """Zero-argparse fast parser for standard CLI invocations.
+
+    Returns None on `-h`/`--help`, unknown/abbreviated flags, missing values,
+    or invalid values so `main()` falls back transparently to `build_parser()`.
+    """
+    tokens = sys.argv[1:] if argv is None else argv
+    ns = _SimpleArgs()
+    bool_flags = _CLI_BOOL_FLAGS
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if not tok.startswith("--") or tok == "--":
+            return None
+        b_attr = bool_flags.get(tok)
+        if b_attr is not None:
+            setattr(ns, b_attr, True)
+            i += 1
+            continue
+        eq = tok.find("=")
+        if eq != -1:
+            opt = tok[:eq]
+            val = tok[eq + 1 :]
+            step = 1
+        else:
+            opt = tok
+            if i + 1 >= n:
+                return None
+            val = tokens[i + 1]
+            # Let argparse handle values starting with '-' (negative numbers, ambiguity, missing arg).
+            if val.startswith("-"):
+                return None
+            step = 2
+
+        if opt == "--view":
+            if val not in _CLI_VIEW_CHOICES:
+                return None
+            ns.view = val
+        elif opt == "--format":
+            if val not in _CLI_FORMAT_CHOICES:
+                return None
+            ns.format = val
+        elif opt == "--sort":
+            if val not in _CLI_SORT_CHOICES:
+                return None
+            ns.sort = val
+        elif opt == "--days":
+            try:
+                ns.days = int(val)
+            except ValueError:
+                return None
+        elif opt == "--limit":
+            try:
+                ns.limit = int(val)
+            except ValueError:
+                return None
+        elif opt == "--since":
+            try:
+                ns.since = dt.date.fromisoformat(val.strip())
+            except ValueError:
+                return None
+        elif opt == "--until":
+            try:
+                ns.until = dt.date.fromisoformat(val.strip())
+            except ValueError:
+                return None
+        elif opt in ("--agent", "--agents"):
+            if ns.agents is None:
+                ns.agents = [val]
+            else:
+                ns.agents.append(val)
+        elif opt == "--data-dir":
+            ns.data_dir = pathlib.Path(val)
+        elif opt == "--pricing":
+            ns.pricing = pathlib.Path(val)
+        elif opt == "--statusline-state":
+            ns.statusline_state = pathlib.Path(val)
+        elif opt == "--model":
+            ns.model = val
+        elif opt == "--session":
+            ns.session = val
+        elif opt == "--workspace":
+            ns.workspace = val
+        elif opt == "--budget-daily":
+            try:
+                ns.budget_daily = float(val)
+            except ValueError:
+                return None
+        elif opt == "--budget-weekly":
+            try:
+                ns.budget_weekly = float(val)
+            except ValueError:
+                return None
+        elif opt == "--warn-pct":
+            try:
+                ns.warn_pct = float(val)
+            except ValueError:
+                return None
+        elif opt == "--crit-pct":
+            try:
+                ns.crit_pct = float(val)
+            except ValueError:
+                return None
+        else:
+            return None
+        i += step
+    return ns
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     _configure_stdio()
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    parser: Any = None
+    args: Any = _fast_parse_args(argv)
+    if args is None:
+        parser = build_parser()
+        args = parser.parse_args(argv)
+
+    def _cli_error(msg: str) -> None:
+        p = parser if parser is not None else build_parser()
+        p.error(msg)
 
     if args.days is not None and args.days <= 0:
-        parser.error("--days must be a positive integer.")
+        _cli_error("--days must be a positive integer.")
 
     if args.utc:
         tz: dt.tzinfo = dt.timezone.utc
@@ -6364,13 +7145,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         until = today
 
     if since and until and since > until:
-        parser.error(f"--since ({since}) cannot be after --until ({until}).")
+        _cli_error(f"--since ({since}) cannot be after --until ({until}).")
 
     pricing_path = args.pricing.expanduser() if args.pricing else None
     try:
         agent_filter = parse_agent_filter(args.agents)
     except ValueError as exc:
-        parser.error(str(exc))
+        _cli_error(str(exc))
     if args.agy_only:
         agent_filter = {"antigravity"}
 

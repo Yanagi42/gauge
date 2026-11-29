@@ -2827,6 +2827,316 @@ class GaugeStatsTests(unittest.TestCase):
         self.assertEqual(mod._display_width("中文ab"), 6)
         self.assertEqual(mod._truncate_display("中文测试标题", 7), "中文测…")
 
+    def test_phase2_agy_fast_tool_calls_error_and_generic_edge_cases(self) -> None:
+        tz_utc = dt.timezone.utc
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "antigravity-cli"
+            cid = "abcd0001-0000-4000-8000-000000000001"
+            parent_cid = "abcd0000-0000-4000-8000-000000000000"
+            logs = root / "brain" / cid / ".system_generated" / "logs"
+            logs.mkdir(parents=True)
+            tpath = logs / "transcript.jsonl"
+
+            lines = [
+                # Step 0: subagent launcher SYSTEM_MESSAGE
+                json.dumps({
+                    "step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+                    "created_at": "2026-11-26T10:00:00Z",
+                    "content": f"<SYSTEM_MESSAGE>\n[Message] sender={parent_cid} content=Audit fast path\n</SYSTEM_MESSAGE>",
+                }, separators=(",", ":")),
+                # Step 1: large GENERIC tool output (>350B) mentioning USER_INPUT & _tokens" in content (must skip safely!)
+                json.dumps({
+                    "step_index": 1, "source": "TOOL", "type": "GENERIC", "status": "DONE",
+                    "created_at": "2026-11-26T10:00:01Z",
+                    "content": 'USER_INPUT SYSTEM_MESSAGE _tokens" ' + ("x" * 600),
+                }, separators=(",", ":")),
+                # Step 2: standard compact multi-tool + thinking + truncated_fields (fast path!)
+                json.dumps({
+                    "step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": "2026-11-26T10:00:02Z", "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 1000, "cache_read_tokens": 2000, "output_tokens": 100,
+                    "thinking": "analyze files",
+                    "tool_calls": [
+                        {"name": "read_file", "args": {"Path": "a.py", "Content": 'say {"name":"fake_in_str"}'}},
+                        {"name": "edit_file", "args": {"Path": "b.py"}},
+                    ],
+                    "truncated_fields": ["tool_calls"],
+                }, separators=(",", ":")),
+                # Step 3: error field with escaped quotes before created_at (hits updated _AGY_FAST_RE!)
+                json.dumps({
+                    "step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "ERROR",
+                    "error": 'rate limit "429" \\ retry',
+                    "created_at": "2026-11-26T10:00:03Z", "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 1100, "cache_read_tokens": 2100, "output_tokens": 10,
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "echo ok"}}],
+                }, separators=(",", ":")),
+                # Step 4: nested {"name":...} inside tool args array -> MUST fall back and NOT count nested name!
+                json.dumps({
+                    "step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": "2026-11-26T10:00:04Z", "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 1200, "cache_read_tokens": 2200, "output_tokens": 120,
+                    "tool_calls": [
+                        {"name": "update_steps", "args": {"steps": [{"x": 1}, {"name": "not_a_tool"}]}},
+                        {"name": "swarm", "args": {"nested": {"name": "inner_not_a_tool", "args": {}}}},
+                    ],
+                }, separators=(",", ":")),
+                # Step 5: non-first "name" key inside args -> MUST fall back!
+                json.dumps({
+                    "step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": "2026-11-26T10:00:05Z", "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 1300, "cache_read_tokens": 2300, "output_tokens": 130,
+                    "tool_calls": [{"name": "write_file", "args": {"action": "add", "name": "worker-1"}}],
+                }, separators=(",", ":")),
+                # Step 6: escaped quote in tool name & bare tool without args -> MUST fall back cleanly!
+                json.dumps({
+                    "step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": "2026-11-26T10:00:06Z", "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 1400, "cache_read_tokens": 2400, "output_tokens": 140,
+                    "tool_calls": [{"name": 'weird"tool', "args": {}}, {"name": "bare_tool"}],
+                }, separators=(",", ":")),
+                # Step 7: thinking placed AFTER tool_calls (non-canonical tail) -> MUST fall back!
+                json.dumps({
+                    "step_index": 7, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": "2026-11-26T10:00:07Z", "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 1500, "cache_read_tokens": 2500, "output_tokens": 150,
+                    "tool_calls": [{"name": "grep_search", "args": {}}],
+                    "thinking": "post-call thought",
+                }, separators=(",", ":")),
+                # Step 8: empty tool_calls [] + empty thinking ""
+                json.dumps({
+                    "step_index": 8, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": "2026-11-26T10:00:08Z", "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 1600, "cache_read_tokens": 2600, "output_tokens": 160,
+                    "thinking": "",
+                    "tool_calls": [],
+                }, separators=(",", ":")),
+                # Step 9: large (>350B) GENERIC line WITH real suffix input_tokens -> must NOT be skipped!
+                json.dumps({
+                    "step_index": 9, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+                    "created_at": "2026-11-26T10:00:09Z",
+                    "content": "y" * 400,
+                    "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 500, "output_tokens": 50,
+                }, separators=(",", ":")),
+                # Truncated large GENERIC line -> MUST still increment skipped_lines!
+                '{"step_index":10,"source":"TOOL","type":"GENERIC","status":"DONE","created_at":"2026-11-26T10:00:10Z","content":"' + ("z" * 400),
+            ]
+            tpath.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            t_full, p_full, par_full, sp_full, sw_full, sk_full = mod._parse_transcript_file(
+                tpath, cid, scalar_only=False, skip_meta=False, retain_thinking_len=True
+            )
+            t_fast, p_fast, par_fast, sp_fast, sw_fast, sk_fast = mod._parse_transcript_file(
+                tpath, cid, scalar_only=False, skip_meta=False, retain_thinking_len=False
+            )
+            self.assertEqual((p_fast, par_fast, sp_fast, sw_fast, sk_fast), (p_full, par_full, sp_full, sw_full, sk_full))
+            self.assertEqual(par_fast, parent_cid)
+            self.assertEqual(sk_fast, 1)
+            self.assertEqual(len(t_fast), 8)
+            self.assertEqual(len(t_full), 8)
+            for a, b in zip(t_full, t_fast):
+                self.assertEqual(
+                    (a.step_index, a.timestamp, a.model, a.step_type, a.status, a.input_tokens, a.cache_read_tokens, a.cache_write_tokens, a.output_tokens, a.tool_names, a.has_thinking),
+                    (b.step_index, b.timestamp, b.model, b.step_type, b.status, b.input_tokens, b.cache_read_tokens, b.cache_write_tokens, b.output_tokens, b.tool_names, b.has_thinking),
+                )
+            # Spot-check exact tool extraction on tricky steps
+            by_step = {t.step_index: t for t in t_fast}
+            self.assertEqual(by_step[2].tool_names, ("read_file", "edit_file"))
+            self.assertTrue(by_step[2].has_thinking)
+            self.assertEqual(by_step[3].tool_names, ("run_command",))
+            self.assertEqual(by_step[4].tool_names, ("update_steps", "swarm"))
+            self.assertEqual(by_step[5].tool_names, ("write_file",))
+            self.assertEqual(by_step[6].tool_names, ('weird"tool', "bare_tool"))
+            self.assertEqual(by_step[7].tool_names, ("grep_search",))
+            self.assertTrue(by_step[7].has_thinking)
+            self.assertEqual(by_step[8].tool_names, ())
+            self.assertFalse(by_step[8].has_thinking)
+            self.assertEqual(by_step[9].input_tokens, 500)
+
+    def test_phase2_archive_live_key_skip_and_fallback_edge_cases(self) -> None:
+        tz_utc = dt.timezone.utc
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            live_cid = "aaaa1111-0000-4000-8000-000000000001"
+            empty_live_cid = "aaaa2222-0000-4000-8000-000000000002"
+            post_src_cid = "aaaa3333-0000-4000-8000-000000000003"
+            post_cid_key = "aaaa4444-0000-4000-8000-000000000004"
+            archived_cid = "aaaa5555-0000-4000-8000-000000000005"
+
+            # Rust-like compact archive with workspace after turns + tricky post-turns overrides
+            payload = {
+                "schema_version": 1,
+                "sessions": {
+                    live_cid: {
+                        "source": "cli",
+                        "title": 'Live Session "with quotes" 🚀',
+                        "turns": [
+                            {"step": 1, "ts": "2026-11-26T10:00:00Z", "m": "gemini-4-neon-xhigh", "in": 1000, "cr": 2000, "out": 100, "tools": ["read_file"]},
+                        ],
+                        "workspace": "C:/Users/alice/proj",
+                    },
+                    empty_live_cid: {
+                        "source": "cli",
+                        "title": "Empty Live",
+                        "turns": [],
+                        "workspace": "C:/Users/alice/empty",
+                    },
+                    # Bare key matches live antigravity cid, BUT "source":"claude" appears AFTER turns -> MUST NOT skip!
+                    post_src_cid: {
+                        "title": "Late Claude Source",
+                        "turns": [{"step": 1, "ts": "2026-11-26T10:01:00Z", "m": "claude-sonnet-4-5-20250929", "in": 300, "out": 50}],
+                        "source": "claude",
+                    },
+                    # Bare key matches live antigravity cid, BUT explicit conversation_id AFTER turns differs -> MUST NOT skip!
+                    post_cid_key: {
+                        "source": "cli",
+                        "title": "Late Explicit CID",
+                        "turns": [{"step": 1, "ts": "2026-11-26T10:02:00Z", "m": "gemini-4-neon-xhigh", "in": 400, "out": 60}],
+                        "conversation_id": "real-archived-cid-999",
+                    },
+                    archived_cid: {
+                        "source": "ide",
+                        "title": "Truly Archived 中文 🎉",
+                        "turns": [{"step": 1, "ts": "2026-11-26T10:03:00Z", "m": "gemini-4-hydrogen", "in": 500, "out": 70}],
+                        "workspace": "C:/old",
+                    },
+                },
+                "updated_at": "2026-11-28T00:00:00Z",
+            }
+            live_keys = {
+                ("antigravity", live_cid),
+                ("antigravity", empty_live_cid),
+                ("antigravity", post_src_cid),
+                ("antigravity", post_cid_key),
+            }
+            arch_path = root / "archive.json"
+            for indent, chunk_sz in ((None, 262144), (None, 19), (2, 262144), (2, 19)):
+                arch_path.write_text(
+                    json.dumps(payload, ensure_ascii=False, separators=(",", ":") if indent is None else None, indent=indent),
+                    encoding="utf-8",
+                )
+                scanner = mod.IncrementalScanner(root / "empty-agy", pricing_path=None, archive_path=arch_path, use_cache=False)
+                backfilled = scanner._load_archived_backfill(live_keys, tz_utc, None, None, None, None, retain_turns=False)
+                got_ids = {(s.agent_family, s.conversation_id) for s in backfilled}
+                self.assertEqual(
+                    got_ids,
+                    {
+                        ("claude", post_src_cid),
+                        ("antigravity", "real-archived-cid-999"),
+                        ("antigravity", archived_cid),
+                    },
+                    f"Archive skip mismatch for indent={indent}, chunk_size={chunk_sz}",
+                )
+
+    def test_phase2_fast_cli_parser_and_argparse_fallback_parity(self) -> None:
+        parser = mod.build_parser()
+        valid_cases = [
+            [],
+            ["--compact"],
+            ["--today", "--human", "--no-color", "--redact"],
+            ["--days", "7", "--view", "all", "--sort", "cost", "--limit", "25", "--utc", "--no-archive", "--show-subagents"],
+            ["--agent", "agy,claude", "--agents", "codex", "--privacy"],
+            ["--since", "2026-11-01", "--until=2026-11-28", "--format=json"],
+            ["--model=neon", "--workspace", "agent-home", "--session", "abc123", "--single-source", "--agy-only"],
+            ["--budget-daily", "10.5", "--budget-weekly=50", "--warn-pct", "60", "--crit-pct", "85", "--check-budget"],
+            ["--pricing", "", "--data-dir", "C:/tmp/agy", "--statusline-state", "C:/tmp/sl.json"],
+        ]
+        for argv in valid_cases:
+            fast = mod._fast_parse_args(argv)
+            self.assertIsNotNone(fast, f"_fast_parse_args returned None unexpectedly for {argv}")
+            ref = parser.parse_args(argv)
+            for attr in mod._SimpleArgs.__slots__:
+                self.assertEqual(getattr(fast, attr), getattr(ref, attr), f"Mismatch on {attr} for {argv}")
+
+        # Must return None -> trigger exact argparse fallback
+        fallback_cases = [
+            ["-h"],
+            ["--help"],
+            ["--unknown-flag"],
+            ["--days", "-1"],
+            ["--days", "not-an-int"],
+            ["--view", "bogus"],
+            ["--format", "xml"],
+            ["--sort", "bogus"],
+            ["--since", "bad-date"],
+            ["--limit"],
+            ["positional"],
+            ["--", "--today"],
+        ]
+        for argv in fallback_cases:
+            self.assertIsNone(mod._fast_parse_args(argv), f"Expected fallback for {argv}")
+
+        # End-to-end fallback check: --help exits 0, unknown flag / --days 0 exit 2
+        out_help = io.StringIO()
+        with mock.patch("sys.stdout", out_help):
+            with self.assertRaises(SystemExit) as cm_h:
+                mod.main(["--help"])
+        self.assertEqual(cm_h.exception.code, 0)
+        self.assertIn("usage:", out_help.getvalue())
+
+        err_bad = io.StringIO()
+        with mock.patch("sys.stderr", err_bad):
+            with self.assertRaises(SystemExit) as cm_u:
+                mod.main(["--unknown-flag"])
+        self.assertEqual(cm_u.exception.code, 2)
+
+        err_days = io.StringIO()
+        with mock.patch("sys.stderr", err_days):
+            with self.assertRaises(SystemExit) as cm_d:
+                mod.main(["--days", "0"])
+        self.assertEqual(cm_d.exception.code, 2)
+        self.assertIn("--days must be a positive integer", err_days.getvalue())
+
+    def test_phase2_is_within_dir_boundary_and_out_of_order_fold_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            root_dir = base / "foo"
+            sibling_dir = base / "foobar"
+            root_dir.mkdir()
+            sibling_dir.mkdir()
+            inside = root_dir / "child.txt"
+            outside = sibling_dir / "escape.txt"
+            inside.write_text("ok", encoding="utf-8")
+            outside.write_text("no", encoding="utf-8")
+            res_root = root_dir.resolve(strict=True)
+            res_key = mod._get_final_root_key(res_root)
+            self.assertTrue(mod._is_within_dir(inside, root_dir, resolved_root=res_root, resolved_root_key=res_key))
+            self.assertTrue(mod._is_within_dir(root_dir, root_dir, resolved_root=res_root, resolved_root_key=res_key))
+            self.assertFalse(mod._is_within_dir(outside, root_dir, resolved_root=res_root, resolved_root_key=res_key))
+            self.assertFalse(mod._is_within_dir(root_dir / "missing.txt", root_dir, resolved_root=res_root, resolved_root_key=res_key))
+
+        # Out-of-order timestamps + fixed-offset tz + date/model filters parity
+        tz_cn = dt.timezone(dt.timedelta(hours=8))
+        t_late = dt.datetime(2026, 11, 26, 10, 5, 0, tzinfo=dt.timezone.utc)
+        t_early = dt.datetime(2026, 11, 26, 10, 0, 0, tzinfo=dt.timezone.utc)
+        t_prev_day = dt.datetime(2026, 11, 25, 10, 0, 0, tzinfo=dt.timezone.utc)
+        raw_turns = [
+            mod.TurnRecord("c1", 1, t_late, "gemini-4-neon-xhigh", "PLANNER_RESPONSE", "DONE", 1000, 2000, 0, 100, ("read_file",), 5),
+            mod.TurnRecord("c1", 2, t_early, "gemini-4-neon-xhigh", "PLANNER_RESPONSE", "DONE", 500, 1000, 0, 50, ("edit_file",), 0),
+            mod.TurnRecord("c1", 3, t_prev_day, "claude-opus-5-5", "PLANNER_RESPONSE", "DONE", 800, 0, 200, 80, (), 0, 0, 100),
+        ]
+        scanner = mod.IncrementalScanner(pricing_path=None, use_cache=False)
+        for since, until, m_needle in (
+            (None, None, None),
+            (dt.date(2026, 11, 26), dt.date(2026, 11, 26), None),
+            (None, None, "neon"),
+        ):
+            priced = scanner._filter_and_price_turns(raw_turns, tz_cn, since, until, m_needle, mutate_in_place=False)
+            folded = scanner._filter_and_fold_turns(raw_turns, tz_cn, since, until, m_needle)
+            self.assertIsNotNone(folded)
+            assert folded is not None
+            counts, models, first_t, last_t, digest = folded
+            s_ref = mod.SessionInfo("c1")
+            for t in priced:
+                s_ref.add_turn(t)
+            self.assertEqual(counts, s_ref.counts)
+            self.assertEqual(models, s_ref.models)
+            self.assertEqual(first_t, s_ref.first_time)
+            self.assertEqual(last_t, s_ref.last_time)
+            self.assertEqual(digest.active_duration_secs, s_ref.active_duration_secs)
+            self.assertEqual(digest.thinking_turns, s_ref.thinking_turns)
+            self.assertEqual(digest.tool_counts, s_ref.tool_counts())
+
     def test_no_file_writes_in_cli_source(self) -> None:
         base_dir = pathlib.Path(mod.__file__).parent
         forbidden_imports = {
