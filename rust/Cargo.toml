@@ -1,6 +1,6 @@
 [package]
 name = "gauge"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Ultra-lightweight strictly read-only Direct2D token, cost & system monitor for AI coding agents"
 

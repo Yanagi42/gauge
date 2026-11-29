@@ -31,7 +31,8 @@ $PayloadFiles = @(
     'agy-statusline.cmd',
     'gauge_stats.py',
     'gauge-cli.cmd',
-    'README.md'
+    'README.md',
+    'README.zh-CN.md'
 )
 
 function Remove-FromUserPath {
