@@ -19,6 +19,7 @@
   <img src="https://img.shields.io/badge/Rust%20%2B%20Direct2D-4.6%20MB%20常驻-4A8768?style=flat-square" alt="Rust + Direct2D 4.6 MB 常驻" />
   <img src="https://img.shields.io/badge/Access-严格只读%20%C2%B7%20零%20SQLite-5C7992?style=flat-square" alt="严格只读 · 零 SQLite" />
   <img src="https://img.shields.io/badge/CLI-Python%20标准库零依赖-1B1B20?style=flat-square" alt="Python 标准库零依赖" />
+  <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX%20DO-社区交流-D96B2C?style=flat-square" alt="LINUX DO 社区" /></a>
 </p>
 
 <p>
@@ -298,3 +299,7 @@ Gauge 无任何网络请求，日常统计扫描对所有 Agent 目录严格只�
 | `Esc` | 退出输入框或关闭详情面板 | — | — |
 
 </details>
+
+## 社区
+
+本项目发布于 [LINUX DO](https://linux.do) 社区，欢迎在社区交流使用体验、反馈问题或提交适配建议。

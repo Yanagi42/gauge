@@ -19,6 +19,7 @@
   <img src="https://img.shields.io/badge/Rust%20%2B%20Direct2D-4.6%20MB%20Idle-4A8768?style=flat-square" alt="Rust + Direct2D, 4.6 MB Idle" />
   <img src="https://img.shields.io/badge/Access-Read--Only%20%C2%B7%20No%20SQLite-5C7992?style=flat-square" alt="Read-Only, No SQLite" />
   <img src="https://img.shields.io/badge/CLI-Python%20Stdlib%20Only-1B1B20?style=flat-square" alt="Python Stdlib Only" />
+  <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX%20DO-Community-D96B2C?style=flat-square" alt="LINUX DO Community" /></a>
 </p>
 
 <p>
@@ -298,3 +299,7 @@ All state and user configs stay next to `gauge.exe` (never written into `~/.gemi
 | `Esc` | Exit input or close panel | — | — |
 
 </details>
+
+## Community
+
+Shared with the [LINUX DO](https://linux.do) community — feedback, bug reports, and new CLI log parser suggestions are always welcome.
