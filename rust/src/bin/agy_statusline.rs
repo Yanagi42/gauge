@@ -22,12 +22,13 @@ use gauge::quota::{
     default_agy_cli_settings_path, default_statusline_config_path,
     format_statusline_settings_snippet, format_tui_statusline_command, inspect_cli_statusline_at,
     install_cli_statusline_at, load_statusline_config, load_statusline_state,
-    merge_statusline_quota, parse_statusline_payload_with_meta, resolve_agy_statusline_exe_path,
-    save_statusline_state, uninstall_cli_statusline_at, CliStatuslineStatus, QuotaBucket,
-    StatuslineConfig, StatuslineSnapshot, StatuslineStdinMeta, StatuslineStyle,
+    merge_statusline_quota_with_burn, parse_statusline_payload_with_meta,
+    resolve_agy_statusline_exe_path, save_statusline_state, uninstall_cli_statusline_at,
+    CliStatuslineStatus, StatuslineConfig, StatuslineSnapshot, StatuslineStdinMeta,
+    StatuslineStyle,
 };
 use gauge::stats::{
-    scan_antigravity_statusline_metrics, IncrementalScanner, StatuslineLocalMetrics,
+    scan_antigravity_statusline_metrics_for_quota, IncrementalScanner, StatuslineLocalMetrics,
 };
 
 // Standard 24-bit foreground / background ANSI SGR constants (zero OSC sequences).
@@ -124,18 +125,19 @@ fn display_width(s: &str) -> usize {
     w
 }
 
-/// Renders a proportionally filled 24-bit progress pill (` Ctx 36% `, ` G5h 74% `):
+/// Renders a proportionally filled 24-bit progress pill (` Ctx 36% `, ` G5h ~22% `):
 /// the left `pct%` of cells carry the saturated fill background while the remainder carries a dark track.
 fn render_proportional_pill(
     label: &str,
     pct: f64,
+    pct_prefix: &str,
     suffix: &str,
     fill_bg: &str,
     fill_lbl_fg: &str,
     color: bool,
 ) -> String {
     let clamped = pct.clamp(0.0, 100.0);
-    let pct_str = format!("{}%", clamped.round() as u32);
+    let pct_str = format!("{pct_prefix}{}%", clamped.round() as u32);
     if !color {
         return if suffix.is_empty() {
             format!("[{label} {pct_str}]")
@@ -222,6 +224,7 @@ fn render_proportional_pill(
 fn render_precision_bar(
     label: &str,
     pct: f64,
+    pct_prefix: &str,
     suffix: &str,
     fill_fg: &str,
     color: bool,
@@ -244,7 +247,7 @@ fn render_precision_bar(
     for _ in 0..empty {
         track.push(BAR_TRACK_GLYPH);
     }
-    let pct_str = format!("{}%{suffix}", clamped.round() as u32);
+    let pct_str = format!("{pct_prefix}{}%{suffix}", clamped.round() as u32);
     if !color {
         return format!("{label} {filled}{track} {pct_str}");
     }
@@ -255,35 +258,6 @@ fn render_precision_bar(
             "{SGR_FG_MUTED}{label} {fill_fg}{filled}{SGR_FG_DIM}{track} {SGR_FG_BRIGHT}{pct_str}{SGR_RESET}"
         )
     }
-}
-
-fn compact_bucket_tag(b: &QuotaBucket) -> String {
-    let low = b.id.to_ascii_lowercase();
-    let prov = if low.contains("argon") {
-        "A"
-    } else if low.contains("claude") || low.contains("anthropic") {
-        "C"
-    } else if low.contains("3p") || low.contains("third") {
-        "3p"
-    } else if low.contains("gpt") || low.contains("openai") {
-        "O"
-    } else if low.contains("gemini") {
-        "G"
-    } else {
-        "Q"
-    };
-    let span = if low.contains("5h") || low.contains("5-hour") || low.contains("session") {
-        "5h"
-    } else if low.contains("week") || low.contains("7d") || low.contains("7-day") {
-        "7d"
-    } else if low.contains("day") || low.contains("daily") || low.contains("24h") {
-        "1d"
-    } else if low.contains("month") || low.contains("30d") {
-        "30d"
-    } else {
-        ""
-    };
-    format!("{prov}{span}")
 }
 
 fn compact_countdown_short(secs: i64) -> String {
@@ -303,51 +277,6 @@ fn compact_countdown_short(secs: i64) -> String {
     } else {
         format!("{s}s")
     }
-}
-
-/// Picks the single most relevant quota bucket for the active model (matching provider family first,
-/// otherwise the tightest active pool) so the status line stays compact and scannable.
-fn select_primary_bucket<'a>(snap: &'a StatuslineSnapshot) -> Option<&'a QuotaBucket> {
-    let model_low = snap.model_display.to_ascii_lowercase();
-    let active: Vec<&QuotaBucket> = snap
-        .buckets
-        .iter()
-        .filter(|b| !b.disabled && b.remaining_pct().is_some())
-        .collect();
-    if active.is_empty() {
-        return None;
-    }
-    let is_3p_model = model_low.contains("claude")
-        || model_low.contains("opus")
-        || model_low.contains("sonnet")
-        || model_low.contains("gpt")
-        || model_low.contains("o1")
-        || model_low.contains("o3")
-        || model_low.contains("o4");
-    let is_argon = model_low.contains("argon");
-
-    let matched: Vec<&QuotaBucket> = active
-        .iter()
-        .copied()
-        .filter(|b| {
-            let id = b.id.to_ascii_lowercase();
-            if is_argon {
-                id.contains("argon")
-            } else if is_3p_model {
-                id.contains("claude") || id.contains("3p") || id.contains("gpt")
-            } else {
-                id.contains("gemini")
-            }
-        })
-        .collect();
-
-    let pool = if !matched.is_empty() { &matched } else { &active };
-    pool.iter().copied().min_by(|a, b| {
-        a.remaining_fraction
-            .unwrap_or(1.0)
-            .partial_cmp(&b.remaining_fraction.unwrap_or(1.0))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    })
 }
 
 fn fmt_tps(tps: f64, compact: bool) -> String {
@@ -494,11 +423,12 @@ fn build_center_metrics(
         || state_low.contains("confirm")
         || state_low.contains("permission")
         || state_low == "ask";
+    let active_sub_cnt = meta.active_subagents.max(local.session.active_workers);
     let is_running = !is_waiting
-        && matches!(
+        && (matches!(
             state_low.as_str(),
             "running" | "streaming" | "executing" | "thinking" | "working" | "tool_use" | "generating"
-        );
+        ) || local.session.active_workers > 0);
 
     let dot_col = if is_waiting {
         SGR_FG_WARN
@@ -508,8 +438,8 @@ fn build_center_metrics(
         SGR_FG_DIM
     };
     let mut dot = wrap_sgr("●", dot_col, color);
-    if meta.active_subagents > 0 {
-        let sub = format!("+{}", meta.active_subagents);
+    if active_sub_cnt > 0 {
+        let sub = format!("+{active_sub_cnt}");
         dot.push_str(&wrap_sgr(&sub, SGR_FG_INFO, color));
     }
 
@@ -567,7 +497,7 @@ fn build_center_metrics(
                 } else {
                     (SGR_BG_BLUE, SGR_FG_FILL_BLUE)
                 };
-                gauge_parts.push(render_proportional_pill("Ctx", pct, "", bg, fg, color));
+                gauge_parts.push(render_proportional_pill("Ctx", pct, "", "", bg, fg, color));
             }
             StatuslineStyle::Bar => {
                 let fg = if pct >= 80.0 {
@@ -577,7 +507,7 @@ fn build_center_metrics(
                 } else {
                     SGR_FG_INFO
                 };
-                gauge_parts.push(render_precision_bar("Ctx", pct, "", fg, color));
+                gauge_parts.push(render_precision_bar("Ctx", pct, "", "", fg, color));
             }
             StatuslineStyle::Compact => {
                 let fg = if pct >= 80.0 {
@@ -592,11 +522,12 @@ fn build_center_metrics(
         }
     }
 
-    // 4) Primary official quota pool (concise tag + countdown only when tight or spacious).
+    // 4) Primary official quota pool (concise tag + live local `~` projection when ahead of official).
     if let Some(sl) = snap {
-        if let Some(b) = select_primary_bucket(sl) {
-            if let Some(rem_pct) = b.remaining_pct() {
-                let tag = compact_bucket_tag(b);
+        if let Some(b) = sl.primary_bucket(None) {
+            if let Some(rem_pct) = b.effective_remaining_pct() {
+                let tag = b.compact_tag();
+                let pct_prefix = if b.is_projected() { "~" } else { "" };
                 let pace_mark = match b.pace_delta_pct(sl.captured_at_utc, now) {
                     Some(d) if d >= 18.0 => "▲",
                     Some(d) if d >= 8.0 => "▸",
@@ -623,6 +554,7 @@ fn build_center_metrics(
                         gauge_parts.push(render_proportional_pill(
                             &tag,
                             rem_pct,
+                            pct_prefix,
                             &full_suffix,
                             bg,
                             fg,
@@ -637,7 +569,14 @@ fn build_center_metrics(
                         } else {
                             SGR_FG_GOOD
                         };
-                        gauge_parts.push(render_precision_bar(&tag, rem_pct, &full_suffix, fg, color));
+                        gauge_parts.push(render_precision_bar(
+                            &tag,
+                            rem_pct,
+                            pct_prefix,
+                            &full_suffix,
+                            fg,
+                            color,
+                        ));
                     }
                     StatuslineStyle::Compact => {
                         let fg = if rem_pct <= 10.0 {
@@ -648,7 +587,7 @@ fn build_center_metrics(
                             SGR_FG_GOOD
                         };
                         text_parts.push(wrap_sgr(
-                            &format!("{tag}{:.0}%{pace_mark}", rem_pct),
+                            &format!("{tag}{pct_prefix}{:.0}%{pace_mark}", rem_pct),
                             fg,
                             color,
                         ));
@@ -971,57 +910,42 @@ fn main() {
     let target_state = state_path.or_else(gauge::quota::StatuslineReader::default_path);
     let existing_state = target_state.as_deref().and_then(load_statusline_state);
     let incoming_had_buckets = parsed_snap.as_ref().is_some_and(|s| !s.buckets.is_empty());
-    let effective_snap = match (parsed_snap, existing_state.as_ref()) {
-        (Some(inc), Some(ex)) => Some(merge_statusline_quota(&inc, ex)),
-        (Some(inc), None) => Some(inc),
-        (None, _) => None,
-    };
     let should_save = !no_save && (incoming_had_buckets || existing_state.is_none());
 
-    let need_scan = !skip_scan && (cfg.show_today || cfg.show_tps || cfg.show_cache_hit);
-    let local_metrics = if !need_scan {
-        if should_save {
-            if let (Some(path), Some(snap)) = (target_state.as_deref(), effective_snap.as_ref()) {
-                let _ = save_statusline_state(path, snap);
-            }
-        }
-        StatuslineLocalMetrics::default()
-    } else if should_save {
-        if let (Some(path), Some(snap)) = (target_state.as_deref(), effective_snap.as_ref()) {
-            let active_cid = stdin_meta.conversation_id.as_deref();
-            let include_today = cfg.show_today || cfg.show_cache_hit;
-            std::thread::scope(|scope| {
-                let write_h = scope.spawn(move || {
-                    let _ = save_statusline_state(path, snap);
-                });
-                let pricing = PricingCatalog::new(PricingCatalog::default_override_path());
-                let metrics = scan_antigravity_statusline_metrics(
-                    &IncrementalScanner::default_antigravity_dirs(),
-                    &pricing,
-                    active_cid,
-                    include_today,
-                );
-                let _ = write_h.join();
-                metrics
-            })
-        } else {
-            let pricing = PricingCatalog::new(PricingCatalog::default_override_path());
-            scan_antigravity_statusline_metrics(
-                &IncrementalScanner::default_antigravity_dirs(),
-                &pricing,
-                stdin_meta.conversation_id.as_deref(),
-                cfg.show_today || cfg.show_cache_hit,
-            )
-        }
-    } else {
+    let need_quota_burn = incoming_had_buckets
+        || existing_state
+            .as_ref()
+            .is_some_and(|s| !s.buckets.is_empty());
+    let need_scan =
+        !skip_scan && (cfg.show_today || cfg.show_tps || cfg.show_cache_hit || need_quota_burn);
+    let local_metrics = if need_scan {
         let pricing = PricingCatalog::new(PricingCatalog::default_override_path());
-        scan_antigravity_statusline_metrics(
+        scan_antigravity_statusline_metrics_for_quota(
             &IncrementalScanner::default_antigravity_dirs(),
             &pricing,
             stdin_meta.conversation_id.as_deref(),
-            cfg.show_today || cfg.show_cache_hit,
+            cfg.show_today || cfg.show_cache_hit || need_quota_burn,
+            existing_state.as_ref(),
+            parsed_snap.as_ref(),
         )
+    } else {
+        StatuslineLocalMetrics::default()
     };
+
+    let burn_ctx_opt = need_scan.then_some(&local_metrics.burn_ctx);
+    let mut effective_snap = parsed_snap
+        .as_ref()
+        .map(|inc| merge_statusline_quota_with_burn(inc, existing_state.as_ref(), burn_ctx_opt));
+
+    if should_save {
+        if let (Some(path), Some(snap)) = (target_state.as_deref(), effective_snap.as_ref()) {
+            let _ = save_statusline_state(path, snap);
+        }
+    }
+
+    if let (Some(snap), Some(bctx)) = (effective_snap.as_mut(), burn_ctx_opt) {
+        snap.apply_local_projection(|day_key, fam| bctx.query_since_day(day_key, fam), now);
+    }
 
     let line = render_statusline(effective_snap.as_ref(), &stdin_meta, &local_metrics, cfg);
     println!("{line}");
@@ -1031,7 +955,10 @@ fn main() {
 mod tests {
     use super::*;
     use chrono::{Duration, Local};
-    use gauge::stats::{scan_antigravity_today_totals, SessionLiveMetrics, SourceKind, TokenCounts};
+    use gauge::stats::{
+        scan_antigravity_statusline_metrics, scan_antigravity_today_totals, SessionLiveMetrics,
+        SourceKind, TokenCounts,
+    };
 
     #[test]
     fn test_statusline_styles_are_distinct_compact_and_sanitized() {
@@ -1069,7 +996,9 @@ mod tests {
                 session_cache_hit_pct: Some(93.5),
                 session_cost_usd: 0.85,
                 session_turns: 8,
+                active_workers: 0,
             },
+            burn_ctx: Default::default(),
         };
 
         // 1) Proportional pill style: uses both fill BG and charcoal track BG, zero OSC, 3-column fit.
@@ -1224,6 +1153,151 @@ mod tests {
 
         let diff = (fast.cost.total_usd() - full.cost.total_usd()).abs();
         assert!(diff < 1e-6, "fast=${:.9} vs full=${:.9}", fast.cost.total_usd(), full.cost.total_usd());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_projected_tilde_rendering_and_swarm_worker_live_takeover() {
+        let now = Utc::now();
+        let raw = r#"{
+            "terminal_width": 120,
+            "cycle_mode": "auto",
+            "agent_state": "idle",
+            "model": { "display_name": "Gemini 4 Neon (XHigh)" },
+            "context_window": { "used_percentage": 18.0 },
+            "quota": {
+                "gemini-5h": { "remaining_fraction": 0.34, "reset_in_seconds": 14400 }
+            }
+        }"#;
+        let (mut snap, meta) = parse_statusline_payload_with_meta(raw, now).unwrap();
+        snap.buckets[0].projected_remaining_fraction = Some(0.22);
+
+        let local = StatuslineLocalMetrics {
+            today: TokenCounts::default(),
+            session: SessionLiveMetrics {
+                latest_tps: Some(64.2),
+                avg_tps: Some(60.0),
+                latest_cache_hit_pct: Some(92.0),
+                session_cache_hit_pct: Some(91.0),
+                session_cost_usd: 1.5,
+                session_turns: 4,
+                active_workers: 3,
+            },
+            burn_ctx: Default::default(),
+        };
+
+        let pill = render_statusline(
+            Some(&snap),
+            &meta,
+            &local,
+            StatuslineConfig {
+                style: StatuslineStyle::Pill,
+                use_color: false,
+                ..Default::default()
+            },
+        );
+        assert!(pill.contains("G5h ~22%"), "pill missing projected tilde: {pill}");
+        assert!(pill.contains("+3"), "pill missing active worker count: {pill}");
+
+        let bar = render_statusline(
+            Some(&snap),
+            &meta,
+            &local,
+            StatuslineConfig {
+                style: StatuslineStyle::Bar,
+                use_color: false,
+                ..Default::default()
+            },
+        );
+        assert!(bar.contains("~22%"), "bar missing projected tilde: {bar}");
+
+        let compact = render_statusline(
+            Some(&snap),
+            &StatuslineStdinMeta::default(),
+            &local,
+            StatuslineConfig {
+                style: StatuslineStyle::Compact,
+                use_color: false,
+                ..Default::default()
+            },
+        );
+        assert!(compact.contains("G5h~22%"), "compact missing projected tilde: {compact}");
+
+        // Verify active swarm worker takeover when explicit coordinator transcript is >30s idle.
+        let base = std::env::temp_dir().join(format!(
+            "agy_statusline_swarm_takeover_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let cli_dir = base.join("antigravity-cli");
+        let coord_logs = cli_dir
+            .join("brain")
+            .join("coord-sess")
+            .join(".system_generated")
+            .join("logs");
+        let worker_logs = cli_dir
+            .join("brain")
+            .join("worker-sess")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&coord_logs).unwrap();
+        std::fs::create_dir_all(&worker_logs).unwrap();
+
+        let t_old = (now - Duration::seconds(120)).to_rfc3339();
+        let t_old_end = (now - Duration::seconds(110)).to_rfc3339();
+        let t_new = (now - Duration::seconds(12)).to_rfc3339();
+        let t_new_end = (now - Duration::seconds(2)).to_rfc3339();
+
+        let coord_file = coord_logs.join("transcript.jsonl");
+        std::fs::write(
+            &coord_file,
+            format!(
+                "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{t_old}\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":50000,\"cache_read_tokens\":50000,\"output_tokens\":200,\"tool_calls\":[{{\"name\":\"swarm\"}}]}}\n\
+                 {{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"{t_old_end}\"}}\n"
+            ),
+        )
+        .unwrap();
+        // Backdate coordinator file mtime by 120s so it simulates an idle waiting coordinator.
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&coord_file) {
+            let _ = f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120));
+        }
+
+        // Fresh active swarm worker: 800 output tokens over 10s = 80.0 t/s, cache hit = 90%.
+        std::fs::write(
+            worker_logs.join("transcript.jsonl"),
+            format!(
+                "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{t_new}\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":10000,\"cache_read_tokens\":90000,\"output_tokens\":800,\"tool_calls\":[{{\"name\":\"read_file\"}}]}}\n\
+                 {{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"{t_new_end}\"}}\n"
+            ),
+        )
+        .unwrap();
+
+        let pricing = PricingCatalog::new(None);
+        let metrics = scan_antigravity_statusline_metrics_for_quota(
+            &[(SourceKind::Cli, cli_dir.clone())],
+            &pricing,
+            Some("coord-sess"),
+            true,
+            None,
+            Some(&snap),
+        );
+        assert_eq!(metrics.session.active_workers, 1);
+        assert!((metrics.session.latest_tps.unwrap() - 80.0).abs() < 0.1);
+        assert!((metrics.session.latest_cache_hit_pct.unwrap() - 90.0).abs() < 0.1);
+        assert!(metrics.burn_ctx.today_burn.gemini > 0.0);
+
+        // When no explicit active_cid is supplied, the sole fresh CLI session is the primary session
+        // (not a background worker), so active_workers must be 0 instead of falsely showing `+1`.
+        let implicit = scan_antigravity_statusline_metrics_for_quota(
+            &[(SourceKind::Cli, cli_dir)],
+            &pricing,
+            None,
+            true,
+            None,
+            Some(&snap),
+        );
+        assert_eq!(implicit.session.active_workers, 0);
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -1167,21 +1167,27 @@ impl PillRenderer {
             });
         }
         if show_quota {
+            let model_hint = snapshot.active_antigravity_model_hint();
             let official_seg = now_utc.and_then(|now_t| {
                 snapshot
                     .statusline
                     .as_ref()
                     .filter(|s| s.provenance(now_t) != QuotaProvenance::LocalEstimate)
-                    .and_then(|sl| sl.tightest_bucket())
-                    .and_then(|b| b.remaining_pct())
-                    .map(|rem_pct| {
+                    .and_then(|sl| sl.primary_bucket(model_hint))
+                    .and_then(|b| b.effective_remaining_pct().map(|rp| (rp, b.is_projected())))
+                    .map(|(rem_pct, is_proj)| {
                         let sev = snapshot.budget.classify_quota_remaining(rem_pct);
                         let (c, tag) = match sev {
                             AlertSeverity::Critical => (theme.danger, SEG_COL_DANGER),
                             AlertSeverity::Warn => (theme.warn, SEG_COL_WARN),
                             AlertSeverity::Normal => (theme.sage, SEG_COL_SAGE),
                         };
-                        (format!("Q {:.0}%", rem_pct), c, tag)
+                        let txt = if is_proj {
+                            format!("Q ~{:.0}%", rem_pct)
+                        } else {
+                            format!("Q {:.0}%", rem_pct)
+                        };
+                        (txt, c, tag)
                     })
             });
             // Only show the official quota segment when `/statusline` reports active buckets;

@@ -15,6 +15,10 @@ use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 const STATUSLINE_STALE_SECS: i64 = 600; // 10 minutes before official statusline snapshot is marked cached/stale
+const MIN_CALIB_PCT_PER_USD: f64 = 0.02;
+const MAX_CALIB_PCT_PER_USD: f64 = 80.0;
+const PROJECTION_DISPLAY_THRESHOLD_PCT: f64 = 0.8; // Show ~projection once estimated drop >= 0.8%
+const LAG_UNSCALED_UNITS_THRESHOLD: f64 = 0.5; // $0.50 canonical burn without official change signals lag
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileSig {
@@ -145,6 +149,7 @@ pub fn fmt_countdown(secs: i64) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuotaProvenance {
     OfficialLive,
+    OfficialProjected,
     OfficialStale,
     LocalEstimate,
 }
@@ -153,6 +158,7 @@ impl QuotaProvenance {
     pub fn label_cn(self) -> &'static str {
         match self {
             QuotaProvenance::OfficialLive => "官方实时",
+            QuotaProvenance::OfficialProjected => "本地推演",
             QuotaProvenance::OfficialStale => "官方缓存",
             QuotaProvenance::LocalEstimate => "本地估算",
         }
@@ -161,9 +167,148 @@ impl QuotaProvenance {
     pub fn label_en(self) -> &'static str {
         match self {
             QuotaProvenance::OfficialLive => "official",
+            QuotaProvenance::OfficialProjected => "official_projected",
             QuotaProvenance::OfficialStale => "official_cached",
             QuotaProvenance::LocalEstimate => "local_estimate",
         }
+    }
+}
+
+/// Provider pool family linking official Antigravity quota buckets to local transcript models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuotaFamily {
+    Gemini,
+    ThirdParty,
+    Argon,
+    Other,
+}
+
+impl QuotaFamily {
+    pub fn from_bucket_id(id: &str) -> Self {
+        let low = id.to_ascii_lowercase();
+        if low.contains("argon") {
+            Self::Argon
+        } else if low.contains("3p")
+            || low.contains("third")
+            || low.contains("claude")
+            || low.contains("anthropic")
+            || low.contains("gpt")
+            || low.contains("openai")
+        {
+            Self::ThirdParty
+        } else if low.contains("gemini") {
+            Self::Gemini
+        } else {
+            Self::Other
+        }
+    }
+
+    pub fn from_model_name(model: &str) -> Self {
+        let low = model.trim().to_ascii_lowercase();
+        if low.is_empty() || low == "unknown" || low.contains("compaction") {
+            return Self::Other;
+        }
+        if low.contains("argon") {
+            Self::Argon
+        } else if low.contains("claude")
+            || low.contains("opus")
+            || low.contains("sonnet")
+            || low.contains("haiku")
+            || low.contains("gpt")
+            || low.contains("openai")
+            || low.contains("3p")
+            || low.starts_with("o1")
+            || low.starts_with("o3")
+            || low.starts_with("o4")
+            || low.contains("-o1")
+            || low.contains("-o3")
+            || low.contains("-o4")
+        {
+            Self::ThirdParty
+        } else if low.contains("gemini") {
+            Self::Gemini
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Canonical local Antigravity API-equivalent burn units (builtin rates, independent of custom
+/// `pricing.json` overrides) split by quota family, used for self-calibrating shadow projection.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct QuotaFamilyBurn {
+    pub gemini: f64,
+    pub third_party: f64,
+    pub argon: f64,
+}
+
+impl QuotaFamilyBurn {
+    #[inline]
+    pub fn get(self, fam: QuotaFamily) -> f64 {
+        match fam {
+            QuotaFamily::Gemini => self.gemini,
+            QuotaFamily::ThirdParty => self.third_party,
+            QuotaFamily::Argon => self.argon,
+            QuotaFamily::Other => 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn add(&mut self, fam: QuotaFamily, units: f64) {
+        if !units.is_finite() || units <= 0.0 {
+            return;
+        }
+        match fam {
+            QuotaFamily::Gemini => self.gemini += units,
+            QuotaFamily::ThirdParty => self.third_party += units,
+            QuotaFamily::Argon => self.argon += units,
+            QuotaFamily::Other => {}
+        }
+    }
+
+    #[inline]
+    pub fn merge(&mut self, other: Self) {
+        self.gemini += other.gemini;
+        self.third_party += other.third_party;
+        self.argon += other.argon;
+    }
+}
+
+/// Snapshot of local Antigravity canonical burn units gathered in a read-only transcript scan,
+/// used to anchor official quota observations and online-calibrate burn slope (`pct_per_usd`).
+#[derive(Debug, Clone, Default)]
+pub struct QuotaBurnContext {
+    /// Local calendar date (`YYYY-MM-DD`) of `now`.
+    pub today_key: String,
+    /// Cumulative Antigravity canonical units on `today_key` up to now.
+    pub today_burn: QuotaFamilyBurn,
+    /// Optional cumulative Antigravity canonical units across all dates `d >= day_key`
+    /// for earlier anchor dates (e.g. across midnight).
+    pub since_day_burn: Vec<(String, QuotaFamilyBurn)>,
+    /// Optional per-bucket cumulative Antigravity canonical units inside the active short
+    /// reset window (`[reset_time - window_secs, now]`), enabling zero-wait cold-start calibration.
+    pub window_burn_by_bucket: Vec<(String, f64)>,
+}
+
+impl QuotaBurnContext {
+    pub fn query_since_day(&self, day_key: &str, fam: QuotaFamily) -> Option<f64> {
+        if fam == QuotaFamily::Other || day_key.is_empty() {
+            return None;
+        }
+        if day_key == self.today_key {
+            return Some(self.today_burn.get(fam));
+        }
+        self.since_day_burn
+            .iter()
+            .find(|(k, _)| k == day_key)
+            .map(|(_, b)| b.get(fam))
+    }
+
+    pub fn window_burn(&self, bucket_id: &str) -> Option<f64> {
+        self.window_burn_by_bucket
+            .iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case(bucket_id))
+            .map(|(_, v)| *v)
     }
 }
 
@@ -176,15 +321,89 @@ pub struct QuotaBucket {
     pub reset_time_utc: Option<DateTime<Utc>>,
     pub reset_in_seconds: Option<i64>,
     pub disabled: bool,
+    /// Exact UTC time when `remaining_fraction` or `reset_time_utc` last genuinely changed.
+    pub observed_at_utc: Option<DateTime<Utc>>,
+    /// Local date (`YYYY-MM-DD`) of `observed_at_utc` for O(1) delta calculation across midnight.
+    pub anchor_day_key: Option<String>,
+    /// Cumulative local Antigravity canonical burn units on `anchor_day_key` at `observed_at_utc`.
+    pub anchor_day_units: Option<f64>,
+    /// Self-calibrated burn slope: percentage points of this pool consumed per 1.0 canonical unit.
+    pub pct_per_usd: Option<f64>,
+    /// Number of real official drop intervals that have refined `pct_per_usd`.
+    pub calib_samples: u32,
+    /// Ephemeral live local projection (in-memory only; never overwrites official `remaining_fraction`).
+    pub projected_remaining_fraction: Option<f64>,
+    /// Ephemeral local canonical burn units accumulated strictly after `observed_at_utc`.
+    pub delta_units_since_anchor: f64,
 }
 
 impl QuotaBucket {
+    pub fn family(&self) -> QuotaFamily {
+        QuotaFamily::from_bucket_id(&self.id)
+    }
+
+    /// Concise statusline/pill tag such as `G5h`, `G7d`, `3p7d`, `C5h`, `A5h`.
+    pub fn compact_tag(&self) -> String {
+        let low = self.id.to_ascii_lowercase();
+        let prov = if low.contains("argon") {
+            "A"
+        } else if low.contains("claude") || low.contains("anthropic") {
+            "C"
+        } else if low.contains("3p") || low.contains("third") {
+            "3p"
+        } else if low.contains("gpt") || low.contains("openai") {
+            "O"
+        } else if low.contains("gemini") {
+            "G"
+        } else {
+            "Q"
+        };
+        let span = if low.contains("5h") || low.contains("5-hour") || low.contains("session") {
+            "5h"
+        } else if low.contains("week") || low.contains("7d") || low.contains("7-day") {
+            "7d"
+        } else if low.contains("day") || low.contains("daily") || low.contains("24h") {
+            "1d"
+        } else if low.contains("month") || low.contains("30d") {
+            "30d"
+        } else {
+            ""
+        };
+        format!("{prov}{span}")
+    }
+
     pub fn remaining_pct(&self) -> Option<f64> {
         self.remaining_fraction.map(|f| (f * 100.0).clamp(0.0, 100.0))
     }
 
+    /// Effective remaining percentage: live local projection when active, otherwise official value.
+    pub fn effective_remaining_pct(&self) -> Option<f64> {
+        self.projected_remaining_fraction
+            .or(self.remaining_fraction)
+            .map(|f| (f * 100.0).clamp(0.0, 100.0))
+    }
+
+    pub fn is_projected(&self) -> bool {
+        self.projected_remaining_fraction.is_some()
+    }
+
+    pub fn projected_drop_pct(&self) -> Option<f64> {
+        let off = self.remaining_fraction?;
+        let proj = self.projected_remaining_fraction?;
+        Some(((off - proj).max(0.0)) * 100.0)
+    }
+
+    pub fn effective_observed_at(&self, fallback_captured_at: DateTime<Utc>) -> DateTime<Utc> {
+        self.observed_at_utc.unwrap_or(fallback_captured_at)
+    }
+
     pub fn used_pct(&self) -> Option<f64> {
         self.remaining_pct().map(|r| (100.0 - r).clamp(0.0, 100.0))
+    }
+
+    pub fn effective_used_pct(&self) -> Option<f64> {
+        self.effective_remaining_pct()
+            .map(|r| (100.0 - r).clamp(0.0, 100.0))
     }
 
     pub fn live_remaining_secs(&self, captured_at: DateTime<Utc>, now_utc: DateTime<Utc>) -> Option<i64> {
@@ -226,9 +445,9 @@ impl QuotaBucket {
         Some((elapsed as f64 / win as f64) * 100.0)
     }
 
-    /// Positive means burning faster than steady pace (`used_pct - time_elapsed_pct`).
+    /// Positive means burning faster than steady pace (`effective_used_pct - time_elapsed_pct`).
     pub fn pace_delta_pct(&self, captured_at: DateTime<Utc>, now_utc: DateTime<Utc>) -> Option<f64> {
-        Some(self.used_pct()? - self.time_elapsed_pct(captured_at, now_utc)?)
+        Some(self.effective_used_pct()? - self.time_elapsed_pct(captured_at, now_utc)?)
     }
 }
 
@@ -238,6 +457,8 @@ pub fn friendly_bucket_label(id: &str) -> String {
         "Argon"
     } else if low.contains("claude") || low.contains("anthropic") {
         "Claude"
+    } else if low.contains("3p") || low.contains("third") {
+        "3P"
     } else if low.contains("gpt") || low.contains("openai") {
         "GPT"
     } else if low.contains("gemini") {
@@ -277,33 +498,174 @@ pub struct StatuslineSnapshot {
 }
 
 impl StatuslineSnapshot {
+    pub fn has_any_projection(&self) -> bool {
+        self.buckets.iter().any(|b| !b.disabled && b.is_projected())
+    }
+
+    /// Most relevant official observation timestamp for the active model family (or freshest active bucket),
+    /// reflecting when quota values actually changed rather than mere UI redraws.
+    pub fn effective_observed_at(&self, active_model_hint: Option<&str>) -> DateTime<Utc> {
+        if let Some(primary) = self.primary_bucket(active_model_hint) {
+            if let Some(obs) = primary.observed_at_utc {
+                return obs;
+            }
+        }
+        self.buckets
+            .iter()
+            .filter(|b| !b.disabled)
+            .filter_map(|b| b.observed_at_utc)
+            .max()
+            .unwrap_or(self.captured_at_utc)
+    }
+
+    pub fn effective_observed_age_secs(&self, active_model_hint: Option<&str>, now_utc: DateTime<Utc>) -> i64 {
+        (now_utc - self.effective_observed_at(active_model_hint))
+            .num_seconds()
+            .max(0)
+    }
+
     pub fn provenance(&self, now_utc: DateTime<Utc>) -> QuotaProvenance {
         if self.buckets.is_empty() {
             return QuotaProvenance::LocalEstimate;
         }
-        let age = (now_utc - self.captured_at_utc).num_seconds();
-        if age <= STATUSLINE_STALE_SECS {
-            QuotaProvenance::OfficialLive
-        } else {
-            QuotaProvenance::OfficialStale
+        if self.has_any_projection() {
+            return QuotaProvenance::OfficialProjected;
         }
+        let heartbeat_age = (now_utc - self.captured_at_utc).num_seconds();
+        if heartbeat_age > STATUSLINE_STALE_SECS {
+            return QuotaProvenance::OfficialStale;
+        }
+        if let Some(primary) = self.primary_bucket(None) {
+            let obs_age = (now_utc - primary.effective_observed_at(self.captured_at_utc)).num_seconds();
+            if obs_age > STATUSLINE_STALE_SECS
+                && primary.delta_units_since_anchor >= LAG_UNSCALED_UNITS_THRESHOLD
+            {
+                return QuotaProvenance::OfficialStale;
+            }
+        }
+        QuotaProvenance::OfficialLive
     }
 
     pub fn age_secs(&self, now_utc: DateTime<Utc>) -> i64 {
         (now_utc - self.captured_at_utc).num_seconds().max(0)
     }
 
-    /// Returns the tightest active quota bucket (lowest remaining percentage).
+    /// Returns the tightest active quota bucket (lowest effective remaining percentage).
     pub fn tightest_bucket(&self) -> Option<&QuotaBucket> {
         self.buckets
             .iter()
-            .filter(|b| !b.disabled && b.remaining_fraction.is_some())
+            .filter(|b| !b.disabled && b.effective_remaining_pct().is_some())
             .min_by(|a, b| {
-                a.remaining_fraction
-                    .unwrap_or(1.0)
-                    .partial_cmp(&b.remaining_fraction.unwrap_or(1.0))
+                a.effective_remaining_pct()
+                    .unwrap_or(100.0)
+                    .partial_cmp(&b.effective_remaining_pct().unwrap_or(100.0))
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
+    }
+
+    /// Picks the single most relevant active quota bucket for the active model family
+    /// (matching `active_model_hint` or `self.model_display` first, otherwise the tightest pool).
+    pub fn primary_bucket(&self, active_model_hint: Option<&str>) -> Option<&QuotaBucket> {
+        let active: Vec<&QuotaBucket> = self
+            .buckets
+            .iter()
+            .filter(|b| !b.disabled && b.effective_remaining_pct().is_some())
+            .collect();
+        if active.is_empty() {
+            return None;
+        }
+        let hint_fam = active_model_hint
+            .map(QuotaFamily::from_model_name)
+            .filter(|&f| f != QuotaFamily::Other)
+            .unwrap_or_else(|| QuotaFamily::from_model_name(&self.model_display));
+        let matched: Vec<&QuotaBucket> = if hint_fam != QuotaFamily::Other {
+            active
+                .iter()
+                .copied()
+                .filter(|b| b.family() == hint_fam)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let pool = if !matched.is_empty() { &matched } else { &active };
+        pool.iter().copied().min_by(|a, b| {
+            a.effective_remaining_pct()
+                .unwrap_or(100.0)
+                .partial_cmp(&b.effective_remaining_pct().unwrap_or(100.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    }
+
+    /// Orders active buckets so the active model family's tightest pool appears first,
+    /// followed by remaining active pools sorted by effective remaining percentage.
+    pub fn prioritized_active_buckets(&self, active_model_hint: Option<&str>) -> Vec<&QuotaBucket> {
+        let mut active: Vec<&QuotaBucket> = self
+            .buckets
+            .iter()
+            .filter(|b| !b.disabled && b.effective_remaining_pct().is_some())
+            .collect();
+        let hint_fam = active_model_hint
+            .map(QuotaFamily::from_model_name)
+            .filter(|&f| f != QuotaFamily::Other)
+            .unwrap_or_else(|| QuotaFamily::from_model_name(&self.model_display));
+        active.sort_by(|a, b| {
+            let a_match = hint_fam != QuotaFamily::Other && a.family() == hint_fam;
+            let b_match = hint_fam != QuotaFamily::Other && b.family() == hint_fam;
+            b_match
+                .cmp(&a_match)
+                .then_with(|| {
+                    a.effective_remaining_pct()
+                        .unwrap_or(100.0)
+                        .partial_cmp(&b.effective_remaining_pct().unwrap_or(100.0))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        active
+    }
+
+    /// Applies ephemeral live local quota projection on top of official anchor values
+    /// without mutating official `remaining_fraction`.
+    pub fn apply_local_projection<F>(&mut self, query_cum_from_day: F, now_utc: DateTime<Utc>)
+    where
+        F: Fn(&str, QuotaFamily) -> Option<f64>,
+    {
+        for b in &mut self.buckets {
+            b.projected_remaining_fraction = None;
+            b.delta_units_since_anchor = 0.0;
+            if b.disabled {
+                continue;
+            }
+            let Some(official_frac) = b.remaining_fraction else {
+                continue;
+            };
+            if valid_quota_reset_time(b).is_some_and(|rt| rt <= now_utc) {
+                continue;
+            }
+            let fam = b.family();
+            if fam == QuotaFamily::Other {
+                continue;
+            }
+            let (Some(day_key), Some(anchor_units)) = (b.anchor_day_key.as_deref(), b.anchor_day_units)
+            else {
+                continue;
+            };
+            let Some(cum_units) = query_cum_from_day(day_key, fam) else {
+                continue;
+            };
+            let delta = (cum_units - anchor_units).max(0.0);
+            b.delta_units_since_anchor = delta;
+            if official_frac <= 0.0005 {
+                continue;
+            }
+            if let Some(rate) = b.pct_per_usd.filter(|r| r.is_finite() && *r > 0.0) {
+                let est_drop_pct = delta * rate;
+                if est_drop_pct >= PROJECTION_DISPLAY_THRESHOLD_PCT {
+                    let proj = (official_frac - est_drop_pct / 100.0).clamp(0.0, official_frac);
+                    b.projected_remaining_fraction = Some(proj);
+                }
+            }
+        }
     }
 }
 
@@ -570,6 +932,30 @@ fn parse_bucket_obj(id: &str, obj: &Map<String, Value>) -> Option<QuotaBucket> {
         .map(|d| d.with_timezone(&Utc));
     let reset_in_seconds = obj.get("reset_in_seconds").and_then(Value::as_i64);
     let disabled = obj.get("disabled").and_then(Value::as_bool).unwrap_or(false);
+    let observed_at_utc = obj
+        .get("observed_at")
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+        .map(|d| d.with_timezone(&Utc));
+    let anchor_day_key = obj
+        .get("anchor_day_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-')
+        .map(str::to_string);
+    let anchor_day_units = obj
+        .get("anchor_day_units")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let pct_per_usd = obj
+        .get("pct_per_usd")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && (MIN_CALIB_PCT_PER_USD..=MAX_CALIB_PCT_PER_USD).contains(v));
+    let calib_samples = obj
+        .get("calib_samples")
+        .and_then(Value::as_u64)
+        .map(|n| n.min(u32::MAX as u64) as u32)
+        .unwrap_or(0);
 
     if remaining_fraction.is_none() && remaining_amount.is_none() && !disabled {
         return None;
@@ -583,6 +969,13 @@ fn parse_bucket_obj(id: &str, obj: &Map<String, Value>) -> Option<QuotaBucket> {
         reset_time_utc,
         reset_in_seconds,
         disabled,
+        observed_at_utc,
+        anchor_day_key,
+        anchor_day_units,
+        pct_per_usd,
+        calib_samples,
+        projected_remaining_fraction: None,
+        delta_units_since_anchor: 0.0,
     })
 }
 
@@ -613,6 +1006,25 @@ pub fn save_statusline_state(path: &Path, snap: &StatuslineSnapshot) -> Result<(
             }
             if b.disabled {
                 map.serialize_entry("disabled", &true)?;
+            }
+            if let Some(obs) = b.observed_at_utc {
+                map.serialize_entry("observed_at", &obs.to_rfc3339())?;
+            }
+            if let (Some(day), Some(units)) = (b.anchor_day_key.as_deref(), b.anchor_day_units) {
+                if !day.is_empty() && units.is_finite() && units >= 0.0 {
+                    let rounded = (units * 10000.0).round() / 10000.0;
+                    map.serialize_entry("anchor_day_key", day)?;
+                    map.serialize_entry("anchor_day_units", &rounded)?;
+                }
+            }
+            if let Some(rate) = b.pct_per_usd {
+                if rate.is_finite() && (MIN_CALIB_PCT_PER_USD..=MAX_CALIB_PCT_PER_USD).contains(&rate) {
+                    let rounded = (rate * 10000.0).round() / 10000.0;
+                    map.serialize_entry("pct_per_usd", &rounded)?;
+                    if b.calib_samples > 0 {
+                        map.serialize_entry("calib_samples", &b.calib_samples)?;
+                    }
+                }
             }
             map.end()
         }
@@ -734,6 +1146,272 @@ fn valid_quota_reset_time(b: &QuotaBucket) -> Option<DateTime<Utc>> {
     b.reset_time_utc.filter(|t| t.timestamp() > 1_577_836_800)
 }
 
+fn refine_pct_per_usd(
+    prev_rate: Option<f64>,
+    prev_samples: u32,
+    sample_rate: f64,
+) -> (Option<f64>, u32) {
+    if !sample_rate.is_finite()
+        || !(MIN_CALIB_PCT_PER_USD..=MAX_CALIB_PCT_PER_USD).contains(&sample_rate)
+    {
+        return (prev_rate, prev_samples);
+    }
+    match prev_rate.filter(|r| r.is_finite() && *r > 0.0) {
+        None => (Some(sample_rate), prev_samples.saturating_add(1)),
+        Some(prev) => {
+            let ratio = sample_rate / prev;
+            // Guard against cross-device spend creating extreme single-interval distortion.
+            if prev_samples >= 2 && !(0.2..=4.0).contains(&ratio) {
+                return (Some(prev), prev_samples);
+            }
+            let alpha = if prev_samples < 3 { 0.45 } else { 0.25 };
+            let blended = (prev * (1.0 - alpha) + sample_rate * alpha)
+                .clamp(MIN_CALIB_PCT_PER_USD, MAX_CALIB_PCT_PER_USD);
+            (Some(blended), prev_samples.saturating_add(1))
+        }
+    }
+}
+
+fn try_cold_start_rate(
+    b: &QuotaBucket,
+    now: DateTime<Utc>,
+    burn_ctx: Option<&QuotaBurnContext>,
+) -> Option<f64> {
+    let ctx = burn_ctx?;
+    if valid_quota_reset_time(b).is_none() {
+        return None;
+    }
+    let rem_secs = b.live_remaining_secs(now, now);
+    // Only cold-start from short windows (5h / 24h) where local transcripts cover the full window.
+    if b.inferred_window_secs(rem_secs) > 86_400 {
+        return None;
+    }
+    let used_pct = b.used_pct()?;
+    if used_pct < 3.0 {
+        return None;
+    }
+    let win_units = ctx.window_burn(&b.id)?;
+    if !win_units.is_finite() || win_units < 0.5 {
+        return None;
+    }
+    let rate = used_pct / win_units;
+    (MIN_CALIB_PCT_PER_USD..=MAX_CALIB_PCT_PER_USD)
+        .contains(&rate)
+        .then_some(rate)
+}
+
+/// Merges account-shared quota buckets from an on-disk `existing` snapshot into `incoming`
+/// (anti-rollback across concurrent sessions) while preserving true official observation anchors
+/// and online-calibrating each bucket's `pct_per_usd` slope from local Antigravity burn units.
+///
+/// Session-local fields (`model_display`, `agent_state`, `context_used_pct`, `official_cost_usd`)
+/// always come from `incoming`.
+pub fn merge_statusline_quota_with_burn(
+    incoming: &StatuslineSnapshot,
+    existing: Option<&StatuslineSnapshot>,
+    burn_ctx: Option<&QuotaBurnContext>,
+) -> StatuslineSnapshot {
+    let mut merged = incoming.clone();
+    let now = incoming.captured_at_utc;
+
+    let plan_compatible = existing.is_some_and(|ex| {
+        incoming.plan_tier.is_empty()
+            || ex.plan_tier.is_empty()
+            || incoming.plan_tier.eq_ignore_ascii_case(&ex.plan_tier)
+    });
+    let compat_existing = existing.filter(|_| plan_compatible);
+    let existing_fresh = compat_existing
+        .is_some_and(|ex| (now - ex.captured_at_utc).num_seconds() <= STATUSLINE_STALE_SECS);
+
+    // If the incoming session has not received quota buckets yet (e.g., startup redraw),
+    // inherit non-expired buckets from `existing` while keeping `existing.captured_at_utc`.
+    if merged.buckets.is_empty() {
+        if let Some(ex) = compat_existing.filter(|_| existing_fresh) {
+            if !ex.buckets.is_empty() {
+                let mut inherited = Vec::with_capacity(ex.buckets.len());
+                for eb in &ex.buckets {
+                    if let Some(rt) = valid_quota_reset_time(eb) {
+                        if rt <= now {
+                            continue;
+                        }
+                    }
+                    let mut b = eb.clone();
+                    if let Some(rem) = eb.live_remaining_secs(ex.captured_at_utc, now) {
+                        b.reset_in_seconds = Some(rem);
+                    }
+                    inherited.push(b);
+                }
+                if !inherited.is_empty() {
+                    merged.buckets = inherited;
+                    merged.captured_at_utc = ex.captured_at_utc;
+                }
+            }
+        }
+        return merged;
+    }
+
+    for ib in &mut merged.buckets {
+        if ib.disabled {
+            continue;
+        }
+        let fam = ib.family();
+        let eb_opt = compat_existing.and_then(|ex| {
+            ex.buckets
+                .iter()
+                .find(|b| !b.disabled && b.id.eq_ignore_ascii_case(&ib.id))
+                .map(|b| (ex, b))
+        });
+
+        let Some(ib_rem) = ib.remaining_fraction else {
+            continue;
+        };
+
+        let mut handled_with_eb = false;
+        if let Some((ex, eb)) = eb_opt {
+            // Always carry forward previously learned burn slope across idle gaps & window rollovers
+            // within the same plan tier.
+            if eb.pct_per_usd.is_some() {
+                ib.pct_per_usd = eb.pct_per_usd;
+                ib.calib_samples = eb.calib_samples;
+            }
+
+            if let Some(eb_rem) = eb.remaining_fraction {
+                let ib_reset = valid_quota_reset_time(ib);
+                let eb_reset = valid_quota_reset_time(eb);
+                let eb_expired = eb_reset.is_some_and(|t| t <= now);
+
+                if !eb_expired {
+                    let (same_window, adopt_eb) = match (ib_reset, eb_reset) {
+                        (Some(ir), Some(er)) => {
+                            let diff_secs = (er - ir).num_seconds();
+                            if diff_secs.abs() <= 180 {
+                                // Same active reset window: quota only decreases monotonically until reset.
+                                (true, existing_fresh && eb_rem < ib_rem - 0.0005)
+                            } else if existing_fresh
+                                && diff_secs > 180
+                                && ir <= now + chrono::Duration::seconds(60)
+                            {
+                                // `incoming` still holds an expired previous window while `existing` rotated into the new window.
+                                (false, true)
+                            } else {
+                                (false, false)
+                            }
+                        }
+                        (None, Some(_er)) => {
+                            // `incoming` still shows an untouched idle window (e.g. 1970-01-01 @ 100%)
+                            // while another session has already activated it with a future reset time.
+                            (false, existing_fresh && eb_rem < ib_rem - 0.0005)
+                        }
+                        (None, None) => {
+                            // Legacy/countdown-only payloads without explicit RFC3339 reset timestamps.
+                            if (now - ex.captured_at_utc).num_seconds() <= 300 {
+                                match (
+                                    ib.live_remaining_secs(now, now),
+                                    eb.live_remaining_secs(ex.captured_at_utc, now),
+                                ) {
+                                    (Some(ir_s), Some(er_s))
+                                        if er_s > 0 && (er_s - ir_s).abs() <= 180 =>
+                                    {
+                                        (true, existing_fresh && eb_rem < ib_rem - 0.0005)
+                                    }
+                                    _ => (false, false),
+                                }
+                            } else {
+                                (false, false)
+                            }
+                        }
+                        (Some(_), None) => (false, false),
+                    };
+
+                    if adopt_eb {
+                        ib.remaining_fraction = eb.remaining_fraction;
+                        ib.remaining_amount = eb.remaining_amount;
+                        ib.reset_time_utc = eb.reset_time_utc;
+                        ib.reset_in_seconds = eb.live_remaining_secs(ex.captured_at_utc, now);
+                        ib.observed_at_utc = eb.observed_at_utc.or(Some(ex.captured_at_utc));
+                        ib.anchor_day_key = eb.anchor_day_key.clone();
+                        ib.anchor_day_units = eb.anchor_day_units;
+                        handled_with_eb = true;
+                    } else if same_window && (ib_rem - eb_rem).abs() <= 0.0005 {
+                        // Official value did NOT change: keep the true observation anchor untouched
+                        // so redraws never hide quota staleness or reset local burn projection.
+                        ib.observed_at_utc = eb.observed_at_utc.or(Some(ex.captured_at_utc));
+                        ib.anchor_day_key = eb.anchor_day_key.clone();
+                        ib.anchor_day_units = eb.anchor_day_units;
+                        if ib.anchor_day_key.is_none() {
+                            if let Some(ctx) = burn_ctx {
+                                if fam != QuotaFamily::Other && !ctx.today_key.is_empty() {
+                                    ib.anchor_day_key = Some(ctx.today_key.clone());
+                                    ib.anchor_day_units = Some(ctx.today_burn.get(fam));
+                                }
+                            }
+                        }
+                        if ib.pct_per_usd.is_none() {
+                            ib.pct_per_usd = try_cold_start_rate(ib, now, burn_ctx);
+                        }
+                        handled_with_eb = true;
+                    } else if same_window && ib_rem < eb_rem - 0.0005 {
+                        // Official quota genuinely dropped within the same window:
+                        // online-calibrate `pct_per_usd` from the previous anchor, then advance anchor.
+                        let drop_pct = (eb_rem - ib_rem) * 100.0;
+                        if drop_pct >= 0.4 {
+                            if let (Some(ctx), Some(prev_day), Some(prev_units)) = (
+                                burn_ctx,
+                                eb.anchor_day_key.as_deref(),
+                                eb.anchor_day_units,
+                            ) {
+                                if let Some(cum) = ctx.query_since_day(prev_day, fam) {
+                                    let delta_units = (cum - prev_units).max(0.0);
+                                    if delta_units >= 0.15 {
+                                        let sample_rate = drop_pct / delta_units;
+                                        let (new_rate, new_samples) = refine_pct_per_usd(
+                                            ib.pct_per_usd,
+                                            ib.calib_samples,
+                                            sample_rate,
+                                        );
+                                        ib.pct_per_usd = new_rate;
+                                        ib.calib_samples = new_samples;
+                                    }
+                                }
+                            }
+                        }
+                        if ib.pct_per_usd.is_none() {
+                            ib.pct_per_usd = try_cold_start_rate(ib, now, burn_ctx);
+                        }
+                        ib.observed_at_utc = Some(now);
+                        if let Some(ctx) = burn_ctx {
+                            if fam != QuotaFamily::Other && !ctx.today_key.is_empty() {
+                                ib.anchor_day_key = Some(ctx.today_key.clone());
+                                ib.anchor_day_units = Some(ctx.today_burn.get(fam));
+                            }
+                        }
+                        handled_with_eb = true;
+                    }
+                }
+            }
+        }
+
+        if !handled_with_eb {
+            // First-seen bucket, window rollover, or expired disk state: seed a fresh anchor
+            // (preserving any carried-over `pct_per_usd`, or cold-starting from current short window).
+            if ib.observed_at_utc.is_none() {
+                ib.observed_at_utc = Some(now);
+            }
+            if let Some(ctx) = burn_ctx {
+                if fam != QuotaFamily::Other && !ctx.today_key.is_empty() {
+                    ib.anchor_day_key = Some(ctx.today_key.clone());
+                    ib.anchor_day_units = Some(ctx.today_burn.get(fam));
+                }
+            }
+            if ib.pct_per_usd.is_none() {
+                ib.pct_per_usd = try_cold_start_rate(ib, now, burn_ctx);
+            }
+        }
+    }
+
+    merged
+}
+
 /// Merges account-shared quota buckets from a recent on-disk `existing` snapshot into `incoming`
 /// so an idle `agy` session refreshing its status line never rolls back fresher quota consumed by
 /// another concurrent session (and immediately reflects that fresher quota in its own bar).
@@ -744,112 +1422,7 @@ pub fn merge_statusline_quota(
     incoming: &StatuslineSnapshot,
     existing: &StatuslineSnapshot,
 ) -> StatuslineSnapshot {
-    let mut merged = incoming.clone();
-    let now = incoming.captured_at_utc;
-
-    // Ignore stale cached snapshots or snapshots from a different plan/account tier.
-    if (now - existing.captured_at_utc).num_seconds() > STATUSLINE_STALE_SECS {
-        return merged;
-    }
-    if !incoming.plan_tier.is_empty()
-        && !existing.plan_tier.is_empty()
-        && !incoming.plan_tier.eq_ignore_ascii_case(&existing.plan_tier)
-    {
-        return merged;
-    }
-
-    // If the incoming session has not received quota buckets yet (e.g., startup redraw),
-    // inherit non-expired buckets from `existing` while keeping `existing.captured_at_utc`.
-    if merged.buckets.is_empty() && !existing.buckets.is_empty() {
-        let mut inherited = Vec::with_capacity(existing.buckets.len());
-        for eb in &existing.buckets {
-            if let Some(rt) = valid_quota_reset_time(eb) {
-                if rt <= now {
-                    continue;
-                }
-            }
-            let mut b = eb.clone();
-            if let Some(rem) = eb.live_remaining_secs(existing.captured_at_utc, now) {
-                b.reset_in_seconds = Some(rem);
-            }
-            inherited.push(b);
-        }
-        if !inherited.is_empty() {
-            merged.buckets = inherited;
-            merged.captured_at_utc = existing.captured_at_utc;
-        }
-        return merged;
-    }
-
-    for ib in &mut merged.buckets {
-        if ib.disabled {
-            continue;
-        }
-        let Some(eb) = existing
-            .buckets
-            .iter()
-            .find(|b| !b.disabled && b.id.eq_ignore_ascii_case(&ib.id))
-        else {
-            continue;
-        };
-        let (Some(ib_rem), Some(eb_rem)) = (ib.remaining_fraction, eb.remaining_fraction) else {
-            continue;
-        };
-
-        let ib_reset = valid_quota_reset_time(ib);
-        let eb_reset = valid_quota_reset_time(eb);
-
-        // Never adopt an already-expired window from disk.
-        if eb_reset.is_some_and(|t| t <= now) {
-            continue;
-        }
-
-        let adopt_eb = match (ib_reset, eb_reset) {
-            (Some(ir), Some(er)) => {
-                let diff_secs = (er - ir).num_seconds();
-                if diff_secs.abs() <= 180 {
-                    // Same active reset window: quota only decreases monotonically until reset.
-                    eb_rem < ib_rem - 0.0005
-                } else if diff_secs > 180 && ir <= now + chrono::Duration::seconds(60) {
-                    // `incoming` still holds an expired previous window while `existing` rotated into the new window.
-                    true
-                } else {
-                    false
-                }
-            }
-            (None, Some(_er)) => {
-                // `incoming` still shows an untouched idle window (e.g. 1970-01-01 @ 100%)
-                // while another session has already activated it with a future reset time.
-                eb_rem < ib_rem - 0.0005
-            }
-            (None, None) => {
-                // Legacy/countdown-only payloads without explicit RFC3339 reset timestamps.
-                if (now - existing.captured_at_utc).num_seconds() <= 300 {
-                    match (
-                        ib.live_remaining_secs(now, now),
-                        eb.live_remaining_secs(existing.captured_at_utc, now),
-                    ) {
-                        (Some(ir_s), Some(er_s)) if er_s > 0 && (er_s - ir_s).abs() <= 180 => {
-                            eb_rem < ib_rem - 0.0005
-                        }
-                        _ => false,
-                    }
-                } else {
-                    false
-                }
-            }
-            (Some(_), None) => false,
-        };
-
-        if adopt_eb {
-            ib.remaining_fraction = eb.remaining_fraction;
-            ib.remaining_amount = eb.remaining_amount;
-            ib.reset_time_utc = eb.reset_time_utc;
-            ib.reset_in_seconds = eb.live_remaining_secs(existing.captured_at_utc, now);
-        }
-    }
-
-    merged
+    merge_statusline_quota_with_burn(incoming, Some(existing), None)
 }
 
 pub struct StatuslineReader {
@@ -1034,7 +1607,7 @@ pub fn evaluate_alerts(
                 if b.disabled {
                     continue;
                 }
-                let Some(rem_pct) = b.remaining_pct() else { continue };
+                let Some(rem_pct) = b.effective_remaining_pct() else { continue };
                 let sev = cfg.classify_quota_remaining(rem_pct);
                 if sev != AlertSeverity::Normal {
                     let reset_key = b
@@ -1045,6 +1618,18 @@ pub fn evaluate_alerts(
                         .live_remaining_secs(sl.captured_at_utc, now_utc)
                         .map(fmt_countdown)
                         .unwrap_or_else(|| "-".into());
+                    let message = if b.is_projected() {
+                        let off_pct = b.remaining_pct().unwrap_or(rem_pct);
+                        format!(
+                            "{} 推演剩 {:.0}%（官方锚点 {:.0}%）· 重置倒计时 {}",
+                            b.label, rem_pct, off_pct, rem_t
+                        )
+                    } else {
+                        format!(
+                            "{} 剩余 {:.0}% · 重置倒计时 {}",
+                            b.label, rem_pct, rem_t
+                        )
+                    };
                     events.push(AlertEvent {
                         dedup_key: format!("quota:{}:{}:{:?}", b.id, reset_key, sev),
                         severity: sev,
@@ -1053,10 +1638,7 @@ pub fn evaluate_alerts(
                         } else {
                             format!("AGY {} 额度偏低", b.label)
                         },
-                        message: format!(
-                            "{} 剩余 {:.0}% · 重置倒计时 {}",
-                            b.label, rem_pct, rem_t
-                        ),
+                        message,
                     });
                 }
             }
@@ -1960,6 +2542,13 @@ mod tests {
             reset_time_utc: reset,
             reset_in_seconds: reset.map(|r| (r - now).num_seconds().max(0)),
             disabled: false,
+            observed_at_utc: None,
+            anchor_day_key: None,
+            anchor_day_units: None,
+            pct_per_usd: None,
+            calib_samples: 0,
+            projected_remaining_fraction: None,
+            delta_units_since_anchor: 0.0,
         };
 
         // 1) Same active window: idle session A (74%) must adopt active session B's fresher 60%,
@@ -2034,5 +2623,232 @@ mod tests {
         let inherited = merge_statusline_quota(&startup_empty, &existing_b);
         assert_eq!(inherited.buckets.len(), 2);
         assert_eq!(inherited.captured_at_utc, existing_b.captured_at_utc);
+    }
+
+    #[test]
+    fn test_anchor_preservation_online_calibration_projection_and_persistence() {
+        let t0 = DateTime::parse_from_rfc3339("2026-12-01T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let reset_cur = t0 + chrono::Duration::hours(3);
+        let reset_next = t0 + chrono::Duration::hours(8);
+
+        let make_snap = |ts: DateTime<Utc>, rem: f64, reset: DateTime<Utc>, plan: &str| StatuslineSnapshot {
+            captured_at_utc: ts,
+            plan_tier: plan.to_string(),
+            model_display: "Gemini 4 Neon (XHigh)".to_string(),
+            agent_state: "working".to_string(),
+            context_used_pct: Some(25.0),
+            context_window_size: Some(1_048_576),
+            official_cost_usd: None,
+            buckets: vec![QuotaBucket {
+                id: "gemini-5h".to_string(),
+                label: friendly_bucket_label("gemini-5h"),
+                remaining_fraction: Some(rem),
+                remaining_amount: None,
+                reset_time_utc: Some(reset),
+                reset_in_seconds: Some((reset - ts).num_seconds().max(0)),
+                disabled: false,
+                observed_at_utc: None,
+                anchor_day_key: None,
+                anchor_day_units: None,
+                pct_per_usd: None,
+                calib_samples: 0,
+                projected_remaining_fraction: None,
+                delta_units_since_anchor: 0.0,
+            }],
+        };
+
+        // 1) First observation cold-starts pct_per_usd = 40% / $10.0 = 4.0%/$, anchors at today_burn = $20.0.
+        let burn_t0 = QuotaBurnContext {
+            today_key: "2026-12-01".into(),
+            today_burn: QuotaFamilyBurn {
+                gemini: 20.0,
+                third_party: 0.0,
+                argon: 0.0,
+            },
+            since_day_burn: Vec::new(),
+            window_burn_by_bucket: vec![("gemini-5h".into(), 10.0)],
+        };
+        let s0 = merge_statusline_quota_with_burn(
+            &make_snap(t0, 0.60, reset_cur, "Google AI Pro"),
+            None,
+            Some(&burn_t0),
+        );
+        assert_eq!(s0.buckets[0].observed_at_utc, Some(t0));
+        assert_eq!(s0.buckets[0].anchor_day_key.as_deref(), Some("2026-12-01"));
+        assert!((s0.buckets[0].anchor_day_units.unwrap() - 20.0).abs() < 1e-6);
+        assert!((s0.buckets[0].pct_per_usd.unwrap() - 4.0).abs() < 1e-6);
+
+        // 2) 5 minutes later, agy redraws with FROZEN official 60% while swarm burned +$2.50 -> projects ~50%!
+        let t1 = t0 + chrono::Duration::minutes(5);
+        let burn_t1 = QuotaBurnContext {
+            today_key: "2026-12-01".into(),
+            today_burn: QuotaFamilyBurn {
+                gemini: 22.5,
+                third_party: 0.0,
+                argon: 0.0,
+            },
+            since_day_burn: Vec::new(),
+            window_burn_by_bucket: Vec::new(),
+        };
+        let mut s1 = merge_statusline_quota_with_burn(
+            &make_snap(t1, 0.60, reset_cur, "Google AI Pro"),
+            Some(&s0),
+            Some(&burn_t1),
+        );
+        // True anchor must NOT be overwritten by a no-op redraw!
+        assert_eq!(s1.buckets[0].observed_at_utc, Some(t0));
+        assert!((s1.buckets[0].anchor_day_units.unwrap() - 20.0).abs() < 1e-6);
+        s1.apply_local_projection(|day, fam| burn_t1.query_since_day(day, fam), t1);
+        assert!(s1.buckets[0].is_projected());
+        assert_eq!(s1.provenance(t1), QuotaProvenance::OfficialProjected);
+        assert!((s1.buckets[0].remaining_pct().unwrap() - 60.0).abs() < 1e-6);
+        assert!((s1.buckets[0].effective_remaining_pct().unwrap() - 50.0).abs() < 0.05);
+
+        // Persist and reload: official value stays clean (60%), anchor/calibration round-trips intact.
+        let tmp_state = std::env::temp_dir().join(format!("gauge_quota_anchor_rt_{}.json", std::process::id()));
+        save_statusline_state(&tmp_state, &s1).unwrap();
+        let reloaded = load_statusline_state(&tmp_state).expect("reload state");
+        let _ = fs::remove_file(&tmp_state);
+        assert!((reloaded.buckets[0].remaining_pct().unwrap() - 60.0).abs() < 1e-4);
+        assert!(!reloaded.buckets[0].is_projected());
+        assert_eq!(reloaded.buckets[0].observed_at_utc, Some(t0));
+        assert_eq!(reloaded.buckets[0].anchor_day_key.as_deref(), Some("2026-12-01"));
+        assert!((reloaded.buckets[0].anchor_day_units.unwrap() - 20.0).abs() < 1e-4);
+        assert!((reloaded.buckets[0].pct_per_usd.unwrap() - 4.0).abs() < 1e-4);
+
+        // 3) Official quota genuinely drops 60% -> 48% (-12%) over $2.50 -> EMA refines slope & advances anchor.
+        let t2 = t0 + chrono::Duration::minutes(7);
+        let mut s2 = merge_statusline_quota_with_burn(
+            &make_snap(t2, 0.48, reset_cur, "Google AI Pro"),
+            Some(&reloaded),
+            Some(&burn_t1),
+        );
+        assert_eq!(s2.buckets[0].observed_at_utc, Some(t2));
+        assert!((s2.buckets[0].anchor_day_units.unwrap() - 22.5).abs() < 1e-6);
+        assert_eq!(s2.buckets[0].calib_samples, 1);
+        // 4.0 * 0.55 + (12.0/2.5=4.8) * 0.45 = 4.36
+        assert!((s2.buckets[0].pct_per_usd.unwrap() - 4.36).abs() < 1e-4);
+        s2.apply_local_projection(|day, fam| burn_t1.query_since_day(day, fam), t2);
+        assert!(!s2.buckets[0].is_projected());
+        assert_eq!(s2.provenance(t2), QuotaProvenance::OfficialLive);
+
+        // 4) Cross-midnight projection: anchor on 2026-12-01 (22.5), on 2026-12-02 cumulative since 12-01 is 24.5 (+2.0).
+        let t3 = t2 + chrono::Duration::minutes(20);
+        let burn_midnight = QuotaBurnContext {
+            today_key: "2026-12-02".into(),
+            today_burn: QuotaFamilyBurn {
+                gemini: 1.5,
+                third_party: 0.0,
+                argon: 0.0,
+            },
+            since_day_burn: vec![(
+                "2026-12-01".into(),
+                QuotaFamilyBurn {
+                    gemini: 24.5,
+                    third_party: 0.0,
+                    argon: 0.0,
+                },
+            )],
+            window_burn_by_bucket: Vec::new(),
+        };
+        let mut s3 = merge_statusline_quota_with_burn(
+            &make_snap(t3, 0.48, reset_cur, "Google AI Pro"),
+            Some(&s2),
+            Some(&burn_midnight),
+        );
+        s3.apply_local_projection(|day, fam| burn_midnight.query_since_day(day, fam), t3);
+        // 48.0 - 2.0 * 4.36 = 39.28%
+        assert!(s3.buckets[0].is_projected());
+        assert!((s3.buckets[0].effective_remaining_pct().unwrap() - 39.28).abs() < 0.05);
+
+        // 5) Window rollover preserves learned pct_per_usd for same plan, plan switch resets it.
+        let t4 = reset_cur + chrono::Duration::minutes(5);
+        let rolled = merge_statusline_quota_with_burn(
+            &make_snap(t4, 1.0, reset_next, "Google AI Pro"),
+            Some(&s2),
+            Some(&burn_midnight),
+        );
+        assert!((rolled.buckets[0].pct_per_usd.unwrap() - 4.36).abs() < 1e-4);
+        assert_eq!(rolled.buckets[0].calib_samples, 1);
+
+        let switched_plan = merge_statusline_quota_with_burn(
+            &make_snap(t4, 1.0, reset_next, "Google AI Ultra"),
+            Some(&s2),
+            Some(&burn_midnight),
+        );
+        assert!(switched_plan.buckets[0].pct_per_usd.is_none());
+    }
+
+    #[test]
+    fn test_primary_bucket_selection_and_projected_alerts() {
+        let now = DateTime::parse_from_rfc3339("2026-12-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let snap = StatuslineSnapshot {
+            captured_at_utc: now,
+            plan_tier: "Google AI Pro".into(),
+            model_display: "Gemini 4 Neon (XHigh)".into(),
+            agent_state: "working".into(),
+            context_used_pct: Some(20.0),
+            context_window_size: Some(1_048_576),
+            official_cost_usd: None,
+            buckets: vec![
+                QuotaBucket {
+                    id: "3p-weekly".into(),
+                    label: friendly_bucket_label("3p-weekly"),
+                    remaining_fraction: Some(0.0),
+                    remaining_amount: None,
+                    reset_time_utc: Some(now + chrono::Duration::days(3)),
+                    reset_in_seconds: Some(3 * 86_400),
+                    disabled: false,
+                    observed_at_utc: Some(now - chrono::Duration::hours(2)),
+                    anchor_day_key: None,
+                    anchor_day_units: None,
+                    pct_per_usd: None,
+                    calib_samples: 0,
+                    projected_remaining_fraction: None,
+                    delta_units_since_anchor: 0.0,
+                },
+                QuotaBucket {
+                    id: "gemini-5h".into(),
+                    label: friendly_bucket_label("gemini-5h"),
+                    remaining_fraction: Some(0.28),
+                    remaining_amount: None,
+                    reset_time_utc: Some(now + chrono::Duration::hours(3)),
+                    reset_in_seconds: Some(3 * 3600),
+                    disabled: false,
+                    observed_at_utc: Some(now - chrono::Duration::minutes(6)),
+                    anchor_day_key: Some("2026-12-01".into()),
+                    anchor_day_units: Some(10.0),
+                    pct_per_usd: Some(4.0),
+                    calib_samples: 2,
+                    projected_remaining_fraction: Some(0.18),
+                    delta_units_since_anchor: 2.5,
+                },
+            ],
+        };
+
+        // Active Gemini model must pick `gemini-5h` (not exhausted `3p-weekly`)!
+        assert_eq!(snap.buckets[0].label, "3P 7d");
+        let primary = snap.primary_bucket(Some("gemini-4-neon-xhigh")).unwrap();
+        assert_eq!(primary.id, "gemini-5h");
+        assert!((primary.effective_remaining_pct().unwrap() - 18.0).abs() < 1e-6);
+
+        let ordered = snap.prioritized_active_buckets(Some("gemini-4-neon-xhigh"));
+        assert_eq!(ordered[0].id, "gemini-5h");
+        assert_eq!(ordered[1].id, "3p-weekly");
+
+        // Projected drop from 28% -> 18% triggers Warn alert with honest projection wording.
+        let cfg = BudgetConfig::default(); // quota_warn = 20%, quota_crit = 10%
+        let alerts = evaluate_alerts(&cfg, "2026-12-01", 0.0, "2026-W49", 0.0, Some(&snap), now);
+        let g_alert = alerts
+            .iter()
+            .find(|a| a.dedup_key.starts_with("quota:gemini-5h:"))
+            .expect("projected gemini-5h warn alert");
+        assert_eq!(g_alert.severity, AlertSeverity::Warn);
+        assert!(g_alert.message.contains("推演剩 18%"));
+        assert!(g_alert.message.contains("官方锚点 28%"));
     }
 }

@@ -5045,6 +5045,7 @@ impl DashboardView {
         match self.overview_top {
             OverviewTopMode::QuotaPace => {
                 let now_utc = Utc::now();
+                let model_hint = snapshot.active_antigravity_model_hint();
                 let prov = snapshot
                     .statusline
                     .as_ref()
@@ -5052,6 +5053,7 @@ impl DashboardView {
                     .unwrap_or(QuotaProvenance::LocalEstimate);
                 let prov_col = match prov {
                     QuotaProvenance::OfficialLive => theme.sage,
+                    QuotaProvenance::OfficialProjected => theme.accent,
                     QuotaProvenance::OfficialStale => theme.warn,
                     QuotaProvenance::LocalEstimate => theme.muted,
                 };
@@ -5098,14 +5100,13 @@ impl DashboardView {
                 if has_official {
                     if let Some(sl) = snapshot.statusline.as_ref() {
                         let show_buckets: Vec<_> = sl
-                            .buckets
-                            .iter()
-                            .filter(|b| !b.disabled && b.remaining_pct().is_some())
+                            .prioritized_active_buckets(model_hint)
+                            .into_iter()
                             .take(2)
                             .collect();
-                        for b in show_buckets {
-                            let rem_pct = b.remaining_pct().unwrap_or(0.0);
-                            let used_pct = b.used_pct().unwrap_or(0.0);
+                        for b in &show_buckets {
+                            let rem_pct = b.effective_remaining_pct().unwrap_or(0.0);
+                            let used_pct = b.effective_used_pct().unwrap_or(0.0);
                             let time_pct = b.time_elapsed_pct(sl.captured_at_utc, now_utc).map(|v| v as f32);
                             let rem_str = b
                                 .live_remaining_secs(sl.captured_at_utc, now_utc)
@@ -5117,12 +5118,18 @@ impl DashboardView {
                                 AlertSeverity::Warn => theme.warn,
                                 AlertSeverity::Normal => theme.sage,
                             };
-                            draw_text(rt, &b.label, &fonts.mono_small, rect_f(inner_l, cy, inner_w * 0.45, 14.0), theme.text);
+                            let rem_lbl = if b.is_projected() {
+                                let off_pct = b.remaining_pct().unwrap_or(rem_pct);
+                                format!("剩 ~{:.0}% (官{:.0}%) · {}后重置", rem_pct, off_pct, rem_str)
+                            } else {
+                                format!("剩 {:.0}% · {}后重置", rem_pct, rem_str)
+                            };
+                            draw_text(rt, &b.label, &fonts.mono_small, rect_f(inner_l, cy, inner_w * 0.40, 14.0), theme.text);
                             draw_text(
                                 rt,
-                                &format!("剩 {:.0}% · {}后重置", rem_pct, rem_str),
+                                &rem_lbl,
                                 &fonts.mono_small_right,
-                                rect_f(inner_l + inner_w * 0.42, cy, inner_w * 0.58, 14.0),
+                                rect_f(inner_l + inner_w * 0.36, cy, inner_w * 0.64, 14.0),
                                 bar_col,
                             );
                             draw_pace_bar(rt, theme, rect_f(inner_l, cy + 16.0, inner_w, 5.0), used_pct as f32, time_pct, bar_col);
@@ -5146,8 +5153,18 @@ impl DashboardView {
                             }
                             format!("全源预算 · {}", parts.join(" · "))
                         } else {
-                            let age = fmt_duration_short(sl.age_secs(now_utc).max(0) as u64);
-                            format!("Antigravity CLI /statusline 已同步 · {}前更新", age)
+                            let obs_age = fmt_duration_short(
+                                sl.effective_observed_age_secs(model_hint, now_utc).max(0) as u64,
+                            );
+                            let proj_delta = sl
+                                .primary_bucket(model_hint)
+                                .filter(|b| b.is_projected() && b.delta_units_since_anchor > 0.0)
+                                .map(|b| b.delta_units_since_anchor);
+                            if let Some(du) = proj_delta {
+                                format!("官方锚点 {}前 · 本机新增 ${:.1} 实时推演", obs_age, du)
+                            } else {
+                                format!("Antigravity CLI /statusline 已同步 · 锚点 {}前", obs_age)
+                            }
                         };
                         draw_text(rt, &foot, &fonts.ui_micro, rect_f(inner_l, (split_y - 17.0).max(cy), inner_w, 14.0), theme.sub);
                     }
@@ -7547,21 +7564,35 @@ impl DashboardView {
         draw_text(rt, "底栏风格", &fonts.ui_micro, style_lbl_r, theme.muted);
 
         let now_utc = Utc::now();
+        let model_hint = snapshot.active_antigravity_model_hint();
         let (dot_col, sl_summary) = match (&self.cli_statusline_status, snapshot.statusline.as_ref()) {
             (CliStatuslineStatus::ManagedCurrent { .. }, Some(sl)) => {
                 let prov = sl.provenance(now_utc);
-                let age = fmt_duration_short(sl.age_secs(now_utc).max(0) as u64);
+                let age = fmt_duration_short(
+                    sl.effective_observed_age_secs(model_hint, now_utc).max(0) as u64,
+                );
                 let b_txt: Vec<String> = sl
-                    .buckets
-                    .iter()
-                    .filter(|b| !b.disabled)
+                    .prioritized_active_buckets(model_hint)
+                    .into_iter()
                     .take(2)
-                    .filter_map(|b| b.remaining_pct().map(|p| format!("{} {:.0}%", b.label, p)))
+                    .filter_map(|b| {
+                        let p = b.effective_remaining_pct()?;
+                        if b.is_projected() {
+                            Some(format!("{} ~{:.0}%", b.label, p))
+                        } else {
+                            Some(format!("{} {:.0}%", b.label, p))
+                        }
+                    })
                     .collect();
+                let col = match prov {
+                    QuotaProvenance::OfficialProjected => theme.accent,
+                    QuotaProvenance::OfficialStale => theme.warn,
+                    _ => theme.sage,
+                };
                 (
-                    theme.sage,
+                    col,
                     format!(
-                        "agy /statusline 已接入 · {}（{}前）{}",
+                        "agy /statusline 已接入 · {}（锚点 {}前）{}",
                         prov.label_cn(),
                         age,
                         if b_txt.is_empty() {
@@ -7706,28 +7737,40 @@ impl DashboardView {
         // 1) Official /statusline quota buckets (when bridged)
         if let Some(sl) = snapshot.statusline.as_ref() {
             let prov = sl.provenance(now_utc);
-            for b in sl.buckets.iter().filter(|b| !b.disabled) {
-                let rem_s = b
-                    .remaining_pct()
-                    .map(|p| format!("剩 {:.0}%", p))
-                    .unwrap_or_else(|| "-".into());
-                let used_s = b
-                    .used_pct()
-                    .map(|p| format!("已用 {:.0}%", p))
-                    .unwrap_or_else(|| "-".into());
+            for b in sl.prioritized_active_buckets(model_hint) {
+                let rem_s = match (b.effective_remaining_pct(), b.remaining_pct(), b.is_projected()) {
+                    (Some(eff), Some(off), true) => format!("~{:.0}% (官{:.0}%)", eff, off),
+                    (Some(eff), _, _) => format!("剩 {:.0}%", eff),
+                    _ => "-".into(),
+                };
+                let used_s = match (b.effective_used_pct(), b.is_projected()) {
+                    (Some(p), true) => format!("已用 ~{:.0}%", p),
+                    (Some(p), false) => format!("已用 {:.0}%", p),
+                    _ => "-".into(),
+                };
                 let reset_s = b
                     .live_remaining_secs(sl.captured_at_utc, now_utc)
                     .map(|s| format!("{}后重置", fmt_countdown(s)))
                     .unwrap_or_else(|| "-".into());
-                let st_s = match b.remaining_pct().map(|p| snapshot.budget.classify_quota_remaining(p)) {
+                let st_s = match b
+                    .effective_remaining_pct()
+                    .map(|p| snapshot.budget.classify_quota_remaining(p))
+                {
                     Some(AlertSeverity::Critical) => "临界",
                     Some(AlertSeverity::Warn) => "预警",
                     Some(AlertSeverity::Normal) => "正常",
                     None => "-",
                 };
+                let row_prov = if b.is_projected() {
+                    QuotaProvenance::OfficialProjected.label_cn()
+                } else if prov == QuotaProvenance::OfficialProjected {
+                    QuotaProvenance::OfficialLive.label_cn()
+                } else {
+                    prov.label_cn()
+                };
                 rows.push(vec![
                     b.label.clone(),
-                    prov.label_cn().to_string(),
+                    row_prov.to_string(),
                     rem_s,
                     used_s,
                     reset_s,
@@ -7835,25 +7878,23 @@ impl DashboardView {
             94.0
         };
         let sl = snapshot.statusline.as_ref();
+        let model_hint = snapshot.active_antigravity_model_hint();
         let ctx_pct = sl.and_then(|s| s.context_used_pct).unwrap_or(36.0).clamp(0.0, 100.0);
-        let (quota_tag, quota_rem) = sl
-            .and_then(|s| {
-                let model_low = s.model_display.to_ascii_lowercase();
-                let active: Vec<_> = s.buckets.iter().filter(|b| !b.disabled && b.remaining_pct().is_some()).collect();
-                let picked = active
-                    .iter()
-                    .copied()
-                    .find(|b| {
-                        let bid = b.id.to_ascii_lowercase();
-                        (model_low.contains("claude") && (bid.contains("claude") || bid.contains("3p")))
-                            || (model_low.contains("gemini") && bid.contains("gemini"))
-                            || (model_low.contains("argon") && bid.contains("argon"))
-                    })
-                    .or_else(|| active.first().copied())?;
-                let tag = preview_compact_bucket_tag(&picked.id, &picked.label);
-                Some((tag, picked.remaining_pct()?.clamp(0.0, 100.0)))
+        let (quota_tag, quota_rem, quota_proj) = sl
+            .and_then(|s| s.primary_bucket(model_hint))
+            .and_then(|picked| {
+                let mut tag = picked.compact_tag();
+                if tag == "Q" && !picked.label.trim().is_empty() {
+                    tag = picked.label.trim().chars().take(4).collect();
+                }
+                Some((
+                    tag,
+                    picked.effective_remaining_pct()?.clamp(0.0, 100.0),
+                    picked.is_projected(),
+                ))
             })
-            .unwrap_or_else(|| ("G5h".to_string(), 74.0));
+            .unwrap_or_else(|| ("G5h".to_string(), 74.0, false));
+        let quota_prefix = if quota_proj { "~" } else { "" };
         let usd_val = if today_c.calls > 0 && today_c.cost.total_usd() > 0.004 {
             today_c.cost.total_usd()
         } else {
@@ -7968,7 +8009,7 @@ impl DashboardView {
                 } else {
                     crate::d2d::rgb(24, 98, 68)
                 };
-                let q_lbl = format!("{} {:.0}%", quota_tag, quota_rem);
+                let q_lbl = format!("{} {}{:.0}%", quota_tag, quota_prefix, quota_rem);
                 let q_w = (factories.measure_text_width_uncached(&q_lbl, &fonts.mono_small_center) + 14.0).max(58.0);
                 parts.push(PreviewPart::PropPill {
                     label: q_lbl,
@@ -8007,7 +8048,7 @@ impl DashboardView {
                 } else {
                     col_good
                 };
-                let q_pct_txt = format!("{:.0}%", quota_rem);
+                let q_pct_txt = format!("{}{:.0}%", quota_prefix, quota_rem);
                 parts.push(PreviewPart::MiniBar {
                     lbl_w: m_w(&quota_tag),
                     label: quota_tag.clone(),
@@ -8044,7 +8085,7 @@ impl DashboardView {
                 } else {
                     col_good
                 };
-                let q_txt = format!("{}{:.0}%", quota_tag, quota_rem);
+                let q_txt = format!("{}{}{:.0}%", quota_tag, quota_prefix, quota_rem);
                 parts.push(PreviewPart::Text {
                     w: m_w(&q_txt),
                     text: q_txt,
@@ -10052,40 +10093,6 @@ impl DashboardView {
             mouse_dip,
             scrollbar_dragging,
         );
-    }
-}
-
-fn preview_compact_bucket_tag(id: &str, label: &str) -> String {
-    let low = id.to_ascii_lowercase();
-    let prov = if low.contains("argon") {
-        "A"
-    } else if low.contains("claude") || low.contains("anthropic") {
-        "C"
-    } else if low.contains("3p") || low.contains("third") {
-        "3p"
-    } else if low.contains("gpt") || low.contains("openai") {
-        "O"
-    } else if low.contains("gemini") {
-        "G"
-    } else {
-        "Q"
-    };
-    let span = if low.contains("5h") || low.contains("5-hour") || low.contains("session") {
-        "5h"
-    } else if low.contains("week") || low.contains("7d") || low.contains("7-day") {
-        "7d"
-    } else if low.contains("day") || low.contains("daily") || low.contains("24h") {
-        "1d"
-    } else if low.contains("month") || low.contains("30d") {
-        "30d"
-    } else {
-        ""
-    };
-    let tag = format!("{prov}{span}");
-    if tag == "Q" && !label.trim().is_empty() {
-        label.trim().chars().take(4).collect()
-    } else {
-        tag
     }
 }
 

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::archive::{ArchivedSession, UsageArchive};
 use crate::pricing::{CostBreakdown, ModelRate, PricingCatalog, PricingTableRow};
-use crate::quota::{BudgetConfig, BudgetStore, StatuslineReader, StatuslineSnapshot};
+use crate::quota::{BudgetConfig, BudgetStore, QuotaFamily, StatuslineReader, StatuslineSnapshot};
 use crate::session_meta::{SessionMetaStore, SessionUserMeta};
 use crate::sources::{
     build_adapter, default_antigravity_cli_dir, discover_antigravity_sources,
@@ -25,7 +25,8 @@ use crate::sources::{
 };
 
 pub use crate::sources::antigravity::{
-    parse_pbtxt_title, scan_antigravity_statusline_metrics, scan_antigravity_today_totals,
+    parse_pbtxt_title, scan_antigravity_statusline_metrics,
+    scan_antigravity_statusline_metrics_for_quota, scan_antigravity_today_totals,
     SessionLiveMetrics, StatuslineLocalMetrics,
 };
 pub use crate::sources::{
@@ -1410,6 +1411,55 @@ impl ScanSnapshot {
                 .iter()
                 .any(|(k, _)| k.agent_family() != AgentFamily::Antigravity)
     }
+
+    /// Returns the most relevant active Antigravity model name for quota-bucket selection:
+    /// prefers the freshest active local Antigravity session if it has newer activity than the
+    /// statusline snapshot (e.g. swarm workers running while coordinator sleeps), otherwise falls
+    /// back cleanly to `statusline.model_display`.
+    pub fn active_antigravity_model_hint(&self) -> Option<&str> {
+        let sl_captured = self.statusline.as_ref().map(|s| s.captured_at_utc);
+        let sl_has_model = self
+            .statusline
+            .as_ref()
+            .is_some_and(|s| QuotaFamily::from_model_name(&s.model_display) != QuotaFamily::Other);
+
+        let mut best: Option<(bool, DateTime<Utc>, &str)> = None;
+        for s in &self.sessions {
+            if s.source.agent_family() != AgentFamily::Antigravity {
+                continue;
+            }
+            let model = s
+                .turns
+                .last()
+                .map(|t| t.model_str())
+                .filter(|m| QuotaFamily::from_model_name(m) != QuotaFamily::Other)
+                .unwrap_or_else(|| s.primary_model());
+            if QuotaFamily::from_model_name(model) == QuotaFamily::Other {
+                continue;
+            }
+            let ts = s
+                .last_time
+                .map(|t| t.with_timezone(&Utc))
+                .or(s.last_file_mtime_utc);
+            let Some(ts_utc) = ts else { continue };
+            let key = (s.is_running_hint, ts_utc);
+            if best.is_none_or(|(br, bt, _)| key > (br, bt)) {
+                best = Some((s.is_running_hint, ts_utc, model));
+            }
+        }
+        if let Some((running, ts_utc, model)) = best {
+            if !sl_has_model
+                || running
+                || sl_captured.is_none_or(|cap| ts_utc > cap)
+            {
+                return Some(model);
+            }
+        }
+        self.statusline
+            .as_ref()
+            .map(|s| s.model_display.as_str())
+            .filter(|m| !m.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1498,6 +1548,7 @@ pub struct IncrementalScanner {
     adapters: Vec<Box<dyn SourceAdapter>>,
     adapter_caches: Vec<AdapterScanCache>,
     pricing: PricingCatalog,
+    builtin_pricing: PricingCatalog,
     pricing_gen: u64,
     pricing_dirty: bool,
     statusline: StatuslineReader,
@@ -1574,6 +1625,7 @@ impl IncrementalScanner {
             adapters,
             adapter_caches,
             pricing: PricingCatalog::new(pricing_override),
+            builtin_pricing: PricingCatalog::new(None),
             pricing_gen: 1,
             pricing_dirty: false,
             statusline: StatuslineReader::new(statusline_path),
@@ -1918,7 +1970,7 @@ impl IncrementalScanner {
 
         current.statusline_changed = statusline_changed;
         if statusline_changed {
-            current.statusline = self.statusline.snapshot().cloned();
+            current.statusline = self.build_projected_statusline(scan_now_utc);
         }
         current.budget_changed = budget_changed;
         if budget_changed {
@@ -2015,7 +2067,7 @@ impl IncrementalScanner {
 
         current.statusline_changed = statusline_changed;
         if statusline_changed {
-            current.statusline = self.statusline.snapshot().cloned();
+            current.statusline = self.build_projected_statusline(scan_now_utc);
         }
         current.budget_changed = budget_changed;
         if budget_changed {
@@ -2789,6 +2841,92 @@ impl IncrementalScanner {
         true
     }
 
+    /// Computes cumulative local Antigravity canonical burn units (builtin rates, ignoring user
+    /// `pricing.json` overrides) for `fam` across all local calendar dates `d >= anchor_day_key`.
+    /// Works in O(recent sessions) with zero extra RAM in both `summary_only` pill mode and full mode.
+    fn compute_antigravity_family_burn_from_date(
+        &self,
+        anchor_day_key: &str,
+        fam: QuotaFamily,
+    ) -> Option<f64> {
+        if fam == QuotaFamily::Other {
+            return None;
+        }
+        let anchor_day = NaiveDate::parse_from_str(anchor_day_key, "%Y-%m-%d").ok()?;
+        let cutoff_day = anchor_day.pred_opt().unwrap_or(anchor_day);
+        let mut tz_cache: Option<LocalTzCache> = None;
+        let mut total = 0.0_f64;
+
+        for (idx, sess_arc) in self.last_full_sessions.iter().enumerate() {
+            let s = sess_arc.as_ref();
+            if s.source.agent_family() != AgentFamily::Antigravity {
+                continue;
+            }
+            if s.last_time.is_some_and(|dt| dt.date_naive() < cutoff_day) {
+                continue;
+            }
+            if let Some(sum) = self
+                .last_full_summaries
+                .get(idx)
+                .and_then(|opt| opt.as_deref())
+            {
+                for b in sum.buckets.iter() {
+                    if !b.local_date.is_some_and(|d| d >= anchor_day) {
+                        continue;
+                    }
+                    let b_fam = {
+                        let f = QuotaFamily::from_model_name(&b.price_model);
+                        if f != QuotaFamily::Other {
+                            f
+                        } else {
+                            QuotaFamily::from_model_name(&b.model)
+                        }
+                    };
+                    if b_fam == fam {
+                        total += b.price(&self.builtin_pricing).total_usd();
+                    }
+                }
+                continue;
+            }
+
+            let fallback_model = dominant_real_model(&s.turns);
+            let mut last_real_model: Option<StrId> = None;
+            let tz = tz_cache.get_or_insert_with(LocalTzCache::new);
+            for t in s.turns.iter() {
+                let mid = t.model_id();
+                let ms = mid.as_str();
+                let eff_model: &str =
+                    if !t.is_checkpoint() && !is_compaction_model(ms) && ms != "unknown" {
+                        last_real_model = Some(mid);
+                        ms
+                    } else if !is_compaction_model(ms) && ms != "unknown" {
+                        ms
+                    } else if let Some(prev) = last_real_model {
+                        prev.as_str()
+                    } else {
+                        fallback_model.map(StrId::as_str).unwrap_or(ms)
+                    };
+                let local_date = t.timestamp_utc().map(|u| tz.to_local(u).date_naive());
+                if local_date.is_some_and(|d| d >= anchor_day)
+                    && QuotaFamily::from_model_name(eff_model) == fam
+                {
+                    total +=
+                        price_turn_record(&self.builtin_pricing, eff_model, t, local_date).total_usd();
+                }
+            }
+        }
+        Some(total)
+    }
+
+    fn build_projected_statusline(&self, now_utc: DateTime<Utc>) -> Option<StatuslineSnapshot> {
+        let mut sl = self.statusline.snapshot()?.clone();
+        sl.apply_local_projection(
+            |day_key, fam| self.compute_antigravity_family_burn_from_date(day_key, fam),
+            now_utc,
+        );
+        Some(sl)
+    }
+
     fn build_snapshot(
         &self,
         started: Instant,
@@ -2798,12 +2936,13 @@ impl IncrementalScanner {
         session_meta_changed: bool,
         files_reparsed: usize,
     ) -> ScanSnapshot {
+        let now_utc = Utc::now();
         ScanSnapshot {
             data_dir: self.sources[0].1.clone(),
             data_dirs: self.sources.clone(),
             sessions: self.last_full_sessions.iter().map(|s| (**s).clone()).collect(),
             agg: self.last_agg.clone(),
-            statusline: self.statusline.snapshot().cloned(),
+            statusline: self.build_projected_statusline(now_utc),
             statusline_changed,
             budget: self.budget.config(),
             budget_changed,
@@ -5315,6 +5454,109 @@ mod tests {
             vec!["write_file"]
         );
         assert_eq!(a2.turns[1].output_tokens(), 250);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_scanner_live_quota_projection_summary_vs_full_parity() {
+        let base = std::env::temp_dir().join(format!(
+            "gauge_scanner_quota_proj_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cli_root = base.join("antigravity-cli");
+        let coord_logs = cli_root
+            .join("brain")
+            .join("coord-1")
+            .join(".system_generated")
+            .join("logs");
+        let worker_logs = cli_root
+            .join("brain")
+            .join("worker-1")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&coord_logs).unwrap();
+        fs::create_dir_all(&worker_logs).unwrap();
+
+        let now_utc = Utc::now();
+        let today_key = Local::now().date_naive().format("%Y-%m-%d").to_string();
+        let ts = now_utc.to_rfc3339();
+        let reset_ts = (now_utc + chrono::Duration::hours(4)).to_rfc3339();
+
+        // Coordinator turn: 500k input @ $3/M = $1.50 builtin canonical units.
+        fs::write(
+            coord_logs.join("transcript.jsonl"),
+            format!(
+                "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{ts}\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":500000,\"cache_read_tokens\":0,\"output_tokens\":0}}\n"
+            ),
+        )
+        .unwrap();
+
+        // Statusline anchored right after coordinator turn (`anchor_day_units = 1.50`, `pct_per_usd = 4.0`, official `50%`).
+        let sl_path = base.join("statusline_state.json");
+        fs::write(
+            &sl_path,
+            format!(
+                r#"{{"schema_version":1,"captured_at":"{ts}","payload":{{"plan_tier":"Google AI Pro","model":{{"display_name":"Gemini 4 Neon (XHigh)"}},"agent_state":"working","quota":{{"gemini-5h":{{"remaining_fraction":0.50,"reset_time":"{reset_ts}","observed_at":"{ts}","anchor_day_key":"{today_key}","anchor_day_units":1.5,"pct_per_usd":4.0,"calib_samples":2}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+
+        // Custom pricing.json overrides gemini-4-neon to $0: quota projection MUST ignore user override!
+        let pricing_path = base.join("pricing.json");
+        fs::write(
+            &pricing_path,
+            r#"{"models":{"gemini-4-neon":{"input":0.0,"cache_read":0.0,"output":0.0}}}"#,
+        )
+        .unwrap();
+
+        // Swarm worker burns 1,000,000 input tokens = $3.00 canonical units -> 3.0 * 4.0 = 12% projected drop -> 38%!
+        fs::write(
+            worker_logs.join("transcript.jsonl"),
+            format!(
+                "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{ts}\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":1000000,\"cache_read_tokens\":0,\"output_tokens\":0}}\n"
+            ),
+        )
+        .unwrap();
+
+        let sources = vec![(SourceKind::Cli, cli_root)];
+        let mut full_sc = IncrementalScanner::new_multi(
+            sources.clone(),
+            Some(pricing_path.clone()),
+            Some(sl_path.clone()),
+            None,
+            None,
+            false,
+        );
+        let mut sum_sc = IncrementalScanner::new_multi(
+            sources,
+            Some(pricing_path),
+            Some(sl_path),
+            None,
+            None,
+            false,
+        );
+        sum_sc.set_summary_only(true);
+
+        let full_snap = full_sc.scan();
+        let sum_snap = sum_sc.scan();
+
+        let full_sl = full_snap.statusline.as_ref().expect("full statusline");
+        let sum_sl = sum_snap.statusline.as_ref().expect("summary statusline");
+        let fb = full_sl.primary_bucket(full_snap.active_antigravity_model_hint()).unwrap();
+        let sb = sum_sl.primary_bucket(sum_snap.active_antigravity_model_hint()).unwrap();
+
+        assert!(fb.is_projected());
+        assert!(sb.is_projected());
+        assert_eq!(full_sl.provenance(now_utc), crate::quota::QuotaProvenance::OfficialProjected);
+        assert_eq!(sum_sl.provenance(now_utc), crate::quota::QuotaProvenance::OfficialProjected);
+        assert!((fb.effective_remaining_pct().unwrap() - 38.0).abs() < 0.05);
+        assert!(
+            (fb.effective_remaining_pct().unwrap() - sb.effective_remaining_pct().unwrap()).abs()
+                < 1e-6,
+            "summary_only vs full projection parity mismatch"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

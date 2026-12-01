@@ -8,7 +8,7 @@
 //!
 //! Never writes to disk, never touches SQLite databases (`conversations/*.db`), never reads credentials.
 
-use chrono::{DateTime, Duration, Local, TimeZone, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
 use memchr::memmem;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::borrow::Cow;
@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::pricing::{CostBreakdown, PricingCatalog};
+use crate::quota::{QuotaBurnContext, QuotaFamily, QuotaFamilyBurn, StatuslineSnapshot};
 use crate::sources::{
     clean_single_line, compute_running_hint, decode_file_uri, hex_val, is_uuid_like,
     last_turn_archive_sig_from, non_symlink_dir, open_and_verify_file_under_canon_root,
@@ -3547,12 +3548,14 @@ pub struct SessionLiveMetrics {
     pub session_cache_hit_pct: Option<f64>,
     pub session_cost_usd: f64,
     pub session_turns: usize,
+    pub active_workers: usize,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct StatuslineLocalMetrics {
     pub today: TokenCounts,
     pub session: SessionLiveMetrics,
+    pub burn_ctx: QuotaBurnContext,
 }
 
 struct TodayTurnLite {
@@ -3565,6 +3568,114 @@ struct TodayTurnLite {
     created_at: Option<DateTime<Utc>>,
     tool_count: usize,
     is_today: bool,
+    in_burn_scope: bool,
+}
+
+struct ExtraBurnQueries {
+    since_days: Vec<(String, DateTime<Utc>)>,
+    short_windows: Vec<(String, QuotaFamily, DateTime<Utc>)>,
+    min_start_utc: Option<DateTime<Utc>>,
+}
+
+impl ExtraBurnQueries {
+    fn from_snapshots(
+        today_local: NaiveDate,
+        today_start_utc: DateTime<Utc>,
+        now_utc: DateTime<Utc>,
+        existing_snap: Option<&StatuslineSnapshot>,
+        incoming_snap: Option<&StatuslineSnapshot>,
+    ) -> Self {
+        let mut since_days: Vec<(String, DateTime<Utc>)> = Vec::new();
+        let mut short_windows: Vec<(String, QuotaFamily, DateTime<Utc>)> = Vec::new();
+        let mut min_start_utc: Option<DateTime<Utc>> = None;
+        let max_lookback = now_utc - Duration::hours(30);
+
+        let local_day_start_utc = |d: NaiveDate| -> DateTime<Utc> {
+            let naive = d.and_hms_opt(0, 0, 0).unwrap();
+            Local
+                .from_local_datetime(&naive)
+                .earliest()
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|| Utc.from_utc_datetime(&naive))
+        };
+
+        if let Some(ex) = existing_snap {
+            for b in &ex.buckets {
+                if b.disabled {
+                    continue;
+                }
+                if let Some(day_key) = b.anchor_day_key.as_deref() {
+                    if let Ok(d) = NaiveDate::parse_from_str(day_key, "%Y-%m-%d") {
+                        // Only scan back up to yesterday in the fast statusline pass.
+                        if d < today_local && (today_local - d).num_days() <= 1 {
+                            if !since_days.iter().any(|(k, _)| k == day_key) {
+                                let ds = local_day_start_utc(d);
+                                if ds >= max_lookback {
+                                    min_start_utc = Some(match min_start_utc {
+                                        Some(prev) => prev.min(ds),
+                                        None => ds,
+                                    });
+                                    since_days.push((day_key.to_string(), ds));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Collect active short-window buckets (<= 24h) that lack a calibrated `pct_per_usd`
+        // so cold-start calibration works on the very first run without extra I/O passes.
+        if let Some(inc) = incoming_snap {
+            for b in &inc.buckets {
+                if b.disabled {
+                    continue;
+                }
+                let fam = b.family();
+                if fam == QuotaFamily::Other {
+                    continue;
+                }
+                let already_calib = existing_snap.is_some_and(|ex| {
+                    ex.buckets.iter().any(|eb| {
+                        !eb.disabled
+                            && eb.id.eq_ignore_ascii_case(&b.id)
+                            && eb.pct_per_usd.is_some()
+                    })
+                });
+                if already_calib {
+                    continue;
+                }
+                let Some(rt) = b.reset_time_utc.filter(|t| t.timestamp() > 1_577_836_800 && *t > now_utc)
+                else {
+                    continue;
+                };
+                let rem_secs = (rt - now_utc).num_seconds().max(0);
+                let win_secs = b.inferred_window_secs(Some(rem_secs));
+                if win_secs > 86_400 {
+                    continue;
+                }
+                let win_start = rt - Duration::seconds(win_secs);
+                if win_start < max_lookback {
+                    continue;
+                }
+                if !short_windows.iter().any(|(id, _, _)| id.eq_ignore_ascii_case(&b.id)) {
+                    if win_start < today_start_utc {
+                        min_start_utc = Some(match min_start_utc {
+                            Some(prev) => prev.min(win_start),
+                            None => win_start,
+                        });
+                    }
+                    short_windows.push((b.id.clone(), fam, win_start));
+                }
+            }
+        }
+
+        Self {
+            since_days,
+            short_windows,
+            min_start_utc,
+        }
+    }
 }
 
 /// Strictly read-only, mtime-pruned, zero-DOM streaming scanner computing today's Antigravity
@@ -3575,7 +3686,7 @@ pub fn scan_antigravity_today_totals(
     pricing: &PricingCatalog,
 ) -> TokenCounts {
     let today_local = Local::now().date_naive();
-    scan_antigravity_date_metrics(sources, pricing, today_local, None, true).today
+    scan_antigravity_date_metrics(sources, pricing, today_local, None, true, None, None).today
 }
 
 /// Strictly read-only fast scanner for `agy-statusline.exe`: computes optional today's Antigravity
@@ -3588,7 +3699,29 @@ pub fn scan_antigravity_statusline_metrics(
     include_today: bool,
 ) -> StatuslineLocalMetrics {
     let today_local = Local::now().date_naive();
-    scan_antigravity_date_metrics(sources, pricing, today_local, active_cid, include_today)
+    scan_antigravity_date_metrics(sources, pricing, today_local, active_cid, include_today, None, None)
+}
+
+/// Extended statusline scanner that also collects canonical Antigravity burn units for anchor
+/// recording, cold-start calibration, and live local shadow quota projection in the same pass.
+pub fn scan_antigravity_statusline_metrics_for_quota(
+    sources: &[(SourceKind, PathBuf)],
+    pricing: &PricingCatalog,
+    active_cid: Option<&str>,
+    include_today: bool,
+    existing_snap: Option<&StatuslineSnapshot>,
+    incoming_snap: Option<&StatuslineSnapshot>,
+) -> StatuslineLocalMetrics {
+    let today_local = Local::now().date_naive();
+    scan_antigravity_date_metrics(
+        sources,
+        pricing,
+        today_local,
+        active_cid,
+        include_today,
+        existing_snap,
+        incoming_snap,
+    )
 }
 
 pub(crate) fn scan_antigravity_date_metrics(
@@ -3597,7 +3730,10 @@ pub(crate) fn scan_antigravity_date_metrics(
     target_local_date: chrono::NaiveDate,
     active_cid: Option<&str>,
     include_today: bool,
+    existing_snap: Option<&StatuslineSnapshot>,
+    incoming_snap: Option<&StatuslineSnapshot>,
 ) -> StatuslineLocalMetrics {
+    let today_key = target_local_date.format("%Y-%m-%d").to_string();
     let next_local_date = target_local_date
         .succ_opt()
         .unwrap_or(target_local_date);
@@ -3619,8 +3755,19 @@ pub(crate) fn scan_antigravity_date_metrics(
         .unwrap_or_else(|| Utc.from_utc_datetime(&end_naive));
     // 60s skew margin; guard against synthetic future-dated test fixtures relative to host clock.
     let now_utc = Utc::now();
-    let mtime_cutoff = if start_utc <= now_utc {
-        Some(start_utc - Duration::seconds(60))
+    let extra = ExtraBurnQueries::from_snapshots(
+        target_local_date,
+        start_utc,
+        now_utc,
+        existing_snap,
+        incoming_snap,
+    );
+    let earliest_scan_utc = extra
+        .min_start_utc
+        .map(|m| m.min(start_utc))
+        .unwrap_or(start_utc);
+    let mtime_cutoff = if earliest_scan_utc <= now_utc {
+        Some(earliest_scan_utc - Duration::seconds(60))
     } else {
         None
     };
@@ -3628,6 +3775,8 @@ pub(crate) fn scan_antigravity_date_metrics(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
+    let need_today_or_burn =
+        include_today || !extra.since_days.is_empty() || !extra.short_windows.is_empty();
 
     // Collect candidate `brain/<cid>` dirs across all Antigravity roots, then run mtime-pruned
     // stats + single-open `GetFinalPathNameByHandleW` verification in parallel!
@@ -3664,9 +3813,6 @@ pub(crate) fn scan_antigravity_date_metrics(
             let is_explicit_active = active_cid_lower
                 .as_deref()
                 .is_some_and(|a| cid.eq_ignore_ascii_case(a));
-            if !include_today && active_cid_lower.is_some() && !is_explicit_active {
-                continue;
-            }
             candidates.push(TodayCandidate {
                 cid: cid.to_string(),
                 kind: *kind,
@@ -3762,24 +3908,73 @@ pub(crate) fn scan_antigravity_date_metrics(
         candidates.into_iter().filter_map(probe_candidate).collect()
     };
 
-    // If no explicit active_cid matched, mark the freshest CLI (or overall freshest) transcript
-    // for live session TPS / cache-hit extraction without opening any extra files.
-    let has_explicit = tasks.iter().any(|t| t.is_explicit_active);
-    if !has_explicit && !tasks.is_empty() {
-        let best_idx = tasks
+    // Track concurrent active CLI workers (swarm workers writing within last 45s) and ensure
+    // live TPS / cache-hit automatically follows the freshest active worker when the coordinator
+    // has been idle > 30s.
+    const WORKER_ACTIVE_SECS: u64 = 45;
+    const WORKER_LIVE_WINDOW_SECS: u64 = 60;
+    const COORDINATOR_IDLE_SECS: u64 = 30;
+    let now_secs = now_utc.timestamp().max(0) as u64;
+
+    let explicit_mtime_secs: Option<u64> = tasks
+        .iter()
+        .filter(|t| t.is_explicit_active)
+        .map(|t| t.mtime_key.0)
+        .max();
+    let has_explicit = explicit_mtime_secs.is_some();
+
+    let implicit_primary_idx = if !has_explicit && !tasks.is_empty() {
+        tasks
             .iter()
             .enumerate()
             .max_by_key(|(_, t)| (t.kind == SourceKind::Cli, t.mtime_key, t.len))
-            .map(|(i, _)| i);
-        if let Some(i) = best_idx {
-            tasks[i].capture_live = true;
+            .map(|(i, _)| i)
+    } else {
+        None
+    };
+    let implicit_primary_cid: Option<&str> =
+        implicit_primary_idx.map(|i| tasks[i].cid.as_str());
+
+    let mut active_worker_cids: HashSet<&str> = HashSet::new();
+    let mut freshest_worker_idx: Option<usize> = None;
+    for (i, t) in tasks.iter().enumerate() {
+        if t.is_explicit_active
+            || implicit_primary_cid.is_some_and(|p| t.cid.eq_ignore_ascii_case(p))
+            || t.kind != SourceKind::Cli
+        {
+            continue;
+        }
+        if t.mtime_key.0.saturating_add(WORKER_ACTIVE_SECS) >= now_secs {
+            active_worker_cids.insert(t.cid.as_str());
+        }
+        if t.mtime_key.0.saturating_add(WORKER_LIVE_WINDOW_SECS) >= now_secs {
+            let better = freshest_worker_idx.is_none_or(|prev| {
+                (t.mtime_key, t.len) > (tasks[prev].mtime_key, tasks[prev].len)
+            });
+            if better {
+                freshest_worker_idx = Some(i);
+            }
         }
     }
-    if !include_today {
+    let active_workers_count = active_worker_cids.len();
+
+    let mut coordinator_idle_with_worker = false;
+    if let Some(i) = implicit_primary_idx {
+        tasks[i].capture_live = true;
+    } else if let (Some(exp_mt), Some(wi)) = (explicit_mtime_secs, freshest_worker_idx) {
+        let worker_mt = tasks[wi].mtime_key.0;
+        if worker_mt > exp_mt.saturating_add(COORDINATOR_IDLE_SECS) {
+            tasks[wi].capture_live = true;
+            coordinator_idle_with_worker = true;
+        }
+    }
+
+    if !need_today_or_burn {
         tasks.retain(|t| t.capture_live);
     }
 
     let total_bytes: u64 = tasks.iter().fold(0u64, |acc, t| acc.saturating_add(t.len));
+    let builtin_pricing = PricingCatalog::new(None);
 
     struct FileWindowOut {
         cid: String,
@@ -3789,36 +3984,71 @@ pub(crate) fn scan_antigravity_date_metrics(
         total_turns: usize,
         last_ts: Option<DateTime<Utc>>,
         counts: TokenCounts,
+        today_burn: QuotaFamilyBurn,
+        since_day_burn: Vec<QuotaFamilyBurn>,
+        window_burn: Vec<f64>,
         live: Option<SessionLiveMetrics>,
     }
 
-    let mut by_cid: HashMap<String, (usize, Option<DateTime<Utc>>, TokenCounts)> =
-        HashMap::with_capacity(tasks.len());
+    struct CidMerged {
+        total_turns: usize,
+        last_ts: Option<DateTime<Utc>>,
+        counts: TokenCounts,
+        today_burn: QuotaFamilyBurn,
+        since_day_burn: Vec<QuotaFamilyBurn>,
+        window_burn: Vec<f64>,
+    }
+
+    let mut by_cid: HashMap<String, CidMerged> = HashMap::with_capacity(tasks.len());
     let mut best_live: Option<(bool, bool, (u64, u32), usize, SessionLiveMetrics)> = None;
     let mut merge_result = |r: FileWindowOut| {
         if let Some(lm) = r.live {
             if lm.session_turns > 0 {
-                let rank = (r.is_explicit_active, r.kind == SourceKind::Cli, r.mtime_key, lm.session_turns);
+                // Prefer active worker when the explicit coordinator has been idle > 30s and
+                // the worker produced fresh live metrics; otherwise keep explicit session first.
+                let prefer_this_as_primary = if coordinator_idle_with_worker {
+                    !r.is_explicit_active
+                        && (lm.latest_tps.is_some() || lm.latest_cache_hit_pct.is_some())
+                } else {
+                    r.is_explicit_active
+                };
+                let rank = (
+                    prefer_this_as_primary,
+                    r.kind == SourceKind::Cli,
+                    r.mtime_key,
+                    lm.session_turns,
+                );
                 let better = match &best_live {
                     None => true,
-                    Some((ea, cli, mt, turns, _)) => rank > (*ea, *cli, *mt, *turns),
+                    Some((pr, cli, mt, turns, _)) => rank > (*pr, *cli, *mt, *turns),
                 };
                 if better {
                     best_live = Some((rank.0, rank.1, rank.2, rank.3, lm));
                 }
             }
         }
-        if !include_today || r.total_turns == 0 {
+        if !need_today_or_burn || r.total_turns == 0 {
             return;
         }
         let replace = match by_cid.get(&r.cid) {
             None => true,
-            Some((prev_n, prev_ts, _)) => {
-                r.total_turns > *prev_n || (r.total_turns == *prev_n && r.last_ts > *prev_ts)
+            Some(prev) => {
+                r.total_turns > prev.total_turns
+                    || (r.total_turns == prev.total_turns && r.last_ts > prev.last_ts)
             }
         };
         if replace {
-            by_cid.insert(r.cid, (r.total_turns, r.last_ts, r.counts));
+            by_cid.insert(
+                r.cid,
+                CidMerged {
+                    total_turns: r.total_turns,
+                    last_ts: r.last_ts,
+                    counts: r.counts,
+                    today_burn: r.today_burn,
+                    since_day_burn: r.since_day_burn,
+                    window_burn: r.window_burn,
+                },
+            );
         }
     };
 
@@ -3832,11 +4062,13 @@ pub(crate) fn scan_antigravity_date_metrics(
             .min(tasks.len());
         let queue = Mutex::new(tasks);
         let queue_ref = &queue;
+        let extra_ref = &extra;
         let mut all_res: Vec<FileWindowOut> = Vec::new();
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(n_threads);
             for _ in 0..n_threads {
                 let worker_pricing = pricing.clone();
+                let worker_builtin = builtin_pricing.clone();
                 handles.push(scope.spawn(move || {
                     let tok_finder = memmem::Finder::new(b"_tokens");
                     let mut local = Vec::new();
@@ -3846,15 +4078,19 @@ pub(crate) fn scan_antigravity_date_metrics(
                             q.pop()
                         };
                         let Some(t) = task else { break };
-                        let (total_turns, last_ts, counts, live) = scan_single_transcript_for_window(
-                            t.fh,
-                            &tok_finder,
-                            start_utc,
-                            end_utc,
-                            target_local_date,
-                            &worker_pricing,
-                            t.capture_live,
-                        );
+                        let (total_turns, last_ts, counts, today_burn, since_day_burn, window_burn, live) =
+                            scan_single_transcript_for_window(
+                                t.fh,
+                                &tok_finder,
+                                start_utc,
+                                end_utc,
+                                earliest_scan_utc,
+                                target_local_date,
+                                &worker_pricing,
+                                &worker_builtin,
+                                extra_ref,
+                                t.capture_live,
+                            );
                         local.push(FileWindowOut {
                             cid: t.cid,
                             kind: t.kind,
@@ -3863,6 +4099,9 @@ pub(crate) fn scan_antigravity_date_metrics(
                             total_turns,
                             last_ts,
                             counts,
+                            today_burn,
+                            since_day_burn,
+                            window_burn,
                             live,
                         });
                     }
@@ -3881,15 +4120,19 @@ pub(crate) fn scan_antigravity_date_metrics(
     } else {
         let tok_finder = memmem::Finder::new(b"_tokens");
         for t in tasks {
-            let (total_turns, last_ts, counts, live) = scan_single_transcript_for_window(
-                t.fh,
-                &tok_finder,
-                start_utc,
-                end_utc,
-                target_local_date,
-                pricing,
-                t.capture_live,
-            );
+            let (total_turns, last_ts, counts, today_burn, since_day_burn, window_burn, live) =
+                scan_single_transcript_for_window(
+                    t.fh,
+                    &tok_finder,
+                    start_utc,
+                    end_utc,
+                    earliest_scan_utc,
+                    target_local_date,
+                    pricing,
+                    &builtin_pricing,
+                    &extra,
+                    t.capture_live,
+                );
             merge_result(FileWindowOut {
                 cid: t.cid,
                 kind: t.kind,
@@ -3898,36 +4141,84 @@ pub(crate) fn scan_antigravity_date_metrics(
                 total_turns,
                 last_ts,
                 counts,
+                today_burn,
+                since_day_burn,
+                window_burn,
                 live,
             });
         }
     }
 
     let mut total = TokenCounts::default();
-    for (_, _, c) in by_cid.into_values() {
-        total.merge(&c);
+    let mut today_burn = QuotaFamilyBurn::default();
+    let mut since_day_totals: Vec<QuotaFamilyBurn> = vec![QuotaFamilyBurn::default(); extra.since_days.len()];
+    let mut window_totals: Vec<f64> = vec![0.0; extra.short_windows.len()];
+    for m in by_cid.into_values() {
+        total.merge(&m.counts);
+        today_burn.merge(m.today_burn);
+        for (dst, src) in since_day_totals.iter_mut().zip(m.since_day_burn.into_iter()) {
+            dst.merge(src);
+        }
+        for (dst, src) in window_totals.iter_mut().zip(m.window_burn.into_iter()) {
+            *dst += src;
+        }
     }
+
+    let mut session = best_live.map(|x| x.4).unwrap_or_default();
+    session.active_workers = active_workers_count;
+
+    let since_day_burn = extra
+        .since_days
+        .into_iter()
+        .zip(since_day_totals)
+        .map(|((k, _), b)| (k, b))
+        .collect();
+    let window_burn_by_bucket = extra
+        .short_windows
+        .into_iter()
+        .zip(window_totals)
+        .map(|((id, _, _), v)| (id, v))
+        .collect();
+
     StatuslineLocalMetrics {
         today: total,
-        session: best_live.map(|x| x.4).unwrap_or_default(),
+        session,
+        burn_ctx: QuotaBurnContext {
+            today_key,
+            today_burn,
+            since_day_burn,
+            window_burn_by_bucket,
+        },
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_single_transcript_for_window(
     fh: File,
     tok_finder: &memmem::Finder<'_>,
     start_utc: DateTime<Utc>,
     end_utc: DateTime<Utc>,
+    earliest_scan_utc: DateTime<Utc>,
     target_local_date: chrono::NaiveDate,
     pricing: &PricingCatalog,
+    builtin_pricing: &PricingCatalog,
+    extra: &ExtraBurnQueries,
     capture_live: bool,
-) -> (usize, Option<DateTime<Utc>>, TokenCounts, Option<SessionLiveMetrics>) {
+) -> (
+    usize,
+    Option<DateTime<Utc>>,
+    TokenCounts,
+    QuotaFamilyBurn,
+    Vec<QuotaFamilyBurn>,
+    Vec<f64>,
+    Option<SessionLiveMetrics>,
+) {
     let mut reader = BufReader::with_capacity(128 * 1024, fh);
     let mut by_step: BTreeMap<i64, TodayTurnLite> = BTreeMap::new();
     let mut generic_ts: HashMap<i64, DateTime<Utc>> = HashMap::new();
     let mut fallback_step: i64 = -1;
     let mut last_ts: Option<DateTime<Utc>> = None;
-    let mut has_any_today = false;
+    let mut has_any_relevant = false;
     let mut last_model: Option<(&'static str, StrId)> = None;
     let mut unused_pool: Vec<StrId> = Vec::new();
     let tool_mode = if capture_live {
@@ -4006,8 +4297,12 @@ fn scan_single_transcript_for_window(
             .created_at
             .map(|ts| ts >= start_utc && ts < end_utc)
             .unwrap_or(false);
-        if is_today {
-            has_any_today = true;
+        let in_burn_scope = is_today
+            || parsed
+                .created_at
+                .is_some_and(|ts| ts >= earliest_scan_utc && ts < end_utc);
+        if in_burn_scope {
+            has_any_relevant = true;
         }
         if let Some(ts) = parsed.created_at {
             last_ts = Some(match last_ts {
@@ -4027,18 +4322,29 @@ fn scan_single_transcript_for_window(
                 created_at: parsed.created_at,
                 tool_count: parsed.tool_count,
                 is_today,
+                in_burn_scope,
             },
         );
     });
 
     let total_turns = by_step.len();
-    if !has_any_today && !capture_live {
-        return (total_turns, last_ts, TokenCounts::default(), None);
+    let mut since_day_burn = vec![QuotaFamilyBurn::default(); extra.since_days.len()];
+    let mut window_burn = vec![0.0_f64; extra.short_windows.len()];
+    if !has_any_relevant && !capture_live {
+        return (
+            total_turns,
+            last_ts,
+            TokenCounts::default(),
+            QuotaFamilyBurn::default(),
+            since_day_burn,
+            window_burn,
+            None,
+        );
     }
 
     // Compute fallback dominant model only if any relevant turn is a checkpoint/unknown.
     let need_fallback = by_step.values().any(|t| {
-        (t.is_today || capture_live)
+        (t.in_burn_scope || capture_live)
             && (t.is_checkpoint
                 || is_compaction_model(t.model.as_str())
                 || t.model == StrId::UNKNOWN)
@@ -4064,6 +4370,8 @@ fn scan_single_transcript_for_window(
     };
 
     let mut counts = TokenCounts::default();
+    let mut today_burn = QuotaFamilyBurn::default();
+    let mut tz_cache: Option<LocalTzCache> = None;
     let mut last_real: Option<StrId> = None;
     let mut sess_in: u64 = 0;
     let mut sess_cr: u64 = 0;
@@ -4087,6 +4395,15 @@ fn scan_single_transcript_for_window(
                 fallback_model.unwrap_or(t.model).as_str()
             };
 
+        let turn_date = if t.is_today {
+            Some(target_local_date)
+        } else if t.in_burn_scope {
+            let tz = tz_cache.get_or_insert_with(LocalTzCache::new);
+            t.created_at.map(|ts| tz.to_local(ts).date_naive())
+        } else {
+            Some(target_local_date)
+        };
+
         let cost = if t.is_today || capture_live {
             pricing.price_turn(
                 eff_model,
@@ -4094,7 +4411,7 @@ fn scan_single_transcript_for_window(
                 t.cache_read_tokens,
                 t.cache_write_tokens,
                 t.output_tokens,
-                Some(target_local_date),
+                turn_date,
             )
         } else {
             CostBreakdown::default()
@@ -4108,6 +4425,39 @@ fn scan_single_transcript_for_window(
                 t.output_tokens,
                 cost,
             );
+        }
+
+        if t.in_burn_scope {
+            let fam = QuotaFamily::from_model_name(eff_model);
+            if fam != QuotaFamily::Other {
+                let unit_usd = builtin_pricing
+                    .price_turn(
+                        eff_model,
+                        t.input_tokens,
+                        t.cache_read_tokens,
+                        t.cache_write_tokens,
+                        t.output_tokens,
+                        turn_date,
+                    )
+                    .total_usd();
+                if unit_usd > 0.0 {
+                    if t.is_today {
+                        today_burn.add(fam, unit_usd);
+                    }
+                    if let Some(ts) = t.created_at {
+                        for (idx, (_, ds)) in extra.since_days.iter().enumerate() {
+                            if ts >= *ds {
+                                since_day_burn[idx].add(fam, unit_usd);
+                            }
+                        }
+                        for (idx, (_, wfam, ws)) in extra.short_windows.iter().enumerate() {
+                            if *wfam == fam && ts >= *ws {
+                                window_burn[idx] += unit_usd;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if capture_live {
@@ -4159,10 +4509,19 @@ fn scan_single_transcript_for_window(
             session_cache_hit_pct,
             session_cost_usd: sess_cost_usd,
             session_turns: total_turns,
+            active_workers: 0,
         }
     });
 
-    (total_turns, last_ts, counts, live)
+    (
+        total_turns,
+        last_ts,
+        counts,
+        today_burn,
+        since_day_burn,
+        window_burn,
+        live,
+    )
 }
 
 fn parse_step_status_running(line: &str) -> Option<bool> {
@@ -4818,7 +5177,7 @@ mod tests {
 
         let pricing = PricingCatalog::new(None);
         let today_tc =
-            scan_antigravity_date_metrics(&[(SourceKind::Cli, base.clone())], &pricing, today, None, true).today;
+            scan_antigravity_date_metrics(&[(SourceKind::Cli, base.clone())], &pricing, today, None, true, None, None).today;
         assert_eq!(today_tc.calls, 4);
         assert_eq!(today_tc.input_tokens, sum_in);
         assert_eq!(today_tc.cache_read_tokens, 8000);

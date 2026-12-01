@@ -2394,9 +2394,14 @@ impl AppState {
             pricing::fmt_cost_compact(&tc.cost, tc.calls),
         );
         if let Some(sl) = &snapshot.statusline {
-            if let Some(b) = sl.tightest_bucket() {
-                if let Some(rp) = b.remaining_pct() {
-                    tip.push_str(&format!(" · {} {:.0}%", b.label, rp));
+            let model_hint = snapshot.active_antigravity_model_hint();
+            if let Some(b) = sl.primary_bucket(model_hint) {
+                if let Some(rp) = b.effective_remaining_pct() {
+                    if b.is_projected() {
+                        tip.push_str(&format!(" · {} ~{:.0}%", b.label, rp));
+                    } else {
+                        tip.push_str(&format!(" · {} {:.0}%", b.label, rp));
+                    }
                 }
             }
         }
@@ -2461,13 +2466,22 @@ impl AppState {
             .unwrap_or(0.0);
         let statusline_sig = snapshot.statusline.as_ref().map(|sl| {
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            if let Some(hint) = snapshot.active_antigravity_model_hint() {
+                for &byte in hint.as_bytes() {
+                    h ^= byte as u64;
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
             for b in &sl.buckets {
                 for &byte in b.label.as_bytes() {
                     h ^= byte as u64;
                     h = h.wrapping_mul(0x0100_0000_01b3);
                 }
-                let rem_bits = b.remaining_pct().map(f64::to_bits).unwrap_or(u64::MAX);
-                h ^= rem_bits;
+                let rem_bits = b
+                    .effective_remaining_pct()
+                    .map(|p| (p * 10.0).round() as u64)
+                    .unwrap_or(u64::MAX);
+                h ^= rem_bits ^ u64::from(b.is_projected());
                 h = h.wrapping_mul(0x0100_0000_01b3);
             }
             (
