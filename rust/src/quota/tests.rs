@@ -1020,3 +1020,36 @@ fn test_multi_provider_polymorphism_and_primary_selection() {
     let (p_auto, _) = select_primary_provider_bucket(&snapshots, None, None, now).unwrap();
     assert_eq!(p_auto.provider, QuotaProviderKind::Codex);
 }
+
+#[test]
+fn test_codex_huge_corrupted_resets_in_seconds_never_panics() {
+    let now = DateTime::parse_from_rfc3339("2026-12-04T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    for bad_secs in [i64::MAX, i64::MAX - 1, 9_000_000_000_000_000, -500] {
+        let win = CodexRateLimitWindow {
+            used_percent: 33.0,
+            window_minutes: Some(u64::MAX),
+            resets_at_utc: None,
+            resets_in_seconds: Some(bad_secs),
+        };
+        assert_eq!(win.effective_reset_time(now), None);
+
+        let snap = CodexRateLimitsSnapshot {
+            captured_at_utc: now,
+            limit_id: Some("codex".into()),
+            limit_name: None,
+            plan_type: Some("plus".into()),
+            primary: Some(win),
+            secondary: None,
+            credits: None,
+        };
+        let q = snap.to_provider_snapshot(now);
+        assert_eq!(q.buckets.len(), 1);
+        assert_eq!(q.buckets[0].reset_time_utc, None);
+        assert_eq!(q.buckets[0].reset_in_seconds, None);
+        assert_eq!(q.buckets[0].window_seconds, None);
+        assert!((q.buckets[0].remaining_pct().unwrap() - 67.0).abs() < 0.01);
+    }
+}

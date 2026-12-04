@@ -1525,7 +1525,7 @@ impl<'de> de::Deserialize<'de> for FlexOptI64 {
                 Ok(FlexOptI64(i64::try_from(v).ok()))
             }
             fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
-                if v.is_finite() && v >= (i64::MIN as f64) && v <= (i64::MAX as f64) {
+                if v.is_finite() && v >= (i64::MIN as f64) && v < (i64::MAX as f64) {
                     Ok(FlexOptI64(Some(v.trunc() as i64)))
                 } else {
                     Ok(FlexOptI64(None))
@@ -1533,10 +1533,14 @@ impl<'de> de::Deserialize<'de> for FlexOptI64 {
             }
             fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
                 let t = s.trim();
-                let parsed = t
-                    .parse::<i64>()
-                    .ok()
-                    .or_else(|| t.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.trunc() as i64));
+                let parsed = t.parse::<i64>().ok().or_else(|| {
+                    t.parse::<f64>()
+                        .ok()
+                        .filter(|v| {
+                            v.is_finite() && *v >= (i64::MIN as f64) && *v < (i64::MAX as f64)
+                        })
+                        .map(|v| v.trunc() as i64)
+                });
                 Ok(FlexOptI64(parsed))
             }
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
@@ -2208,7 +2212,7 @@ fn parse_rollout_from_offset(
                             let should_replace = state
                                 .latest_rate_limits
                                 .as_deref()
-                                .is_none_or(|prev| cand.captured_at_utc >= prev.captured_at_utc);
+                                .is_none_or(|prev| cand.is_fresher_than(prev));
                             if should_replace {
                                 state.latest_rate_limits = Some(Box::new(cand));
                             }
@@ -2970,5 +2974,41 @@ mod tests {
         let _ = adapter.scan(scan_now());
         let rl3 = adapter.latest_rate_limits().expect("fallback to older file");
         assert!((rl3.primary.as_ref().unwrap().used_percent - 90.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_rate_limits_huge_corrupted_resets_no_panic_and_same_second_tiebreak() {
+        let root = TempRoot::new("rl_overflow");
+        root.write(
+            "sessions/2026/11/24/rollout-overflow.jsonl",
+            concat!(
+                // Corrupted huge resets_in_seconds (`i64::MAX` & `"1e30"`) must never panic.
+                r#"{"timestamp":"2026-11-24T11:00:00Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"primary":{"used_percent":40.0,"window_minutes":300,"resets_in_seconds":9223372036854775807},"secondary":{"used_percent":20.0,"window_minutes":10080,"resets_in_seconds":"1e30"}}}}"#, "\n",
+                // Same-second partial/lower-usage reading must NOT regress the richer same-second reading (`is_fresher_than`).
+                r#"{"timestamp":"2026-11-24T11:00:00Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"primary":{"used_percent":10.0,"window_minutes":300}}}}"#, "\n",
+            ),
+        );
+
+        let mut adapter = CodexAdapter::new(root.path().to_path_buf());
+        let res = adapter.scan(scan_now());
+        assert_eq!(res.skipped_lines, 0);
+
+        let rl = adapter.latest_rate_limits().expect("parsed despite corrupted resets");
+        assert!((rl.primary.as_ref().unwrap().used_percent - 40.0).abs() < 1e-6);
+        assert!(rl.secondary.is_some());
+        // `"1e30"` rejected cleanly during string-to-i64 parsing (no saturation to i64::MAX).
+        assert_eq!(rl.secondary.as_ref().unwrap().resets_in_seconds, None);
+
+        // Converting to ProviderQuotaSnapshot must NOT panic on i64::MAX resets_in_seconds.
+        let now = DateTime::parse_from_rfc3339("2026-11-24T11:01:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let q = adapter
+            .latest_quota_snapshot(now)
+            .expect("provider snapshot without panic");
+        assert_eq!(q.buckets.len(), 2);
+        let p = q.buckets.iter().find(|b| b.id == "codex-5h").unwrap();
+        assert_eq!(p.reset_time_utc, None);
+        assert_eq!(p.reset_in_seconds, None);
     }
 }

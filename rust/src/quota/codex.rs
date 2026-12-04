@@ -40,7 +40,8 @@ impl CodexRateLimitWindow {
         }
         self.resets_in_seconds
             .filter(|&s| s > 0)
-            .map(|s| captured_at_utc + Duration::seconds(s))
+            .and_then(Duration::try_seconds)
+            .and_then(|d| captured_at_utc.checked_add_signed(d))
     }
 }
 
@@ -167,7 +168,9 @@ impl CodexRateLimitsSnapshot {
     ) -> QuotaBucket {
         let default_mins: u64 = if is_primary { 300 } else { 10_080 };
         let effective_mins = win.window_minutes.filter(|&m| m > 0).unwrap_or(default_mins);
-        let window_seconds = Some((effective_mins as i64).saturating_mul(60));
+        let window_seconds = i64::try_from(effective_mins)
+            .ok()
+            .and_then(|m| m.checked_mul(60));
         let (id_span, label_span) = classify_window_span(effective_mins, is_primary);
 
         let custom_tag = self.custom_limit_tag();
@@ -195,12 +198,7 @@ impl CodexRateLimitsSnapshot {
         let reset_time_utc = win.effective_reset_time(self.captured_at_utc);
         let reset_in_seconds = reset_time_utc
             .map(|rt| (rt - now_utc).num_seconds().max(0))
-            .or_else(|| {
-                win.resets_in_seconds.map(|r| {
-                    let age = (now_utc - self.captured_at_utc).num_seconds().max(0);
-                    (r - age).max(0)
-                })
-            });
+            .or_else(|| win.resets_in_seconds.filter(|&r| r == 0));
         let expired = reset_time_utc.is_some_and(|rt| rt <= now_utc);
 
         QuotaBucket {
