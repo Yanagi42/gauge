@@ -9,9 +9,10 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use crate::d2d::{fill_rect, hit_rect, rect_f, theme_for, D2DFactories, Fonts};
 use crate::pricing::{fmt_cost, fmt_usd_precise};
 use crate::quota::{default_statusline_config_path, save_statusline_config};
+#[cfg(test)]
+use crate::stats::AggregatedStats;
 use crate::stats::{
-    fmt_commas, fmt_compact, AggregatedStats, DateScope, ModelCacheStats, ScanSnapshot,
-    TokenCounts,
+    fmt_commas, fmt_compact, DateScope, ModelCacheStats, ScanSnapshot, TokenCounts,
 };
 use crate::telemetry::{apply_win11_frame, copy_text_to_clipboard, SystemTelemetry};
 

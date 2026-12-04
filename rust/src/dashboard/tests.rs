@@ -2,8 +2,11 @@ use super::*;
 use super::filter::{CallRow, CompiledTurnFilter, SessionFilter};
 use super::format::{
     alpha_label, fmt_commas_buf, fmt_compact_buf, fmt_cost_buf, fmt_num_buf, fmt_usd_buf,
-    fmt_usd_compact_buf, fmt_usd_precise_buf, str_prefix_chars, workspace_short_slice, FmtBuf,
+    fmt_usd_compact_buf, fmt_usd_precise_buf, format_active_sources_line, format_turn_thinking,
+    redact_data_dir, redact_pricing_path, str_prefix_chars, workspace_short_slice, FmtBuf,
+    Redactor,
 };
+use std::sync::Arc;
 use super::types::DiscretePlot;
 use super::widgets::compute_vertical_scrollbar;
 use crate::d2d::{hit_rect, rect_f, HeatmapGridGeom};

@@ -23,7 +23,6 @@ mod tests;
 use chrono::{Local, NaiveDate};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::time::Instant;
 use windows::core::Result;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -44,14 +43,13 @@ use crate::stats::{
 use crate::telemetry::SystemTelemetry;
 
 pub use filter::SessionFilter;
-pub use format::{
-    fmt_relative_time_cn, format_active_sources_line, format_source_tag, format_turn_thinking,
-    redact_data_dir, redact_pricing_path, Redactor,
-};
+pub use format::{fmt_relative_time_cn, format_source_tag};
 pub use types::{
-    BreakdownMode, CallSort, ClickAction, DailyViewMode, ModelCardMetric, ModelSort,
-    ModelViewMode, OverviewTopMode, Tab, TelemetryRepaintMode, WeeklyMode,
+    BreakdownMode, CallSort, ClickAction, DailyViewMode, ModelCardMetric, ModelSort, ModelViewMode,
+    OverviewTopMode, Tab, TelemetryRepaintMode, WeeklyMode,
 };
+
+use format::Redactor;
 
 use types::{
     CallRowsCache, DiscretePlot, HeroBlock4Layout, HeroTelemetrySig, HitBox, HoverSig,
