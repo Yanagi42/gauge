@@ -73,11 +73,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetCoalescableTimer, SetWindowPos, SystemParametersInfoW, GWL_EXSTYLE, GW_HWNDPREV, HICON,
     HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SPI_GETWORKAREA, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    TIMERV_DEFAULT_COALESCING, WINDOWPOS, WM_APP, WS_EX_TOPMOST,
+    TIMERV_DEFAULT_COALESCING, WINDOWPOS, WS_EX_TOPMOST,
 };
 
-pub const WM_APP_SYNC_PREFS: u32 = WM_APP + 1;
-pub const WM_APP_TRAY: u32 = WM_APP + 2;
+pub use crate::commands::{WM_APP_SYNC_PREFS, WM_APP_TRAY};
 
 pub const PILL_ITEM_TOTAL: u32 = 1 << 0;
 pub const PILL_ITEM_NON_CACHED: u32 = 1 << 1;
@@ -3222,7 +3221,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // Dummy message-only handle (invalid HWND is fine as long as stop happens cleanly before any file write)
         let dummy_hwnd = HWND(1 as *mut core::ffi::c_void);
-        let watcher = DirWatcher::start(vec![(dir.clone(), false)], dummy_hwnd, WM_APP + 99);
+        let watcher = DirWatcher::start(
+            vec![(dir.clone(), false)],
+            dummy_hwnd,
+            windows::Win32::UI::WindowsAndMessaging::WM_APP + 99,
+        );
         assert!(watcher.is_some());
         let watcher = watcher.unwrap();
         assert!(watcher.is_healthy());

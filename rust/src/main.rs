@@ -11,6 +11,7 @@
 //!   - Clicking launches an independent `--dashboard-only` process (`ID2D1HwndRenderTarget`)
 //!     so closing the dashboard reclaims 100% of its memory back to the OS immediately.
 
+mod commands;
 mod d2d;
 mod dashboard;
 mod pill;
@@ -68,27 +69,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
-const WM_APP_SYNC_META: u32 = WM_APP_TRAY + 1;
-const WM_APP_FILES_CHANGED: u32 = WM_APP_TRAY + 2;
-const WM_APP_DASH_STATE: u32 = WM_APP_TRAY + 4;
-const WM_APP_OPEN_SESSIONS_TAB: u32 = WM_APP_TRAY + 5;
-const WM_APP_OPEN_BUDGET_TAB: u32 = WM_APP_TRAY + 6;
-const WM_APP_ACTIVATE_INSTANCE: u32 = WM_APP_TRAY + 6;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RES_ICON_NORMAL: u16 = 1;
 const RES_ICON_WARN: u16 = 2;
 const RES_ICON_CRIT: u16 = 3;
-
-const CMD_SESS_RESUME: u32 = 6201;
-const CMD_SESS_RESUME_PARENT: u32 = 6202;
-const CMD_SESS_INSPECT_PARENT: u32 = 6203;
-const CMD_SESS_COPY_CMD: u32 = 6204;
-const CMD_SESS_OPEN_WS: u32 = 6205;
-const CMD_SESS_TOGGLE_PIN: u32 = 6206;
-const CMD_SESS_SHOW_CALLS: u32 = 6207;
-const CMD_SESS_COPY_DETAIL: u32 = 6208;
-const CMD_SESS_COPY_ID: u32 = 6209;
-const CMD_SESS_SHOW_SUBS: u32 = 6210;
 
 const WM_SETTINGCHANGE: u32 = 0x001A;
 const SPI_SETWORKAREA: usize = 0x002F;
@@ -103,32 +87,33 @@ const EM_SETCUEBANNER: u32 = 0x1501;
 const EN_SETFOCUS: u16 = 0x0100;
 const EN_KILLFOCUS: u16 = 0x0200;
 const EN_CHANGE: u16 = 0x0300;
-const IDC_PRICING_EDIT_BASE: usize = 5000;
-const IDC_SEARCH_EDIT: usize = 5100;
-const IDC_DATE_EDIT_BASE: usize = 5200;
-const CMD_EXPORT_JSON: u32 = 6101;
-const CMD_EXPORT_SESSIONS_CSV: u32 = 6102;
-const CMD_EXPORT_DAILY_CSV: u32 = 6103;
-const CMD_EXPORT_STATUSLINE_CFG: u32 = 6104;
-const CMD_EXPORT_STATUSLINE_CMD: u32 = 6105;
-const CMD_EXPORT_CALLS_CSV: u32 = 6105;
 
+use commands::{
+    ExportCommand, CMD_DOCK_ANCHOR_BASE, CMD_EXPORT_CALLS_CSV, CMD_EXPORT_DAILY_CSV,
+    CMD_EXPORT_JSON, CMD_EXPORT_SESSIONS_CSV, CMD_EXPORT_STATUSLINE_CFG,
+    CMD_EXPORT_STATUSLINE_CMD, CMD_MONITOR_BASE, CMD_MONITOR_MAX_COUNT, CMD_OPEN_BUDGET_BRIDGE,
+    CMD_OPEN_CONFIG_DIR, CMD_OPEN_DETAIL, CMD_OPEN_SESSIONS_TAB, CMD_PILL_ITEMS_RESET,
+    CMD_PILL_ITEM_BASE, CMD_PILL_ITEM_COUNT, CMD_QUICK_RESUME_BASE, CMD_QUICK_RESUME_COUNT,
+    CMD_QUIT, CMD_REDOCK, CMD_REFRESH, CMD_SESS_COPY_CMD, CMD_SESS_COPY_DETAIL, CMD_SESS_COPY_ID,
+    CMD_SESS_INSPECT_PARENT, CMD_SESS_OPEN_WS, CMD_SESS_RESUME, CMD_SESS_RESUME_PARENT,
+    CMD_SESS_SHOW_CALLS, CMD_SESS_SHOW_SUBS, CMD_SESS_TOGGLE_PIN, CMD_TERMINAL_NAMED_PROFILE_BASE,
+    CMD_TERMINAL_OPEN_CONFIG, CMD_TERMINAL_PRESET_BASE, CMD_TERMINAL_PRESET_COUNT,
+    CMD_TERMINAL_TOGGLE_KEEP_OPEN, CMD_TERMINAL_TOGGLE_NEW_WIN, CMD_TERMINAL_WT_PROFILE_AUTO,
+    CMD_TERMINAL_WT_PROFILE_BASE, CMD_TOGGLE_AUTOSTART, CMD_TOGGLE_HIDE_FULLSCREEN,
+    CMD_TOGGLE_HUMAN, CMD_TOGGLE_LIGHT, CMD_TOGGLE_NOTIFICATIONS, CMD_TOGGLE_PILL_VISIBLE,
+    CMD_TOGGLE_PRIVACY, CMD_TOGGLE_TOPMOST, CMD_TOGGLE_TOP_AUTO_HIDE, CMD_TOGGLE_TRAY_HOVER,
+    IDC_DATE_EDIT_BASE, IDC_PRICING_EDIT_BASE, IDC_SEARCH_EDIT, MAX_TERMINAL_MENU_PROFILES,
+    TIMER_FILES_DEBOUNCE, TIMER_PILL_SURFACE_IDLE, TIMER_SEARCH_DEBOUNCE, TIMER_TELEMETRY,
+    TIMER_TOKENS, TIMER_TOP_AUTO_HIDE, TIMER_TRAY_HOVER, WM_APP_ACTIVATE_INSTANCE,
+    WM_APP_DASH_STATE, WM_APP_FILES_CHANGED, WM_APP_OPEN_BUDGET_TAB, WM_APP_OPEN_SESSIONS_TAB,
+    WM_APP_SYNC_META, WM_APP_SYNC_PREFS, WM_APP_TRAY,
+};
 use d2d::{theme_for, D2DFactories, Fonts};
 use dashboard::{
     fmt_relative_time_cn, BreakdownMode, ClickAction, DailyViewMode, DashboardView, ModelViewMode,
     OverviewTopMode, Tab, TelemetryRepaintMode, WeeklyMode,
 };
-use pill::{
-    show_context_menu, PillRenderer, QuickSessionMenuItem, CMD_DOCK_ANCHOR_BASE, CMD_MONITOR_BASE,
-    CMD_OPEN_BUDGET_BRIDGE, CMD_OPEN_CONFIG_DIR, CMD_OPEN_DETAIL, CMD_OPEN_SESSIONS_TAB,
-    CMD_PILL_ITEMS_RESET, CMD_PILL_ITEM_BASE, CMD_QUICK_RESUME_BASE, CMD_QUIT, CMD_REDOCK,
-    CMD_REFRESH, CMD_TERMINAL_NAMED_PROFILE_BASE, CMD_TERMINAL_OPEN_CONFIG,
-    CMD_TERMINAL_PRESET_BASE, CMD_TERMINAL_TOGGLE_KEEP_OPEN, CMD_TERMINAL_TOGGLE_NEW_WIN,
-    CMD_TERMINAL_WT_PROFILE_AUTO, CMD_TERMINAL_WT_PROFILE_BASE, CMD_TOGGLE_AUTOSTART,
-    CMD_TOGGLE_HIDE_FULLSCREEN, CMD_TOGGLE_HUMAN, CMD_TOGGLE_LIGHT, CMD_TOGGLE_NOTIFICATIONS,
-    CMD_TOGGLE_PILL_VISIBLE, CMD_TOGGLE_PRIVACY, CMD_TOGGLE_TOPMOST, CMD_TOGGLE_TOP_AUTO_HIDE,
-    CMD_TOGGLE_TRAY_HOVER, MAX_TERMINAL_MENU_PROFILES,
-};
+use pill::{show_context_menu, PillRenderer, QuickSessionMenuItem};
 use pricing::ModelRate;
 use stats::{DateScope, IncrementalScanner, ScanDelta, ScanHints, ScanSnapshot};
 use telemetry::{
@@ -145,16 +130,8 @@ use telemetry::{
     window_dpi_scale, ConsoleDisplayPowerGuard, DirWatcher, DockAnchor, FullscreenProbe,
     SingleInstanceGuard, SystemTelemetry, TopmostHealth, TrayIcon, TrayPinResult, UserPrefs,
     WatcherHints, PILL_ITEMS_ALL_MASK, PILL_ITEMS_DEFAULT, PILL_ITEM_CPU, PILL_ITEM_QUOTA,
-    PILL_ITEM_RAM, PILL_ITEM_TOTAL, WM_APP_SYNC_PREFS, WM_APP_TRAY,
+    PILL_ITEM_RAM, PILL_ITEM_TOTAL,
 };
-
-const TIMER_TELEMETRY: usize = 1;
-const TIMER_TOKENS: usize = 2;
-const TIMER_TRAY_HOVER: usize = 3;
-const TIMER_PILL_SURFACE_IDLE: usize = 4;
-const TIMER_FILES_DEBOUNCE: usize = 5;
-const TIMER_SEARCH_DEBOUNCE: usize = 7;
-const TIMER_TOP_AUTO_HIDE: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum DashInitialTab {
@@ -3686,83 +3663,70 @@ fn show_export_menu_safe(hwnd: HWND) {
         if cmd == 0 { None } else { Some(cmd) }
     };
 
-    let Some(cmd) = chosen else {
+    let Some(export_cmd) = chosen.and_then(ExportCommand::from_cmd_id) else {
         return;
     };
 
-    if cmd == CMD_EXPORT_STATUSLINE_CMD {
-        let tui_cmd = DashboardView::format_statusline_tui_command();
-        if copy_text_to_clipboard(hwnd, &tui_cmd) {
-            with_app(|app| {
-                if let Some(view) = &mut app.dash_view {
-                    view.set_banner_status(
-                        "已复制 /statusline 快捷指令（在 agy 终端内直接粘贴回车即可接入）",
-                        false,
-                    );
-                }
-                app.invalidate_dashboard();
-            });
+    match export_cmd {
+        ExportCommand::CopyStatuslineCommand => {
+            let tui_cmd = DashboardView::format_statusline_tui_command();
+            if copy_text_to_clipboard(hwnd, &tui_cmd) {
+                with_app(|app| {
+                    if let Some(view) = &mut app.dash_view {
+                        view.set_banner_status(
+                            "已复制 /statusline 快捷指令（在 agy 终端内直接粘贴回车即可接入）",
+                            false,
+                        );
+                    }
+                    app.invalidate_dashboard();
+                });
+            }
+            return;
         }
-        return;
-    }
-
-    if cmd == CMD_EXPORT_STATUSLINE_CFG {
-        let snippet = DashboardView::format_statusline_config_snippet();
-        if copy_text_to_clipboard(hwnd, &snippet) {
-            with_app(|app| {
-                if let Some(view) = &mut app.dash_view {
-                    view.set_banner_status(
-                        "已复制 /statusline 配置 JSON（粘入 ~/.gemini/antigravity-cli/settings.json）",
-                        false,
-                    );
-                }
-                app.invalidate_dashboard();
-            });
+        ExportCommand::CopyStatuslineConfig => {
+            let snippet = DashboardView::format_statusline_config_snippet();
+            if copy_text_to_clipboard(hwnd, &snippet) {
+                with_app(|app| {
+                    if let Some(view) = &mut app.dash_view {
+                        view.set_banner_status(
+                            "已复制 /statusline 配置 JSON（粘入 ~/.gemini/antigravity-cli/settings.json）",
+                            false,
+                        );
+                    }
+                    app.invalidate_dashboard();
+                });
+            }
+            return;
         }
-        return;
+        ExportCommand::SnapshotJson
+        | ExportCommand::SessionsCsv
+        | ExportCommand::DailyCsv
+        | ExportCommand::CallsCsv => {}
     }
 
     let today_str = Local::now().date_naive().format("%Y%m%d").to_string();
-    let (default_name, filter_lbl, filter_pat, ext) = match cmd {
-        CMD_EXPORT_JSON => (
-            format!("gauge-usage-{today_str}.json"),
-            "JSON 文件 (*.json)",
-            "*.json",
-            "json",
-        ),
-        CMD_EXPORT_SESSIONS_CSV => (
-            format!("gauge-sessions-{today_str}.csv"),
-            "CSV 文件 (*.csv)",
-            "*.csv",
-            "csv",
-        ),
-        CMD_EXPORT_DAILY_CSV => (
-            format!("gauge-daily-{today_str}.csv"),
-            "CSV 文件 (*.csv)",
-            "*.csv",
-            "csv",
-        ),
-        CMD_EXPORT_CALLS_CSV => (
-            format!("gauge-calls-{today_str}.csv"),
-            "CSV 文件 (*.csv)",
-            "*.csv",
-            "csv",
-        ),
-        _ => return,
+    let Some(spec) = export_cmd.save_file_spec(&today_str) else {
+        return;
     };
 
-    let Some(path) = prompt_save_file(hwnd, &default_name, filter_lbl, filter_pat, ext) else {
+    let Some(path) = prompt_save_file(
+        hwnd,
+        &spec.default_name,
+        spec.filter_label,
+        spec.filter_pattern,
+        spec.ext,
+    ) else {
         return;
     };
 
     let content = with_app(|app| {
         let view = app.dash_view.as_ref()?;
-        match cmd {
-            CMD_EXPORT_JSON => Some(view.export_snapshot_json(&app.snapshot)),
-            CMD_EXPORT_SESSIONS_CSV => Some(view.export_sessions_csv(Some(&app.snapshot))),
-            CMD_EXPORT_DAILY_CSV => Some(view.export_daily_csv(&app.snapshot)),
-            CMD_EXPORT_CALLS_CSV => Some(view.export_calls_csv(Some(&app.snapshot))),
-            _ => None,
+        match export_cmd {
+            ExportCommand::SnapshotJson => Some(view.export_snapshot_json(&app.snapshot)),
+            ExportCommand::SessionsCsv => Some(view.export_sessions_csv(Some(&app.snapshot))),
+            ExportCommand::DailyCsv => Some(view.export_daily_csv(&app.snapshot)),
+            ExportCommand::CallsCsv => Some(view.export_calls_csv(Some(&app.snapshot))),
+            ExportCommand::CopyStatuslineConfig | ExportCommand::CopyStatuslineCommand => None,
         }
     })
     .flatten();
@@ -4111,7 +4075,9 @@ fn handle_pill_or_tray_context_menu(hwnd: HWND) {
                 CMD_OPEN_DETAIL => toggle_dashboard_safe(),
                 CMD_OPEN_BUDGET_BRIDGE => open_dashboard_to_tab_safe(DashInitialTab::Budget),
                 CMD_OPEN_SESSIONS_TAB => open_dashboard_to_tab_safe(DashInitialTab::Sessions),
-                c if (CMD_QUICK_RESUME_BASE..CMD_QUICK_RESUME_BASE + 5).contains(&c) => {
+                c if (CMD_QUICK_RESUME_BASE..CMD_QUICK_RESUME_BASE + CMD_QUICK_RESUME_COUNT)
+                    .contains(&c) =>
+                {
                     let idx = (c - CMD_QUICK_RESUME_BASE) as usize;
                     if let Some(item) = quick_sessions.get(idx) {
                         with_app(|app| {
@@ -4140,7 +4106,10 @@ fn handle_pill_or_tray_context_menu(hwnd: HWND) {
                         }
                     }
                 }
-                c if (CMD_TERMINAL_PRESET_BASE..CMD_TERMINAL_PRESET_BASE + 8).contains(&c) => {
+                c if (CMD_TERMINAL_PRESET_BASE
+                    ..CMD_TERMINAL_PRESET_BASE + CMD_TERMINAL_PRESET_COUNT)
+                    .contains(&c) =>
+                {
                     let idx = (c - CMD_TERMINAL_PRESET_BASE) as usize;
                     if let Some(&preset) = launcher::TerminalPreset::ALL.get(idx) {
                         with_app(|app| {
@@ -4505,7 +4474,9 @@ fn handle_pill_or_tray_context_menu(hwnd: HWND) {
                         app.persist_and_sync(hwnd);
                     });
                 }
-                c if (CMD_PILL_ITEM_BASE..CMD_PILL_ITEM_BASE + 9).contains(&c) => {
+                c if (CMD_PILL_ITEM_BASE..CMD_PILL_ITEM_BASE + CMD_PILL_ITEM_COUNT)
+                    .contains(&c) =>
+                {
                     let bit = 1u32 << (c - CMD_PILL_ITEM_BASE);
                     with_app(|app| {
                         let next = (app.pill_items ^ bit) & PILL_ITEMS_ALL_MASK;
@@ -4518,7 +4489,7 @@ fn handle_pill_or_tray_context_menu(hwnd: HWND) {
                         }
                     });
                 }
-                c if c >= CMD_MONITOR_BASE => {
+                c if (CMD_MONITOR_BASE..CMD_MONITOR_BASE + CMD_MONITOR_MAX_COUNT).contains(&c) => {
                     with_app(|app| {
                         app.monitor_index = (c - CMD_MONITOR_BASE) as usize;
                         app.custom_pos = None;
