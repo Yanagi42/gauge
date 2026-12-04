@@ -20,6 +20,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::pricing::CostBreakdown;
+use crate::quota::{
+    CodexCreditsSnapshot, CodexQuotaProvider, CodexRateLimitWindow, CodexRateLimitsSnapshot,
+    ProviderQuotaSnapshot, QuotaProvider,
+};
 use crate::sources::{
     clean_single_line, compute_running_hint, is_uuid_like, non_symlink_dir,
     read_header_fingerprint, retain_latest_turn_for_summary, try_seek_for_tail, AdapterPoll,
@@ -104,6 +108,7 @@ struct CachedRollout {
     tool_pool: Arc<[StrId]>,
     summary_data: Option<Arc<SessionSummaryData>>,
     last_step_running: bool,
+    latest_rate_limits: Option<Box<CodexRateLimitsSnapshot>>,
     committed_skipped_lines: usize,
     trailing_skipped_lines: usize,
 }
@@ -135,6 +140,7 @@ pub struct CodexAdapter {
     index_cache: HashMap<String, IndexEntry>,
     /// Lightweight `(title, workspace)` hints populated for all scanned rollouts (including 0-turn).
     session_hints: HashMap<String, (String, String)>,
+    quota_provider: CodexQuotaProvider,
     summary_only: bool,
     has_scanned: bool,
     last_found_root: bool,
@@ -148,10 +154,16 @@ impl CodexAdapter {
             index_sig: None,
             index_cache: HashMap::new(),
             session_hints: HashMap::new(),
+            quota_provider: CodexQuotaProvider::default(),
             summary_only: false,
             has_scanned: false,
             last_found_root: false,
         }
+    }
+
+    /// Returns the freshest official Codex `rate_limits` snapshot seen across scanned rollouts.
+    pub fn latest_rate_limits(&self) -> Option<&CodexRateLimitsSnapshot> {
+        self.quota_provider.latest()
     }
 
     /// Refreshes `<root>/session_index.jsonl` strictly via `SafeFs` when changed.
@@ -279,6 +291,7 @@ impl CodexAdapter {
                 || !self.index_cache.is_empty();
             self.rollout_cache.clear();
             self.session_hints.clear();
+            self.quota_provider.update(None);
             self.index_sig = None;
             self.index_cache.clear();
             self.safe_fs.clear_verified();
@@ -370,6 +383,16 @@ impl CodexAdapter {
         }
         self.safe_fs.retain_verified(&seen_paths);
         self.safe_fs.retain_verified_dirs(&seen_dirs);
+
+        if any_changed {
+            let freshest = CodexQuotaProvider::pick_freshest(
+                self.rollout_cache
+                    .values()
+                    .filter_map(|c| c.latest_rate_limits.as_deref()),
+            )
+            .cloned();
+            self.quota_provider.update(freshest);
+        }
 
         self.has_scanned = true;
         self.last_found_root = true;
@@ -537,6 +560,7 @@ impl SourceAdapter for CodexAdapter {
         if self.summary_only != enabled {
             self.summary_only = enabled;
             self.rollout_cache.clear();
+            self.quota_provider.update(None);
             self.has_scanned = false;
         }
     }
@@ -621,6 +645,10 @@ impl SourceAdapter for CodexAdapter {
                 break;
             }
         }
+    }
+
+    fn latest_quota_snapshot(&self, now_utc: DateTime<Utc>) -> Option<ProviderQuotaSnapshot> {
+        self.quota_provider.snapshot(now_utc)
     }
 }
 
@@ -765,6 +793,7 @@ fn maybe_relevant_rollout_line(trimmed: &str, need_user_msg: bool) -> bool {
         b"\"session_meta\"",
         b"\"turn_context\"",
         b"\"token_count\"",
+        b"\"rate_limits\"",
         b"\"agent_reasoning\"",
         b"\"task_started\"",
         b"\"task_complete\"",
@@ -803,6 +832,15 @@ struct RawCodexTokenInfo {
     model: Option<StrId>,
 }
 
+struct RawCodexRateLimits {
+    limit_id: Option<String>,
+    limit_name: Option<String>,
+    plan_type: Option<String>,
+    primary: Option<CodexRateLimitWindow>,
+    secondary: Option<CodexRateLimitWindow>,
+    credits: Option<CodexCreditsSnapshot>,
+}
+
 struct RawCodexPayload {
     payload_type: Option<String>,
     id: Option<String>,
@@ -817,6 +855,7 @@ struct RawCodexPayload {
     role: Option<String>,
     user_text: Option<String>,
     info: Option<RawCodexTokenInfo>,
+    rate_limits: Option<RawCodexRateLimits>,
 }
 
 struct RawCodexLine {
@@ -906,6 +945,7 @@ impl<'de> de::DeserializeSeed<'de> for CodexPayloadSeed {
                     role: None,
                     user_text: None,
                     info: None,
+                    rate_limits: None,
                 };
                 let mut msg_text: Option<String> = None;
                 let mut text_field: Option<String> = None;
@@ -982,7 +1022,10 @@ impl<'de> de::DeserializeSeed<'de> for CodexPayloadSeed {
                         "info" => {
                             p.info = map.next_value_seed(CodexTokenInfoSeed)?;
                         }
-                        // Skip huge `arguments`, `input`, `output`, `encrypted_content`, `rate_limits`, `summary`, etc.!
+                        "rate_limits" | "rateLimits" => {
+                            p.rate_limits = map.next_value_seed(CodexRateLimitsSeed)?;
+                        }
+                        // Skip huge `arguments`, `input`, `output`, `encrypted_content`, `summary`, etc.!
                         _ => {
                             let _: IgnoredAny = map.next_value()?;
                         }
@@ -1425,6 +1468,488 @@ impl<'de> de::DeserializeSeed<'de> for CodexRawUsageSeed {
     }
 }
 
+struct FlexOptF64(Option<f64>);
+impl<'de> de::Deserialize<'de> for FlexOptF64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FlexOptF64;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("optional float")
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(FlexOptF64(v.is_finite().then_some(v)))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(FlexOptF64(Some(v as f64)))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(FlexOptF64(Some(v as f64)))
+            }
+            fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+                let parsed = s.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+                Ok(FlexOptF64(parsed))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(FlexOptF64(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FlexOptF64(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FlexOptF64(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(FlexOptF64(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct FlexOptI64(Option<i64>);
+impl<'de> de::Deserialize<'de> for FlexOptI64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FlexOptI64;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("optional integer")
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(FlexOptI64(Some(v)))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(FlexOptI64(i64::try_from(v).ok()))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                if v.is_finite() && v >= (i64::MIN as f64) && v <= (i64::MAX as f64) {
+                    Ok(FlexOptI64(Some(v.trunc() as i64)))
+                } else {
+                    Ok(FlexOptI64(None))
+                }
+            }
+            fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+                let t = s.trim();
+                let parsed = t
+                    .parse::<i64>()
+                    .ok()
+                    .or_else(|| t.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.trunc() as i64));
+                Ok(FlexOptI64(parsed))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(FlexOptI64(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FlexOptI64(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FlexOptI64(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(FlexOptI64(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct FlexOptBool(Option<bool>);
+impl<'de> de::Deserialize<'de> for FlexOptBool {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FlexOptBool;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("optional bool")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(FlexOptBool(Some(v)))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(FlexOptBool(None))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(FlexOptBool(Some(v != 0)))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(FlexOptBool(Some(v != 0)))
+            }
+            fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" => Ok(FlexOptBool(Some(true))),
+                    "false" | "0" => Ok(FlexOptBool(Some(false))),
+                    _ => Ok(FlexOptBool(None)),
+                }
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FlexOptBool(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(FlexOptBool(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+fn epoch_to_valid_reset_utc(raw: i64) -> Option<DateTime<Utc>> {
+    const MIN_VALID_EPOCH_SECS: i64 = 1_577_836_800; // 2020-01-01T00:00:00Z
+    if raw <= MIN_VALID_EPOCH_SECS {
+        return None;
+    }
+    if raw > 10_000_000_000 {
+        DateTime::from_timestamp_millis(raw)
+    } else {
+        DateTime::from_timestamp(raw, 0)
+    }
+}
+
+struct FlexResetAt(Option<DateTime<Utc>>);
+impl<'de> de::Deserialize<'de> for FlexResetAt {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FlexResetAt;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("unix epoch or RFC3339 timestamp")
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(FlexResetAt(epoch_to_valid_reset_utc(v)))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(FlexResetAt(
+                    i64::try_from(v).ok().and_then(epoch_to_valid_reset_utc),
+                ))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                if v.is_finite() && v > 0.0 && v <= (i64::MAX as f64) {
+                    Ok(FlexResetAt(epoch_to_valid_reset_utc(v.trunc() as i64)))
+                } else {
+                    Ok(FlexResetAt(None))
+                }
+            }
+            fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+                let t = s.trim();
+                if t.is_empty() {
+                    return Ok(FlexResetAt(None));
+                }
+                if let Ok(dt) = DateTime::parse_from_rfc3339(t) {
+                    let utc = dt.with_timezone(&Utc);
+                    return Ok(FlexResetAt(
+                        (utc.timestamp() > 1_577_836_800).then_some(utc),
+                    ));
+                }
+                if let Ok(n) = t.parse::<i64>() {
+                    return Ok(FlexResetAt(epoch_to_valid_reset_utc(n)));
+                }
+                Ok(FlexResetAt(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(FlexResetAt(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FlexResetAt(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FlexResetAt(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(FlexResetAt(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct FlexOptStringOrNum(Option<String>);
+impl<'de> de::Deserialize<'de> for FlexOptStringOrNum {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FlexOptStringOrNum;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("string or number")
+            }
+            fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+                let t = s.trim();
+                Ok(FlexOptStringOrNum((!t.is_empty()).then(|| t.to_string())))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(FlexOptStringOrNum(Some(v.to_string())))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(FlexOptStringOrNum(Some(v.to_string())))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(FlexOptStringOrNum(
+                    v.is_finite().then(|| format!("{v:.2}")),
+                ))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(FlexOptStringOrNum(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FlexOptStringOrNum(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FlexOptStringOrNum(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(FlexOptStringOrNum(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct CodexRateLimitsSeed;
+impl<'de> de::DeserializeSeed<'de> for CodexRateLimitsSeed {
+    type Value = Option<RawCodexRateLimits>;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<RawCodexRateLimits>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("Codex rate_limits object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut rl = RawCodexRateLimits {
+                    limit_id: None,
+                    limit_name: None,
+                    plan_type: None,
+                    primary: None,
+                    secondary: None,
+                    credits: None,
+                };
+                while let Some(k) = map.next_key::<&str>()? {
+                    match k {
+                        "limit_id" | "limitId" => {
+                            if let OptFlexString(Some(s)) = map.next_value()? {
+                                let t = s.trim();
+                                if !t.is_empty() {
+                                    rl.limit_id = Some(t.to_string());
+                                }
+                            }
+                        }
+                        "limit_name" | "limitName" => {
+                            if let OptFlexString(Some(s)) = map.next_value()? {
+                                let t = s.trim();
+                                if !t.is_empty() {
+                                    rl.limit_name = Some(t.to_string());
+                                }
+                            }
+                        }
+                        "plan_type" | "planType" => {
+                            if let OptFlexString(Some(s)) = map.next_value()? {
+                                let t = s.trim();
+                                if !t.is_empty() {
+                                    rl.plan_type = Some(t.to_string());
+                                }
+                            }
+                        }
+                        "primary" => {
+                            rl.primary = map.next_value_seed(CodexRateLimitWindowSeed)?;
+                        }
+                        "secondary" => {
+                            rl.secondary = map.next_value_seed(CodexRateLimitWindowSeed)?;
+                        }
+                        "credits" => {
+                            rl.credits = map.next_value_seed(CodexCreditsSeed)?;
+                        }
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                if rl.primary.is_some() || rl.secondary.is_some() {
+                    Ok(Some(rl))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct CodexRateLimitWindowSeed;
+impl<'de> de::DeserializeSeed<'de> for CodexRateLimitWindowSeed {
+    type Value = Option<CodexRateLimitWindow>;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<CodexRateLimitWindow>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("Codex rate limit window object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut used_percent: Option<f64> = None;
+                let mut window_minutes: Option<u64> = None;
+                let mut resets_at_utc: Option<DateTime<Utc>> = None;
+                let mut resets_in_seconds: Option<i64> = None;
+
+                while let Some(k) = map.next_key::<&str>()? {
+                    match k {
+                        "used_percent" | "usedPercent" => {
+                            let FlexOptF64(v) = map.next_value()?;
+                            if let Some(p) = v.filter(|p| p.is_finite() && *p >= 0.0) {
+                                used_percent = Some(p);
+                            }
+                        }
+                        "window_minutes" | "windowDurationMins" | "window_duration_mins" => {
+                            let FlexOptI64(v) = map.next_value()?;
+                            if let Some(m) = v.filter(|&m| m > 0) {
+                                window_minutes = Some(m as u64);
+                            }
+                        }
+                        "resets_at" | "resetsAt" | "reset_at" | "resetAt" => {
+                            let FlexResetAt(ts) = map.next_value()?;
+                            if ts.is_some() {
+                                resets_at_utc = ts;
+                            }
+                        }
+                        "resets_in_seconds"
+                        | "resetsInSeconds"
+                        | "reset_in_seconds"
+                        | "resetInSeconds" => {
+                            let FlexOptI64(s) = map.next_value()?;
+                            if let Some(secs) = s.filter(|&x| x >= 0) {
+                                resets_in_seconds = Some(secs);
+                            }
+                        }
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(used_percent.map(|used| CodexRateLimitWindow {
+                    used_percent: used,
+                    window_minutes,
+                    resets_at_utc,
+                    resets_in_seconds,
+                }))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct CodexCreditsSeed;
+impl<'de> de::DeserializeSeed<'de> for CodexCreditsSeed {
+    type Value = Option<CodexCreditsSnapshot>;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<CodexCreditsSnapshot>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("Codex credits object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut c = CodexCreditsSnapshot::default();
+                let mut saw_any = false;
+                while let Some(k) = map.next_key::<&str>()? {
+                    match k {
+                        "has_credits" | "hasCredits" => {
+                            let FlexOptBool(v) = map.next_value()?;
+                            if let Some(b) = v {
+                                c.has_credits = b;
+                                saw_any = true;
+                            }
+                        }
+                        "unlimited" => {
+                            let FlexOptBool(v) = map.next_value()?;
+                            if let Some(b) = v {
+                                c.unlimited = b;
+                                saw_any = true;
+                            }
+                        }
+                        "balance" => {
+                            let FlexOptStringOrNum(s) = map.next_value()?;
+                            if s.is_some() {
+                                c.balance = s;
+                                saw_any = true;
+                            }
+                        }
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(saw_any.then_some(c))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 fn parse_or_tail_rollout_file(
     mut fh: File,
     path: &Path,
@@ -1467,6 +1992,7 @@ fn parse_or_tail_rollout_file(
         tool_pool: Arc::from([]),
         summary_data: None,
         last_step_running: false,
+        latest_rate_limits: None,
         committed_skipped_lines: 0,
         trailing_skipped_lines: 0,
     };
@@ -1663,6 +2189,32 @@ fn parse_rollout_from_offset(
             }
 
             "event_msg" => {
+                // Capture official Codex `rate_limits` even on `info: null` or duplicate
+                // `token_count` heartbeats so quota telemetry is never dropped.
+                if let Some(raw_rl) = payload.rate_limits {
+                    if let Some(captured_at_utc) =
+                        parsed.timestamp_utc.or_else(|| sig.mtime_utc())
+                    {
+                        let cand = CodexRateLimitsSnapshot {
+                            captured_at_utc,
+                            limit_id: raw_rl.limit_id,
+                            limit_name: raw_rl.limit_name,
+                            plan_type: raw_rl.plan_type,
+                            primary: raw_rl.primary,
+                            secondary: raw_rl.secondary,
+                            credits: raw_rl.credits,
+                        };
+                        if cand.has_any_window() {
+                            let should_replace = state
+                                .latest_rate_limits
+                                .as_deref()
+                                .is_none_or(|prev| cand.captured_at_utc >= prev.captured_at_utc);
+                            if should_replace {
+                                state.latest_rate_limits = Some(Box::new(cand));
+                            }
+                        }
+                    }
+                }
                 let ev_type = payload.payload_type.as_deref().unwrap_or("");
                 match ev_type {
                     "user_message" => {
@@ -2302,5 +2854,121 @@ mod tests {
         );
         assert_eq!(res.sessions[0].workspace, "(未知工作区)");
         assert_eq!(res.sessions[0].turns[0].model_str(), "unknown");
+    }
+
+    #[test]
+    fn test_rate_limits_parsing_primary_secondary_resets_and_credits() {
+        let root = TempRoot::new("rate_limits");
+        root.write(
+            "sessions/2026/11/24/rollout-rl-1.jsonl",
+            concat!(
+                r#"{"timestamp":"2026-11-24T10:00:00Z","type":"session_meta","payload":{"id":"sess-rl","cwd":"/repo","source":"cli"}}"#, "\n",
+                // `info: null` line with partial primary-only rate_limits
+                r#"{"timestamp":"2026-11-24T10:00:02Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"primary":{"used_percent":12}}}}"#, "\n",
+                // Full snake_case payload with primary + secondary + unix epoch resets_at + plan_type + credits
+                r#"{"timestamp":"2026-11-24T10:05:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":200,"output_tokens":100}},"rate_limits":{"limit_id":"codex","plan_type":"plus","primary":{"used_percent":37.5,"window_minutes":300,"resets_at":1795528800},"secondary":{"used_percent":18.0,"window_minutes":10080,"resets_at":1796047200},"credits":{"has_credits":true,"unlimited":false,"balance":"9.25"}}}}"#, "\n",
+                // Null / malformed rate_limits later must NOT clobber valid snapshot or add skipped lines
+                r#"{"timestamp":"2026-11-24T10:06:00Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":null}}"#, "\n",
+                r#"{"timestamp":"2026-11-24T10:06:30Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"primary":null,"secondary":{}}}}"#, "\n",
+            ),
+        );
+
+        let mut adapter = CodexAdapter::new(root.path().to_path_buf());
+        let res = adapter.scan(scan_now());
+        assert_eq!(res.skipped_lines, 0);
+        assert_eq!(res.sessions.len(), 1);
+
+        let rl = adapter
+            .latest_rate_limits()
+            .expect("parsed codex rate_limits");
+        assert_eq!(
+            rl.captured_at_utc,
+            DateTime::parse_from_rfc3339("2026-11-24T10:05:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+        assert_eq!(rl.limit_id.as_deref(), Some("codex"));
+        assert_eq!(rl.plan_type.as_deref(), Some("plus"));
+
+        let prim = rl.primary.as_ref().expect("primary window");
+        assert!((prim.used_percent - 37.5).abs() < 1e-6);
+        assert_eq!(prim.window_minutes, Some(300));
+        assert_eq!(prim.resets_at_utc, DateTime::from_timestamp(1795528800, 0));
+
+        let sec = rl.secondary.as_ref().expect("secondary window");
+        assert!((sec.used_percent - 18.0).abs() < 1e-6);
+        assert_eq!(sec.window_minutes, Some(10080));
+        assert_eq!(sec.resets_at_utc, DateTime::from_timestamp(1796047200, 0));
+
+        let credits = rl.credits.as_ref().expect("credits");
+        assert!(credits.has_credits);
+        assert!(!credits.unlimited);
+        assert_eq!(credits.balance.as_deref(), Some("9.25"));
+
+        // Verify QuotaProvider conversion via SourceAdapter::latest_quota_snapshot
+        let q = adapter
+            .latest_quota_snapshot(DateTime::parse_from_rfc3339("2026-11-24T10:06:00Z").unwrap().with_timezone(&Utc))
+            .expect("provider snapshot");
+        assert_eq!(q.provider, crate::quota::QuotaProviderKind::Codex);
+        assert_eq!(q.plan_tier, "ChatGPT Plus");
+        assert_eq!(q.credits_summary.as_deref(), Some("Credits $9.25"));
+        assert_eq!(q.buckets.len(), 2);
+        assert_eq!(q.buckets[0].id, "codex-5h");
+        assert!((q.buckets[0].remaining_pct().unwrap() - 62.5).abs() < 0.01);
+        assert_eq!(q.buckets[1].id, "codex-weekly");
+        assert!((q.buckets[1].remaining_pct().unwrap() - 82.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_rate_limits_multi_session_freshest_camelcase_tailing_and_null_info_only() {
+        let root = TempRoot::new("rl_multi");
+        // Older session with higher usage
+        root.write(
+            "archived_sessions/rollout-old.jsonl",
+            concat!(
+                r#"{"timestamp":"2026-11-24T08:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500,"cached_input_tokens":0,"output_tokens":50}},"rate_limits":{"primary":{"used_percent":90.0,"window_minutes":300,"resets_at":"2026-11-24T13:00:00Z"}}}}"#, "\n",
+            ),
+        );
+        // Newer 0-turn session (only `info: null` + camelCase + ms epoch timestamp) MUST still win!
+        let p_new = root.write(
+            "sessions/2026/11/24/rollout-new.jsonl",
+            concat!(
+                r#"{"timestamp":"2026-11-24T11:30:00Z","type":"event_msg","payload":{"type":"token_count","info":null,"rateLimits":{"planType":"pro","primary":{"usedPercent":22.0,"windowDurationMins":300,"resetsAt":1795536000000},"secondary":{"usedPercent":7.5,"resetsInSeconds":500000}}}}"#, "\n",
+            ),
+        );
+
+        let mut adapter = CodexAdapter::new(root.path().to_path_buf());
+        let r1 = adapter.scan(scan_now());
+        assert_eq!(r1.skipped_lines, 0);
+        // Only the archived session had billed turns, yet freshest rate_limits comes from rollout-new!
+        assert_eq!(r1.sessions.len(), 1);
+        let rl1 = adapter.latest_rate_limits().expect("freshest from newer file");
+        assert_eq!(rl1.plan_type.as_deref(), Some("pro"));
+        assert!((rl1.primary.as_ref().unwrap().used_percent - 22.0).abs() < 1e-6);
+        assert_eq!(
+            rl1.primary.as_ref().unwrap().resets_at_utc,
+            DateTime::from_timestamp_millis(1795536000000)
+        );
+        assert_eq!(rl1.secondary.as_ref().unwrap().resets_in_seconds, Some(500000));
+
+        // Append fresher rate_limits via byte-offset tailing -> updates immediately!
+        let mut body = fs::read_to_string(&p_new).unwrap();
+        body.push_str(
+            r#"{"timestamp":"2026-11-24T11:45:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":800,"cached_input_tokens":200,"output_tokens":80}},"rate_limits":{"plan_type":"pro","primary":{"used_percent":45.0,"window_minutes":300,"resets_at":1795536000},"secondary":{"used_percent":10.0,"window_minutes":10080}}}}"#,
+        );
+        body.push('\n');
+        fs::write(&p_new, body).unwrap();
+
+        let r2 = adapter.scan(scan_now());
+        assert_eq!(r2.files_reparsed, 1);
+        let rl2 = adapter.latest_rate_limits().expect("updated after tail");
+        assert!((rl2.primary.as_ref().unwrap().used_percent - 45.0).abs() < 1e-6);
+        assert!((rl2.secondary.as_ref().unwrap().used_percent - 10.0).abs() < 1e-6);
+
+        // Removing the newer rollout falls back cleanly to the older rollout's rate_limits.
+        fs::remove_file(&p_new).unwrap();
+        let _ = adapter.scan(scan_now());
+        let rl3 = adapter.latest_rate_limits().expect("fallback to older file");
+        assert!((rl3.primary.as_ref().unwrap().used_percent - 90.0).abs() < 1e-6);
     }
 }

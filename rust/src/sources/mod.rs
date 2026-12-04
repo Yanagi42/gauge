@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use crate::pricing::{CostBreakdown, PricingCatalog};
+use crate::quota::ProviderQuotaSnapshot;
 use crate::stats::{
     intern_str, intern_str_id, is_compaction_model, AgentFamily, LocalTzCache, SourceKind, StrId,
     TokenCounts, TurnRecord,
@@ -1295,6 +1296,12 @@ pub trait SourceAdapter: Send {
     /// (avoids false wakeups from SQLite WAL/SHM or debug directories).
     fn watched_dirs(&self) -> Vec<PathBuf> {
         Vec::new()
+    }
+
+    /// Optional official quota snapshot extracted directly from this adapter's read-only logs
+    /// (e.g., OpenAI Codex CLI `rate_limits` inside rollout JSONL files).
+    fn latest_quota_snapshot(&self, _now_utc: DateTime<Utc>) -> Option<ProviderQuotaSnapshot> {
+        None
     }
 }
 

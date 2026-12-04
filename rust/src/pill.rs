@@ -34,7 +34,7 @@ use crate::launcher::{
     TerminalAvailability, TerminalConfig, TerminalPreset, WtProfileEntry, WtProfileKind,
 };
 use crate::pricing::fmt_cost_compact;
-use crate::quota::{AlertSeverity, QuotaProvenance};
+use crate::quota::{select_primary_provider_bucket, AlertSeverity, QuotaProvenance};
 use crate::stats::{fmt_compact, ScanSnapshot, TokenCounts};
 use crate::telemetry::{
     clamp_pos_to_work_area, compute_dock_pos, compute_top_peek_pos, compute_tray_flyout_pos,
@@ -1078,7 +1078,9 @@ impl PillRenderer {
         mut measure_fn: impl FnMut(&str) -> f32,
     ) -> bool {
         let show_quota = (items & PILL_ITEM_QUOTA) != 0;
-        let now_utc = if show_quota && snapshot.statusline.is_some() {
+        let now_utc = if show_quota
+            && (snapshot.statusline.is_some() || !snapshot.quota_providers.is_empty())
+        {
             Some(Utc::now())
         } else {
             None
@@ -1149,11 +1151,21 @@ impl PillRenderer {
         if show_quota {
             let model_hint = snapshot.active_antigravity_model_hint();
             let official_seg = now_utc.and_then(|now_t| {
-                snapshot
-                    .statusline
-                    .as_ref()
-                    .filter(|s| s.provenance(now_t) != QuotaProvenance::LocalEstimate)
-                    .and_then(|sl| sl.primary_bucket(model_hint))
+                let picked = select_primary_provider_bucket(
+                    &snapshot.quota_providers,
+                    snapshot.preferred_quota_provider(),
+                    model_hint,
+                    now_t,
+                )
+                .map(|(_, b)| b)
+                .or_else(|| {
+                    snapshot
+                        .statusline
+                        .as_ref()
+                        .filter(|s| s.provenance(now_t) != QuotaProvenance::LocalEstimate)
+                        .and_then(|sl| sl.primary_bucket(model_hint))
+                });
+                picked
                     .and_then(|b| b.effective_remaining_pct().map(|rp| (rp, b.is_projected())))
                     .map(|(rem_pct, is_proj)| {
                         let sev = snapshot.budget.classify_quota_remaining(rem_pct);
@@ -2262,6 +2274,7 @@ mod tests {
             agg: crate::stats::aggregate_sessions(&[]),
             statusline: None,
             statusline_changed: false,
+            quota_providers: Vec::new(),
             budget: crate::quota::BudgetConfig::default(),
             budget_changed: false,
             budget_path: None,
@@ -2472,6 +2485,7 @@ mod tests {
             agg: crate::stats::aggregate_sessions(&[]),
             statusline: None,
             statusline_changed: false,
+            quota_providers: Vec::new(),
             budget: crate::quota::BudgetConfig::default(),
             budget_changed: false,
             budget_path: None,

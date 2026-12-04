@@ -42,8 +42,9 @@ use crate::pricing::{
 use crate::quota::{
     default_statusline_config_path, fmt_countdown, format_statusline_settings_snippet,
     format_tui_statusline_command, inspect_default_cli_statusline, load_statusline_config,
-    resolve_agy_statusline_exe_path, save_statusline_config, AlertSeverity, BudgetConfig,
-    CliStatuslineStatus, QuotaProvenance, StatuslineConfig, StatuslineStyle,
+    resolve_agy_statusline_exe_path, save_statusline_config, select_primary_provider_bucket,
+    AlertSeverity, BudgetConfig, CliStatuslineStatus, ProviderQuotaSnapshot, QuotaProvenance,
+    QuotaProviderKind, StatuslineConfig, StatuslineStyle,
 };
 use crate::stats::{
     compute_active_duration_secs, compute_primary_model, filter_snapshot_range, fmt_commas,
@@ -5046,10 +5047,29 @@ impl DashboardView {
             OverviewTopMode::QuotaPace => {
                 let now_utc = Utc::now();
                 let model_hint = snapshot.active_antigravity_model_hint();
-                let prov = snapshot
-                    .statusline
-                    .as_ref()
-                    .map(|s| s.provenance(now_utc))
+                let fallback_agy: Vec<ProviderQuotaSnapshot> = if snapshot.quota_providers.is_empty() {
+                    snapshot
+                        .statusline
+                        .as_ref()
+                        .filter(|s| !s.buckets.is_empty())
+                        .map(|s| vec![s.to_provider_snapshot()])
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let providers: &[ProviderQuotaSnapshot] = if !snapshot.quota_providers.is_empty() {
+                    &snapshot.quota_providers
+                } else {
+                    &fallback_agy
+                };
+                let primary_pick = select_primary_provider_bucket(
+                    providers,
+                    snapshot.preferred_quota_provider(),
+                    model_hint,
+                    now_utc,
+                );
+                let prov = primary_pick
+                    .map(|(ps, _)| ps.provenance(now_utc))
                     .unwrap_or(QuotaProvenance::LocalEstimate);
                 let prov_col = match prov {
                     QuotaProvenance::OfficialLive => theme.sage,
@@ -5076,12 +5096,6 @@ impl DashboardView {
                 let inner_w = right_w - 32.0;
                 let mut cy = tr.top + 32.0;
 
-                let has_official = snapshot
-                    .statusline
-                    .as_ref()
-                    .map(|s| s.provenance(now_utc) != QuotaProvenance::LocalEstimate)
-                    .unwrap_or(false);
-
                 let today_key = today.format("%Y-%m-%d").to_string();
                 let cur_wk = iso_week_key(today);
                 let today_usd = snapshot
@@ -5097,77 +5111,130 @@ impl DashboardView {
                     .map(|c| c.cost.total_usd())
                     .unwrap_or(0.0);
 
-                if has_official {
-                    if let Some(sl) = snapshot.statusline.as_ref() {
-                        let show_buckets: Vec<_> = sl
-                            .prioritized_active_buckets(model_hint)
-                            .into_iter()
-                            .take(2)
-                            .collect();
-                        for b in &show_buckets {
-                            let rem_pct = b.effective_remaining_pct().unwrap_or(0.0);
-                            let used_pct = b.effective_used_pct().unwrap_or(0.0);
-                            let time_pct = b.time_elapsed_pct(sl.captured_at_utc, now_utc).map(|v| v as f32);
-                            let rem_str = b
-                                .live_remaining_secs(sl.captured_at_utc, now_utc)
-                                .map(fmt_countdown)
-                                .unwrap_or_else(|| "-".into());
-                            let sev = snapshot.budget.classify_quota_remaining(rem_pct);
-                            let bar_col = match sev {
-                                AlertSeverity::Critical => theme.danger,
-                                AlertSeverity::Warn => theme.warn,
-                                AlertSeverity::Normal => theme.sage,
-                            };
-                            let rem_lbl = if b.is_projected() {
-                                let off_pct = b.remaining_pct().unwrap_or(rem_pct);
-                                format!("剩 ~{:.0}% (官{:.0}%) · {}后重置", rem_pct, off_pct, rem_str)
-                            } else {
-                                format!("剩 {:.0}% · {}后重置", rem_pct, rem_str)
-                            };
-                            draw_text(rt, &b.label, &fonts.mono_small, rect_f(inner_l, cy, inner_w * 0.40, 14.0), theme.text);
-                            draw_text(
-                                rt,
-                                &rem_lbl,
-                                &fonts.mono_small_right,
-                                rect_f(inner_l + inner_w * 0.36, cy, inner_w * 0.64, 14.0),
-                                bar_col,
-                            );
-                            draw_pace_bar(rt, theme, rect_f(inner_l, cy + 16.0, inner_w, 5.0), used_pct as f32, time_pct, bar_col);
-                            cy += 27.0;
-                        }
-                        let foot = if snapshot.budget.daily_usd > 0.0 || snapshot.budget.weekly_usd > 0.0 {
-                            let mut parts = Vec::new();
-                            if snapshot.budget.daily_usd > 0.0 {
-                                parts.push(format!(
-                                    "今日 {}/${:.0}",
-                                    fmt_usd_compact(today_usd),
-                                    snapshot.budget.daily_usd
-                                ));
-                            }
-                            if snapshot.budget.weekly_usd > 0.0 {
-                                parts.push(format!(
-                                    "本周 {}/${:.0}",
-                                    fmt_usd_compact(week_usd),
-                                    snapshot.budget.weekly_usd
-                                ));
-                            }
-                            format!("全源预算 · {}", parts.join(" · "))
-                        } else {
-                            let obs_age = fmt_duration_short(
-                                sl.effective_observed_age_secs(model_hint, now_utc).max(0) as u64,
-                            );
-                            let proj_delta = sl
-                                .primary_bucket(model_hint)
-                                .filter(|b| b.is_projected() && b.delta_units_since_anchor > 0.0)
-                                .map(|b| b.delta_units_since_anchor);
-                            if let Some(du) = proj_delta {
-                                format!("官方锚点 {}前 · 本机新增 ${:.1} 实时推演", obs_age, du)
-                            } else {
-                                format!("Antigravity CLI /statusline 已同步 · 锚点 {}前", obs_age)
-                            }
-                        };
-                        draw_text(rt, &foot, &fonts.ui_micro, rect_f(inner_l, (split_y - 17.0).max(cy), inner_w, 14.0), theme.sub);
+                if let Some((primary_ps, _)) = primary_pick {
+                    let mut show_buckets: Vec<(&ProviderQuotaSnapshot, &crate::quota::QuotaBucket)> =
+                        Vec::with_capacity(2);
+                    let prim_hint = if primary_ps.provider == QuotaProviderKind::Antigravity {
+                        model_hint
+                    } else {
+                        None
+                    };
+                    for b in primary_ps
+                        .prioritized_active_buckets(prim_hint, now_utc)
+                        .into_iter()
+                        .take(2)
+                    {
+                        show_buckets.push((primary_ps, b));
                     }
+                    if show_buckets.len() < 2 {
+                        for other in providers {
+                            if other.provider == primary_ps.provider
+                                || other.provenance(now_utc) == QuotaProvenance::LocalEstimate
+                            {
+                                continue;
+                            }
+                            let ohint = if other.provider == QuotaProviderKind::Antigravity {
+                                model_hint
+                            } else {
+                                None
+                            };
+                            if let Some(b) = other.primary_bucket(ohint, now_utc) {
+                                show_buckets.push((other, b));
+                                if show_buckets.len() >= 2 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    for (ps, b) in &show_buckets {
+                        let rem_pct = b.effective_remaining_pct().unwrap_or(0.0);
+                        let used_pct = b.effective_used_pct().unwrap_or(0.0);
+                        let time_pct = b.time_elapsed_pct(ps.captured_at_utc, now_utc).map(|v| v as f32);
+                        let rem_str = b
+                            .live_remaining_secs(ps.captured_at_utc, now_utc)
+                            .map(fmt_countdown)
+                            .unwrap_or_else(|| "-".into());
+                        let sev = snapshot.budget.classify_quota_remaining(rem_pct);
+                        let bar_col = match sev {
+                            AlertSeverity::Critical => theme.danger,
+                            AlertSeverity::Warn => theme.warn,
+                            AlertSeverity::Normal => theme.sage,
+                        };
+                        let rem_lbl = if b.is_projected() {
+                            let off_pct = b.remaining_pct().unwrap_or(rem_pct);
+                            format!("剩 ~{:.0}% (官{:.0}%) · {}后重置", rem_pct, off_pct, rem_str)
+                        } else {
+                            format!("剩 {:.0}% · {}后重置", rem_pct, rem_str)
+                        };
+                        draw_text(rt, &b.label, &fonts.mono_small, rect_f(inner_l, cy, inner_w * 0.40, 14.0), theme.text);
+                        draw_text(
+                            rt,
+                            &rem_lbl,
+                            &fonts.mono_small_right,
+                            rect_f(inner_l + inner_w * 0.36, cy, inner_w * 0.64, 14.0),
+                            bar_col,
+                        );
+                        draw_pace_bar(rt, theme, rect_f(inner_l, cy + 16.0, inner_w, 5.0), used_pct as f32, time_pct, bar_col);
+                        cy += 27.0;
+                    }
+                    let foot = if snapshot.budget.daily_usd > 0.0 || snapshot.budget.weekly_usd > 0.0 {
+                        let mut parts = Vec::new();
+                        if snapshot.budget.daily_usd > 0.0 {
+                            parts.push(format!(
+                                "今日 {}/${:.0}",
+                                fmt_usd_compact(today_usd),
+                                snapshot.budget.daily_usd
+                            ));
+                        }
+                        if snapshot.budget.weekly_usd > 0.0 {
+                            parts.push(format!(
+                                "本周 {}/${:.0}",
+                                fmt_usd_compact(week_usd),
+                                snapshot.budget.weekly_usd
+                            ));
+                        }
+                        format!("全源预算 · {}", parts.join(" · "))
+                    } else if primary_ps.provider == QuotaProviderKind::Antigravity {
+                        let obs_age = fmt_duration_short(
+                            primary_ps
+                                .effective_observed_age_secs(model_hint, now_utc)
+                                .max(0) as u64,
+                        );
+                        let proj_delta = primary_ps
+                            .primary_bucket(model_hint, now_utc)
+                            .filter(|b| b.is_projected() && b.delta_units_since_anchor > 0.0)
+                            .map(|b| b.delta_units_since_anchor);
+                        if let Some(du) = proj_delta {
+                            format!("官方锚点 {}前 · 本机新增 ${:.1} 实时推演", obs_age, du)
+                        } else {
+                            format!("Antigravity CLI /statusline 已同步 · 锚点 {}前", obs_age)
+                        }
+                    } else {
+                        let obs_age = fmt_duration_short(
+                            primary_ps
+                                .effective_observed_age_secs(None, now_utc)
+                                .max(0) as u64,
+                        );
+                        let mut extra = Vec::new();
+                        if !primary_ps.plan_tier.is_empty() {
+                            extra.push(primary_ps.plan_tier.as_str());
+                        }
+                        if let Some(cred) = primary_ps.credits_summary.as_deref() {
+                            extra.push(cred);
+                        }
+                        if extra.is_empty() {
+                            format!("{} 已同步 · 锚点 {}前", primary_ps.source_note, obs_age)
+                        } else {
+                            format!(
+                                "{} ({}) · 锚点 {}前",
+                                primary_ps.provider.label_full(),
+                                extra.join(" · "),
+                                obs_age
+                            )
+                        }
+                    };
+                    draw_text(rt, &foot, &fonts.ui_micro, rect_f(inner_l, (split_y - 17.0).max(cy), inner_w, 14.0), theme.sub);
                 } else if snapshot.budget.daily_usd > 0.0 || snapshot.budget.weekly_usd > 0.0 {
                     let (lbl, spent, cap) = if snapshot.budget.daily_usd > 0.0 {
                         ("今日预算 (全源)", today_usd, snapshot.budget.daily_usd)
@@ -7734,10 +7801,33 @@ impl DashboardView {
         let tbl_r = rect_f(body.left, edit_c.bottom + 12.0, bw, (body.bottom - edit_c.bottom - 12.0).max(110.0));
         let mut rows: Vec<Vec<String>> = Vec::new();
 
-        // 1) Official /statusline quota buckets (when bridged)
-        if let Some(sl) = snapshot.statusline.as_ref() {
-            let prov = sl.provenance(now_utc);
-            for b in sl.prioritized_active_buckets(model_hint) {
+        // 1) Official provider quota buckets (Antigravity `/statusline`, Codex `rate_limits`, etc.)
+        let fallback_agy: Vec<ProviderQuotaSnapshot> = if snapshot.quota_providers.is_empty() {
+            snapshot
+                .statusline
+                .as_ref()
+                .filter(|s| !s.buckets.is_empty())
+                .map(|s| vec![s.to_provider_snapshot()])
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let providers: &[ProviderQuotaSnapshot] = if !snapshot.quota_providers.is_empty() {
+            &snapshot.quota_providers
+        } else {
+            &fallback_agy
+        };
+        for ps in providers {
+            let prov = ps.provenance(now_utc);
+            if prov == QuotaProvenance::LocalEstimate {
+                continue;
+            }
+            let p_hint = if ps.provider == QuotaProviderKind::Antigravity {
+                model_hint
+            } else {
+                None
+            };
+            for b in ps.prioritized_active_buckets(p_hint, now_utc) {
                 let rem_s = match (b.effective_remaining_pct(), b.remaining_pct(), b.is_projected()) {
                     (Some(eff), Some(off), true) => format!("~{:.0}% (官{:.0}%)", eff, off),
                     (Some(eff), _, _) => format!("剩 {:.0}%", eff),
@@ -7749,7 +7839,7 @@ impl DashboardView {
                     _ => "-".into(),
                 };
                 let reset_s = b
-                    .live_remaining_secs(sl.captured_at_utc, now_utc)
+                    .live_remaining_secs(ps.captured_at_utc, now_utc)
                     .map(|s| format!("{}后重置", fmt_countdown(s)))
                     .unwrap_or_else(|| "-".into());
                 let st_s = match b
@@ -7761,16 +7851,21 @@ impl DashboardView {
                     Some(AlertSeverity::Normal) => "正常",
                     None => "-",
                 };
-                let row_prov = if b.is_projected() {
+                let base_prov = if b.is_projected() {
                     QuotaProvenance::OfficialProjected.label_cn()
                 } else if prov == QuotaProvenance::OfficialProjected {
                     QuotaProvenance::OfficialLive.label_cn()
                 } else {
                     prov.label_cn()
                 };
+                let row_prov = if ps.provider == QuotaProviderKind::Antigravity {
+                    base_prov.to_string()
+                } else {
+                    format!("{base_prov} · {}", ps.provider.label_short())
+                };
                 rows.push(vec![
                     b.label.clone(),
-                    row_prov.to_string(),
+                    row_prov,
                     rem_s,
                     used_s,
                     reset_s,
@@ -10362,6 +10457,7 @@ mod tests {
             agg,
             statusline: None,
             statusline_changed: false,
+            quota_providers: Vec::new(),
             budget: BudgetConfig::default(),
             budget_changed: false,
             budget_path: None,
@@ -10743,6 +10839,7 @@ mod tests {
             agg: all_agg,
             statusline: None,
             statusline_changed: false,
+            quota_providers: Vec::new(),
             budget: BudgetConfig::default(),
             budget_changed: false,
             budget_path: None,
@@ -10928,6 +11025,7 @@ mod tests {
             agg: all_agg,
             statusline: None,
             statusline_changed: false,
+            quota_providers: Vec::new(),
             budget: BudgetConfig::default(),
             budget_changed: false,
             budget_path: None,
@@ -11433,6 +11531,7 @@ mod tests {
             agg,
             statusline: None,
             statusline_changed: false,
+            quota_providers: Vec::new(),
             budget: BudgetConfig::default(),
             budget_changed: false,
             budget_path: None,
@@ -11641,6 +11740,7 @@ mod tests {
             agg,
             statusline: None,
             statusline_changed: false,
+            quota_providers: Vec::new(),
             budget: BudgetConfig::default(),
             budget_changed: false,
             budget_path: None,
@@ -11810,6 +11910,7 @@ mod tests {
             agg,
             statusline: None,
             statusline_changed: false,
+            quota_providers: Vec::new(),
             budget: BudgetConfig::default(),
             budget_changed: false,
             budget_path: None,

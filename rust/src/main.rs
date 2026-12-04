@@ -2370,15 +2370,27 @@ impl AppState {
             stats::fmt_compact(tc.total_tokens()),
             pricing::fmt_cost_compact(&tc.cost, tc.calls),
         );
-        if let Some(sl) = &snapshot.statusline {
-            let model_hint = snapshot.active_antigravity_model_hint();
-            if let Some(b) = sl.primary_bucket(model_hint) {
-                if let Some(rp) = b.effective_remaining_pct() {
-                    if b.is_projected() {
-                        tip.push_str(&format!(" · {} ~{:.0}%", b.label, rp));
-                    } else {
-                        tip.push_str(&format!(" · {} {:.0}%", b.label, rp));
-                    }
+        let now_utc = Utc::now();
+        let model_hint = snapshot.active_antigravity_model_hint();
+        let picked = quota::select_primary_provider_bucket(
+            &snapshot.quota_providers,
+            snapshot.preferred_quota_provider(),
+            model_hint,
+            now_utc,
+        )
+        .map(|(_, b)| b)
+        .or_else(|| {
+            snapshot
+                .statusline
+                .as_ref()
+                .and_then(|sl| sl.primary_bucket(model_hint))
+        });
+        if let Some(b) = picked {
+            if let Some(rp) = b.effective_remaining_pct() {
+                if b.is_projected() {
+                    tip.push_str(&format!(" · {} ~{:.0}%", b.label, rp));
+                } else {
+                    tip.push_str(&format!(" · {} {:.0}%", b.label, rp));
                 }
             }
         }
@@ -2403,15 +2415,28 @@ impl AppState {
             .get(&week_key)
             .map(|c| c.cost.total_usd())
             .unwrap_or(0.0);
-        let events = quota::evaluate_alerts(
-            &snapshot.budget,
-            today_key,
-            today_usd,
-            &week_key,
-            week_usd,
-            snapshot.statusline.as_ref(),
-            Utc::now(),
-        );
+        let now_utc = Utc::now();
+        let events = if !snapshot.quota_providers.is_empty() {
+            quota::evaluate_alerts_for_providers(
+                &snapshot.budget,
+                today_key,
+                today_usd,
+                &week_key,
+                week_usd,
+                &snapshot.quota_providers,
+                now_utc,
+            )
+        } else {
+            quota::evaluate_alerts(
+                &snapshot.budget,
+                today_key,
+                today_usd,
+                &week_key,
+                week_usd,
+                snapshot.statusline.as_ref(),
+                now_utc,
+            )
+        };
         let max_sev = events
             .iter()
             .map(|e| e.severity)
@@ -2441,7 +2466,7 @@ impl AppState {
             .get(&week_key)
             .map(|c| c.cost.total_usd())
             .unwrap_or(0.0);
-        let statusline_sig = snapshot.statusline.as_ref().map(|sl| {
+        let statusline_sig = if !snapshot.quota_providers.is_empty() {
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
             if let Some(hint) = snapshot.active_antigravity_model_hint() {
                 for &byte in hint.as_bytes() {
@@ -2449,25 +2474,60 @@ impl AppState {
                     h = h.wrapping_mul(0x0100_0000_01b3);
                 }
             }
-            for b in &sl.buckets {
-                for &byte in b.label.as_bytes() {
-                    h ^= byte as u64;
-                    h = h.wrapping_mul(0x0100_0000_01b3);
-                }
-                let rem_bits = b
-                    .effective_remaining_pct()
-                    .map(|p| (p * 10.0).round() as u64)
-                    .unwrap_or(u64::MAX);
-                h ^= rem_bits ^ u64::from(b.is_projected());
+            if let Some(pref) = snapshot.preferred_quota_provider() {
+                h ^= pref as u64;
                 h = h.wrapping_mul(0x0100_0000_01b3);
             }
-            (
-                sl.captured_at_utc.timestamp(),
-                Utc::now().timestamp() / 60,
-                sl.buckets.len(),
-                h,
-            )
-        });
+            let mut latest_cap = 0i64;
+            let mut total_buckets = 0usize;
+            for ps in &snapshot.quota_providers {
+                latest_cap = latest_cap.max(ps.captured_at_utc.timestamp());
+                total_buckets += ps.buckets.len();
+                h ^= ps.provider as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+                for b in &ps.buckets {
+                    for &byte in b.label.as_bytes() {
+                        h ^= byte as u64;
+                        h = h.wrapping_mul(0x0100_0000_01b3);
+                    }
+                    let rem_bits = b
+                        .effective_remaining_pct()
+                        .map(|p| (p * 10.0).round() as u64)
+                        .unwrap_or(u64::MAX);
+                    h ^= rem_bits ^ u64::from(b.is_projected()) ^ (u64::from(b.disabled) << 1);
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+            Some((latest_cap, Utc::now().timestamp() / 60, total_buckets, h))
+        } else {
+            snapshot.statusline.as_ref().map(|sl| {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                if let Some(hint) = snapshot.active_antigravity_model_hint() {
+                    for &byte in hint.as_bytes() {
+                        h ^= byte as u64;
+                        h = h.wrapping_mul(0x0100_0000_01b3);
+                    }
+                }
+                for b in &sl.buckets {
+                    for &byte in b.label.as_bytes() {
+                        h ^= byte as u64;
+                        h = h.wrapping_mul(0x0100_0000_01b3);
+                    }
+                    let rem_bits = b
+                        .effective_remaining_pct()
+                        .map(|p| (p * 10.0).round() as u64)
+                        .unwrap_or(u64::MAX);
+                    h ^= rem_bits ^ u64::from(b.is_projected());
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+                (
+                    sl.captured_at_utc.timestamp(),
+                    Utc::now().timestamp() / 60,
+                    sl.buckets.len(),
+                    h,
+                )
+            })
+        };
         let b = &snapshot.budget;
         TrayAlertSig {
             tray_hover_mode,
@@ -2608,7 +2668,10 @@ impl AppState {
         }
 
         // Keep quota staleness fresh on minute rollover even if CPU/RAM telemetry is disabled.
-        if pill_vis && (self.pill_items & PILL_ITEM_QUOTA) != 0 && self.snapshot.statusline.is_some() {
+        if pill_vis
+            && (self.pill_items & PILL_ITEM_QUOTA) != 0
+            && (self.snapshot.statusline.is_some() || !self.snapshot.quota_providers.is_empty())
+        {
             let minute = Utc::now().timestamp() / 60;
             if minute != self.last_quota_minute {
                 self.last_quota_minute = minute;
@@ -7094,6 +7157,7 @@ mod tests {
             agg,
             statusline: None,
             statusline_changed: false,
+            quota_providers: Vec::new(),
             budget: quota::BudgetConfig::default(),
             budget_changed: false,
             budget_path: None,

@@ -16,7 +16,10 @@ use std::time::{Duration, Instant};
 
 use crate::archive::{ArchivedSession, UsageArchive};
 use crate::pricing::{CostBreakdown, ModelRate, PricingCatalog, PricingTableRow};
-use crate::quota::{BudgetConfig, BudgetStore, QuotaFamily, StatuslineReader, StatuslineSnapshot};
+use crate::quota::{
+    BudgetConfig, BudgetStore, ProviderQuotaSnapshot, QuotaFamily, QuotaProvenance,
+    QuotaProviderKind, StatuslineReader, StatuslineSnapshot,
+};
 use crate::session_meta::{SessionMetaStore, SessionUserMeta};
 use crate::sources::{
     build_adapter, default_antigravity_cli_dir, discover_antigravity_sources,
@@ -1378,6 +1381,7 @@ pub struct ScanSnapshot {
     pub agg: AggregatedStats,
     pub statusline: Option<StatuslineSnapshot>,
     pub statusline_changed: bool,
+    pub quota_providers: Vec<ProviderQuotaSnapshot>,
     pub budget: BudgetConfig,
     pub budget_changed: bool,
     pub budget_path: Option<PathBuf>,
@@ -1459,6 +1463,51 @@ impl ScanSnapshot {
             .as_ref()
             .map(|s| s.model_display.as_str())
             .filter(|m| !m.is_empty())
+    }
+
+    /// Returns the preferred official quota provider matching the currently active (running or
+    /// freshest) agent session, or `None` to fall back to freshest live official telemetry.
+    pub fn preferred_quota_provider(&self) -> Option<QuotaProviderKind> {
+        let mut best: Option<(bool, DateTime<Utc>, QuotaProviderKind)> = None;
+        for s in &self.sessions {
+            let kind = match s.source.agent_family() {
+                AgentFamily::Antigravity => QuotaProviderKind::Antigravity,
+                AgentFamily::Codex => QuotaProviderKind::Codex,
+                AgentFamily::ClaudeCode => QuotaProviderKind::ClaudeCode,
+                AgentFamily::GeminiCli => QuotaProviderKind::GeminiCli,
+                AgentFamily::GrokBuild => continue,
+            };
+            if !self.quota_providers.iter().any(|p| p.provider == kind) {
+                continue;
+            }
+            let Some(ts) = s
+                .last_time
+                .map(|t| t.with_timezone(&Utc))
+                .or(s.last_file_mtime_utc)
+            else {
+                continue;
+            };
+            let key = (s.is_running_hint, ts);
+            if best.is_none_or(|(br, bt, _)| key > (br, bt)) {
+                best = Some((s.is_running_hint, ts, kind));
+            }
+        }
+        best.map(|(_, _, k)| k)
+    }
+
+    /// Returns `true` if any official quota provider (Antigravity `/statusline`, Codex `rate_limits`,
+    /// etc.) currently has active non-expired buckets.
+    pub fn has_any_official_quota(&self, now_utc: DateTime<Utc>) -> bool {
+        if self
+            .quota_providers
+            .iter()
+            .any(|p| p.provenance(now_utc) != QuotaProvenance::LocalEstimate)
+        {
+            return true;
+        }
+        self.statusline
+            .as_ref()
+            .is_some_and(|s| s.provenance(now_utc) != QuotaProvenance::LocalEstimate)
     }
 }
 
@@ -1970,7 +2019,9 @@ impl IncrementalScanner {
 
         current.statusline_changed = statusline_changed;
         if statusline_changed {
-            current.statusline = self.build_projected_statusline(scan_now_utc);
+            let sl = self.build_projected_statusline(scan_now_utc);
+            current.quota_providers = self.build_provider_quotas(sl.as_ref(), scan_now_utc);
+            current.statusline = sl;
         }
         current.budget_changed = budget_changed;
         if budget_changed {
@@ -2067,7 +2118,9 @@ impl IncrementalScanner {
 
         current.statusline_changed = statusline_changed;
         if statusline_changed {
-            current.statusline = self.build_projected_statusline(scan_now_utc);
+            let sl = self.build_projected_statusline(scan_now_utc);
+            current.quota_providers = self.build_provider_quotas(sl.as_ref(), scan_now_utc);
+            current.statusline = sl;
         }
         current.budget_changed = budget_changed;
         if budget_changed {
@@ -2927,6 +2980,29 @@ impl IncrementalScanner {
         Some(sl)
     }
 
+    fn build_provider_quotas(
+        &self,
+        statusline: Option<&StatuslineSnapshot>,
+        now_utc: DateTime<Utc>,
+    ) -> Vec<ProviderQuotaSnapshot> {
+        let mut providers: Vec<ProviderQuotaSnapshot> = Vec::new();
+        if let Some(sl) = statusline.filter(|s| !s.buckets.is_empty()) {
+            providers.push(sl.to_provider_snapshot());
+        }
+        for adapter in &self.adapters {
+            if let Some(q) = adapter.latest_quota_snapshot(now_utc) {
+                if let Some(existing) = providers.iter_mut().find(|p| p.provider == q.provider) {
+                    if q.captured_at_utc >= existing.captured_at_utc {
+                        *existing = q;
+                    }
+                } else {
+                    providers.push(q);
+                }
+            }
+        }
+        providers
+    }
+
     fn build_snapshot(
         &self,
         started: Instant,
@@ -2937,13 +3013,16 @@ impl IncrementalScanner {
         files_reparsed: usize,
     ) -> ScanSnapshot {
         let now_utc = Utc::now();
+        let statusline = self.build_projected_statusline(now_utc);
+        let quota_providers = self.build_provider_quotas(statusline.as_ref(), now_utc);
         ScanSnapshot {
             data_dir: self.sources[0].1.clone(),
             data_dirs: self.sources.clone(),
             sessions: self.last_full_sessions.iter().map(|s| (**s).clone()).collect(),
             agg: self.last_agg.clone(),
-            statusline: self.build_projected_statusline(now_utc),
+            statusline,
             statusline_changed,
+            quota_providers,
             budget: self.budget.config(),
             budget_changed,
             budget_path: self.budget.path().map(Path::to_path_buf),
@@ -5557,6 +5636,60 @@ mod tests {
                 < 1e-6,
             "summary_only vs full projection parity mismatch"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_codex_rate_limits_wired_into_scan_snapshot_quota_providers() {
+        let now_utc = Utc::now();
+        let ts = (now_utc - chrono::Duration::seconds(30)).to_rfc3339();
+        let reset_5h = (now_utc + chrono::Duration::hours(4)).timestamp();
+        let reset_7d = (now_utc + chrono::Duration::days(6)).timestamp();
+
+        let base = std::env::temp_dir().join(format!(
+            "gauge_codex_quota_wiring_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let codex_root = base.join("codex");
+        let day_dir = codex_root.join("sessions").join("2026").join("12").join("04");
+        fs::create_dir_all(&day_dir).unwrap();
+        fs::write(
+            day_dir.join("rollout-2026-12-04T10-00-00-11111111-2222-3333-4444-555555555555.jsonl"),
+            format!(
+                concat!(
+                    r#"{{"timestamp":"{ts}","type":"session_meta","payload":{{"id":"codex-q-1","cwd":"C:\\work\\demo","source":"cli"}}}}"#, "\n",
+                    r#"{{"timestamp":"{ts}","type":"turn_context","payload":{{"model":"gpt-5.3-codex"}}}}"#, "\n",
+                    r#"{{"timestamp":"{ts}","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":5000,"cached_input_tokens":3000,"output_tokens":400}}}},"rate_limits":{{"limit_id":"codex","plan_type":"plus","primary":{{"used_percent":28.0,"window_minutes":300,"resets_at":{reset_5h}}},"secondary":{{"used_percent":14.0,"window_minutes":10080,"resets_at":{reset_7d}}}}}}}}}"#, "\n",
+                ),
+                ts = ts,
+                reset_5h = reset_5h,
+                reset_7d = reset_7d,
+            ),
+        )
+        .unwrap();
+
+        let sources = vec![(SourceKind::Codex, codex_root)];
+        let mut full_sc = IncrementalScanner::new_multi(sources.clone(), None, None, None, None, false);
+        let mut sum_sc = IncrementalScanner::new_multi(sources, None, None, None, None, false);
+        sum_sc.set_summary_only(true);
+
+        let full_snap = full_sc.scan();
+        let sum_snap = sum_sc.scan();
+
+        for snap in [&full_snap, &sum_snap] {
+            assert!(snap.has_any_official_quota(now_utc));
+            assert_eq!(snap.preferred_quota_provider(), Some(QuotaProviderKind::Codex));
+            assert_eq!(snap.quota_providers.len(), 1);
+            let q = &snap.quota_providers[0];
+            assert_eq!(q.provider, QuotaProviderKind::Codex);
+            assert_eq!(q.plan_tier, "ChatGPT Plus");
+            assert_eq!(q.provenance(now_utc), QuotaProvenance::OfficialLive);
+            let prim = q.primary_bucket(None, now_utc).expect("codex primary bucket");
+            assert_eq!(prim.id, "codex-5h");
+            assert!((prim.remaining_pct().unwrap() - 72.0).abs() < 0.01);
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
