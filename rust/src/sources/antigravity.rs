@@ -3604,7 +3604,10 @@ impl ExtraBurnQueries {
                 if b.disabled {
                     continue;
                 }
-                if let Some(day_key) = b.anchor_day_key.as_deref() {
+                for day_key in [b.anchor_day_key.as_deref(), b.calib_ref_day_key.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
                     if let Ok(d) = NaiveDate::parse_from_str(day_key, "%Y-%m-%d") {
                         // Only scan back up to yesterday in the fast statusline pass.
                         if d < today_local && (today_local - d).num_days() <= 1 {
@@ -4185,6 +4188,7 @@ pub(crate) fn scan_antigravity_date_metrics(
         session,
         burn_ctx: QuotaBurnContext {
             today_key,
+            today_start_utc: Some(start_utc),
             today_burn,
             since_day_burn,
             window_burn_by_bucket,

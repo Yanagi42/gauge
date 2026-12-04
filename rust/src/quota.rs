@@ -15,8 +15,15 @@ use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 const STATUSLINE_STALE_SECS: i64 = 600; // 10 minutes before official statusline snapshot is marked cached/stale
-const MIN_CALIB_PCT_PER_USD: f64 = 0.02;
+const MIN_CALIB_PCT_PER_USD: f64 = 0.005;
 const MAX_CALIB_PCT_PER_USD: f64 = 80.0;
+const MAX_LONG_WINDOW_PCT_PER_USD: f64 = 20.0;
+const SHORT_WINDOW_MIN_CALIB_DROP_PCT: f64 = 0.4;
+const SHORT_WINDOW_MIN_CALIB_DELTA_UNITS: f64 = 0.50;
+const LONG_WINDOW_MIN_CALIB_DROP_PCT: f64 = 1.0;
+const LONG_WINDOW_MIN_CALIB_DELTA_UNITS: f64 = 5.0;
+const LONG_WINDOW_MIN_PROJ_SAMPLES: u32 = 2;
+const WINDOW_RATE_CAP_HEADROOM: f64 = 1.6;
 const PROJECTION_DISPLAY_THRESHOLD_PCT: f64 = 0.8; // Show ~projection once estimated drop >= 0.8%
 const LAG_UNSCALED_UNITS_THRESHOLD: f64 = 0.5; // $0.50 canonical burn without official change signals lag
 
@@ -280,6 +287,9 @@ impl QuotaFamilyBurn {
 pub struct QuotaBurnContext {
     /// Local calendar date (`YYYY-MM-DD`) of `now`.
     pub today_key: String,
+    /// Optional exact UTC start of `today_key` (local midnight), used for zero-I/O
+    /// in-window burn rate ceiling checks without timezone guesswork.
+    pub today_start_utc: Option<DateTime<Utc>>,
     /// Cumulative Antigravity canonical units on `today_key` up to now.
     pub today_burn: QuotaFamilyBurn,
     /// Optional cumulative Antigravity canonical units across all dates `d >= day_key`
@@ -310,6 +320,38 @@ impl QuotaBurnContext {
             .find(|(id, _)| id.eq_ignore_ascii_case(bucket_id))
             .map(|(_, v)| *v)
     }
+
+    /// Returns a lower bound on local canonical burn strictly inside `[win_start_utc, now]`
+    /// using already-scanned totals (zero extra I/O).
+    pub fn known_in_window_burn(
+        &self,
+        bucket_id: &str,
+        fam: QuotaFamily,
+        win_start_utc: DateTime<Utc>,
+    ) -> Option<f64> {
+        let mut best = self.window_burn(bucket_id).filter(|v| v.is_finite() && *v > 0.0);
+        if fam != QuotaFamily::Other {
+            if let Some(today_start) = self.today_start_utc {
+                if today_start >= win_start_utc {
+                    let t = self.today_burn.get(fam);
+                    if t.is_finite() && t > 0.0 {
+                        best = Some(best.map_or(t, |prev| prev.max(t)));
+                    }
+                }
+                // Conservative 25h margin handles DST transitions when checking yesterday's start.
+                let yesterday_safe_start = today_start - chrono::Duration::hours(25);
+                if yesterday_safe_start >= win_start_utc {
+                    for (_, b) in &self.since_day_burn {
+                        let u = b.get(fam);
+                        if u.is_finite() && u > 0.0 {
+                            best = Some(best.map_or(u, |prev| prev.max(u)));
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -331,6 +373,13 @@ pub struct QuotaBucket {
     pub pct_per_usd: Option<f64>,
     /// Number of real official drop intervals that have refined `pct_per_usd`.
     pub calib_samples: u32,
+    /// Calibration interval start official remaining fraction (kept across sub-threshold drops
+    /// so lagging batch settlements are measured over the full cumulative local burn).
+    pub calib_ref_fraction: Option<f64>,
+    /// Local date (`YYYY-MM-DD`) of `calib_ref_fraction`.
+    pub calib_ref_day_key: Option<String>,
+    /// Cumulative local Antigravity canonical burn units on `calib_ref_day_key` at `calib_ref_fraction`.
+    pub calib_ref_day_units: Option<f64>,
     /// Ephemeral live local projection (in-memory only; never overwrites official `remaining_fraction`).
     pub projected_remaining_fraction: Option<f64>,
     /// Ephemeral local canonical burn units accumulated strictly after `observed_at_utc`.
@@ -434,6 +483,48 @@ impl QuotaBucket {
             Some(r) if r <= 5 * 3600 + 300 => 5 * 3600,
             Some(r) if r <= 86_400 + 300 => 86_400,
             _ => 7 * 86_400,
+        }
+    }
+
+    pub fn is_long_window_at(&self, captured_at: DateTime<Utc>, now_utc: DateTime<Utc>) -> bool {
+        self.inferred_window_secs(self.live_remaining_secs(captured_at, now_utc)) > 86_400
+    }
+
+    pub fn is_long_window_hint(&self) -> bool {
+        let low = self.id.to_ascii_lowercase();
+        if low.contains("5h")
+            || low.contains("5-hour")
+            || low.contains("session")
+            || low.contains("day")
+            || low.contains("daily")
+            || low.contains("24h")
+        {
+            return false;
+        }
+        if low.contains("week") || low.contains("7d") || low.contains("7-day") || low.contains("month") || low.contains("30d") {
+            return true;
+        }
+        self.reset_in_seconds.is_some_and(|r| r > 86_400 + 300)
+    }
+
+    pub fn max_calib_rate_at(&self, captured_at: DateTime<Utc>, now_utc: DateTime<Utc>) -> f64 {
+        if self.is_long_window_at(captured_at, now_utc) {
+            MAX_LONG_WINDOW_PCT_PER_USD
+        } else {
+            MAX_CALIB_PCT_PER_USD
+        }
+    }
+
+    /// Scalar sort key for picking the tightest bucket: gives long-window local projections
+    /// a small 2% hysteresis cushion (capped at official %) so marginal projection jitter
+    /// does not preempt a live short-window pool like `G5h`, while preserving strict total order.
+    fn priority_remaining_pct(&self) -> f64 {
+        let eff = self.effective_remaining_pct().unwrap_or(100.0);
+        if self.is_projected() && self.is_long_window_hint() {
+            let off = self.remaining_pct().unwrap_or(eff);
+            (eff + 2.0).min(off)
+        } else {
+            eff
         }
     }
 
@@ -589,10 +680,9 @@ impl StatuslineSnapshot {
         };
         let pool = if !matched.is_empty() { &matched } else { &active };
         pool.iter().copied().min_by(|a, b| {
-            a.effective_remaining_pct()
-                .unwrap_or(100.0)
-                .partial_cmp(&b.effective_remaining_pct().unwrap_or(100.0))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            a.priority_remaining_pct()
+                .total_cmp(&b.priority_remaining_pct())
+                .then_with(|| a.id.cmp(&b.id))
         })
     }
 
@@ -613,12 +703,7 @@ impl StatuslineSnapshot {
             let b_match = hint_fam != QuotaFamily::Other && b.family() == hint_fam;
             b_match
                 .cmp(&a_match)
-                .then_with(|| {
-                    a.effective_remaining_pct()
-                        .unwrap_or(100.0)
-                        .partial_cmp(&b.effective_remaining_pct().unwrap_or(100.0))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
+                .then_with(|| a.priority_remaining_pct().total_cmp(&b.priority_remaining_pct()))
                 .then_with(|| a.id.cmp(&b.id))
         });
         active
@@ -630,6 +715,25 @@ impl StatuslineSnapshot {
     where
         F: Fn(&str, QuotaFamily) -> Option<f64>,
     {
+        let short_rate_for_family = |buckets: &[QuotaBucket], fam: QuotaFamily, cap_at: DateTime<Utc>| -> Option<f64> {
+            if fam == QuotaFamily::Other {
+                return None;
+            }
+            buckets
+                .iter()
+                .filter(|b| {
+                    !b.disabled
+                        && b.family() == fam
+                        && !b.is_long_window_at(cap_at, now_utc)
+                })
+                .filter_map(|b| b.pct_per_usd.filter(|r| r.is_finite() && *r > 0.0))
+                .reduce(f64::min)
+        };
+        let cap_at = self.captured_at_utc;
+        let short_gemini = short_rate_for_family(&self.buckets, QuotaFamily::Gemini, cap_at);
+        let short_3p = short_rate_for_family(&self.buckets, QuotaFamily::ThirdParty, cap_at);
+        let short_argon = short_rate_for_family(&self.buckets, QuotaFamily::Argon, cap_at);
+
         for b in &mut self.buckets {
             b.projected_remaining_fraction = None;
             b.delta_units_since_anchor = 0.0;
@@ -658,7 +762,30 @@ impl StatuslineSnapshot {
             if official_frac <= 0.0005 {
                 continue;
             }
-            if let Some(rate) = b.pct_per_usd.filter(|r| r.is_finite() && *r > 0.0) {
+            let is_long = b.is_long_window_at(cap_at, now_utc);
+            if is_long && b.calib_samples < LONG_WINDOW_MIN_PROJ_SAMPLES {
+                continue;
+            }
+            let max_rate = b.max_calib_rate_at(cap_at, now_utc);
+            if let Some(mut rate) = b
+                .pct_per_usd
+                .filter(|r| r.is_finite() && (MIN_CALIB_PCT_PER_USD..=max_rate).contains(r))
+            {
+                if is_long {
+                    let fam_short = match fam {
+                        QuotaFamily::Gemini => short_gemini,
+                        QuotaFamily::ThirdParty => short_3p,
+                        QuotaFamily::Argon => short_argon,
+                        QuotaFamily::Other => None,
+                    };
+                    if let Some(sr) = fam_short {
+                        // Reject clearly poisoned legacy long-window slopes that exceed same-family short window.
+                        if rate > sr * 1.05 {
+                            continue;
+                        }
+                        rate = rate.min(sr);
+                    }
+                }
                 let est_drop_pct = delta * rate;
                 if est_drop_pct >= PROJECTION_DISPLAY_THRESHOLD_PCT {
                     let proj = (official_frac - est_drop_pct / 100.0).clamp(0.0, official_frac);
@@ -956,12 +1083,26 @@ fn parse_bucket_obj(id: &str, obj: &Map<String, Value>) -> Option<QuotaBucket> {
         .and_then(Value::as_u64)
         .map(|n| n.min(u32::MAX as u64) as u32)
         .unwrap_or(0);
+    let calib_ref_fraction = obj
+        .get("calib_ref_fraction")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
+    let calib_ref_day_key = obj
+        .get("calib_ref_day_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-')
+        .map(str::to_string);
+    let calib_ref_day_units = obj
+        .get("calib_ref_day_units")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0);
 
     if remaining_fraction.is_none() && remaining_amount.is_none() && !disabled {
         return None;
     }
 
-    Some(QuotaBucket {
+    let mut b = QuotaBucket {
         id: id.to_string(),
         label: friendly_bucket_label(id),
         remaining_fraction: remaining_fraction.map(|f| f.clamp(0.0, 1.0)),
@@ -974,9 +1115,20 @@ fn parse_bucket_obj(id: &str, obj: &Map<String, Value>) -> Option<QuotaBucket> {
         anchor_day_units,
         pct_per_usd,
         calib_samples,
+        calib_ref_fraction,
+        calib_ref_day_key,
+        calib_ref_day_units,
         projected_remaining_fraction: None,
         delta_units_since_anchor: 0.0,
-    })
+    };
+    if b.is_long_window_hint()
+        && b.pct_per_usd
+            .is_some_and(|r| r > MAX_LONG_WINDOW_PCT_PER_USD)
+    {
+        b.pct_per_usd = None;
+        b.calib_samples = 0;
+    }
+    Some(b)
 }
 
 /// Serializes a sanitized statusline bridge state (stripping PII like `email`, `cwd`, `workspace`,
@@ -1018,12 +1170,35 @@ pub fn save_statusline_state(path: &Path, snap: &StatuslineSnapshot) -> Result<(
                 }
             }
             if let Some(rate) = b.pct_per_usd {
-                if rate.is_finite() && (MIN_CALIB_PCT_PER_USD..=MAX_CALIB_PCT_PER_USD).contains(&rate) {
+                let max_rate = if b.is_long_window_hint() {
+                    MAX_LONG_WINDOW_PCT_PER_USD
+                } else {
+                    MAX_CALIB_PCT_PER_USD
+                };
+                if rate.is_finite() && (MIN_CALIB_PCT_PER_USD..=max_rate).contains(&rate) {
                     let rounded = (rate * 10000.0).round() / 10000.0;
                     map.serialize_entry("pct_per_usd", &rounded)?;
                     if b.calib_samples > 0 {
                         map.serialize_entry("calib_samples", &b.calib_samples)?;
                     }
+                }
+            }
+            if let (Some(rf), Some(day), Some(units)) = (
+                b.calib_ref_fraction,
+                b.calib_ref_day_key.as_deref(),
+                b.calib_ref_day_units,
+            ) {
+                if rf.is_finite()
+                    && (0.0..=1.0).contains(&rf)
+                    && !day.is_empty()
+                    && units.is_finite()
+                    && units >= 0.0
+                {
+                    let rf_rounded = (rf * 10000.0).round() / 10000.0;
+                    let u_rounded = (units * 10000.0).round() / 10000.0;
+                    map.serialize_entry("calib_ref_fraction", &rf_rounded)?;
+                    map.serialize_entry("calib_ref_day_key", day)?;
+                    map.serialize_entry("calib_ref_day_units", &u_rounded)?;
                 }
             }
             map.end()
@@ -1150,24 +1325,100 @@ fn refine_pct_per_usd(
     prev_rate: Option<f64>,
     prev_samples: u32,
     sample_rate: f64,
+    max_rate: f64,
 ) -> (Option<f64>, u32) {
-    if !sample_rate.is_finite()
-        || !(MIN_CALIB_PCT_PER_USD..=MAX_CALIB_PCT_PER_USD).contains(&sample_rate)
-    {
+    if !sample_rate.is_finite() || !(MIN_CALIB_PCT_PER_USD..=max_rate).contains(&sample_rate) {
         return (prev_rate, prev_samples);
     }
     match prev_rate.filter(|r| r.is_finite() && *r > 0.0) {
         None => (Some(sample_rate), prev_samples.saturating_add(1)),
         Some(prev) => {
             let ratio = sample_rate / prev;
-            // Guard against cross-device spend creating extreme single-interval distortion.
-            if prev_samples >= 2 && !(0.2..=4.0).contains(&ratio) {
+            // Asymmetric outlier guard:
+            // - Cross-device spend or lagging batch catch-up skews `sample_rate` UPWARD (`ratio > 4.0`),
+            //   so reject extreme upward spikes once calibrated.
+            // - A much LOWER `sample_rate` (`ratio < 0.2`) comes from real local spend that produced
+            //   a small official drop — never hard-reject it (which caused an unbreakable high-slope
+            //   deadlock); instead clamp the per-step downward pull to `0.2x` so true rates converge cleanly.
+            if prev_samples >= 2 && ratio > 4.0 {
                 return (Some(prev), prev_samples);
             }
+            let effective_sample = if prev_samples >= 2 && ratio < 0.2 {
+                (prev * 0.2).max(MIN_CALIB_PCT_PER_USD)
+            } else {
+                sample_rate
+            };
             let alpha = if prev_samples < 3 { 0.45 } else { 0.25 };
-            let blended = (prev * (1.0 - alpha) + sample_rate * alpha)
-                .clamp(MIN_CALIB_PCT_PER_USD, MAX_CALIB_PCT_PER_USD);
+            let blended = (prev * (1.0 - alpha) + effective_sample * alpha)
+                .clamp(MIN_CALIB_PCT_PER_USD, max_rate);
             (Some(blended), prev_samples.saturating_add(1))
+        }
+    }
+}
+
+fn apply_window_burn_rate_cap(
+    b: &mut QuotaBucket,
+    now: DateTime<Utc>,
+    burn_ctx: &QuotaBurnContext,
+) {
+    let Some(rate) = b.pct_per_usd.filter(|r| r.is_finite() && *r > 0.0) else {
+        return;
+    };
+    let Some(rt) = valid_quota_reset_time(b).filter(|t| *t > now) else {
+        return;
+    };
+    let Some(used_pct) = b.used_pct().filter(|u| *u >= 1.0) else {
+        return;
+    };
+    let fam = b.family();
+    if fam == QuotaFamily::Other {
+        return;
+    }
+    let rem_secs = (rt - now).num_seconds().max(0);
+    let win_secs = b.inferred_window_secs(Some(rem_secs));
+    let win_start = rt - chrono::Duration::seconds(win_secs);
+    let min_cap_units = if win_secs > 86_400 { 10.0 } else { 2.0 };
+    let Some(known_units) = burn_ctx
+        .known_in_window_burn(&b.id, fam, win_start)
+        .filter(|u| *u >= min_cap_units)
+    else {
+        return;
+    };
+    let max_rate = b.max_calib_rate_at(now, now);
+    let ceiling = ((used_pct / known_units) * WINDOW_RATE_CAP_HEADROOM)
+        .clamp(MIN_CALIB_PCT_PER_USD, max_rate);
+    if rate > ceiling {
+        b.pct_per_usd = Some(ceiling);
+        // Drop stale sample inertia so subsequent real samples converge rapidly.
+        b.calib_samples = b.calib_samples.min(1);
+    }
+}
+
+/// Enforces the physical invariant that within the same provider family (e.g. `Gemini`),
+/// a longer quota window (`7d` / `30d`) cannot burn faster per dollar than a shorter window (`5h`).
+fn enforce_family_window_rate_hierarchy(buckets: &mut [QuotaBucket], now: DateTime<Utc>) {
+    for fam in [QuotaFamily::Gemini, QuotaFamily::ThirdParty, QuotaFamily::Argon] {
+        let short_rate = buckets
+            .iter()
+            .filter(|b| !b.disabled && b.family() == fam && !b.is_long_window_at(now, now))
+            .filter_map(|b| b.pct_per_usd.filter(|r| r.is_finite() && *r > 0.0))
+            .reduce(f64::min);
+        let Some(sr) = short_rate else {
+            continue;
+        };
+        for b in buckets.iter_mut() {
+            if b.disabled || b.family() != fam || !b.is_long_window_at(now, now) {
+                continue;
+            }
+            if let Some(lr) = b.pct_per_usd {
+                if lr > sr * 1.05 {
+                    // Clearly poisoned long-window slope: wipe so it recalibrates cleanly.
+                    b.pct_per_usd = None;
+                    b.calib_samples = 0;
+                } else if lr > sr {
+                    b.pct_per_usd = Some(sr);
+                }
+            }
         }
     }
 }
@@ -1285,13 +1536,15 @@ pub fn merge_statusline_quota_with_burn(
                         (Some(ir), Some(er)) => {
                             let diff_secs = (er - ir).num_seconds();
                             if diff_secs.abs() <= 180 {
-                                // Same active reset window: quota only decreases monotonically until reset.
-                                (true, existing_fresh && eb_rem < ib_rem - 0.0005)
-                            } else if existing_fresh
-                                && diff_secs > 180
+                                // Same active non-expired reset window: quota only decreases
+                                // monotonically until reset, even if `existing` was saved >10m ago
+                                // (prevents waking a dormant terminal from rolling weekly quota back).
+                                (true, eb_rem < ib_rem - 0.0005)
+                            } else if diff_secs > 180
                                 && ir <= now + chrono::Duration::seconds(60)
                             {
-                                // `incoming` still holds an expired previous window while `existing` rotated into the new window.
+                                // `incoming` still holds an expired previous window while `existing`
+                                // already rotated into a still-active future window.
                                 (false, true)
                             } else {
                                 (false, false)
@@ -1299,8 +1552,8 @@ pub fn merge_statusline_quota_with_burn(
                         }
                         (None, Some(_er)) => {
                             // `incoming` still shows an untouched idle window (e.g. 1970-01-01 @ 100%)
-                            // while another session has already activated it with a future reset time.
-                            (false, existing_fresh && eb_rem < ib_rem - 0.0005)
+                            // while another session has already activated a non-expired future window.
+                            (false, eb_rem < ib_rem - 0.0005)
                         }
                         (None, None) => {
                             // Legacy/countdown-only payloads without explicit RFC3339 reset timestamps.
@@ -1331,10 +1584,15 @@ pub fn merge_statusline_quota_with_burn(
                         ib.observed_at_utc = eb.observed_at_utc.or(Some(ex.captured_at_utc));
                         ib.anchor_day_key = eb.anchor_day_key.clone();
                         ib.anchor_day_units = eb.anchor_day_units;
+                        ib.calib_ref_fraction = eb.calib_ref_fraction;
+                        ib.calib_ref_day_key = eb.calib_ref_day_key.clone();
+                        ib.calib_ref_day_units = eb.calib_ref_day_units;
                         handled_with_eb = true;
                     } else if same_window && (ib_rem - eb_rem).abs() <= 0.0005 {
-                        // Official value did NOT change: keep the true observation anchor untouched
+                        // Official value did NOT change: keep the lower fraction (suppress sub-0.05%
+                        // upward jitter) and keep both live anchor and calibration baseline untouched
                         // so redraws never hide quota staleness or reset local burn projection.
+                        ib.remaining_fraction = Some(ib_rem.min(eb_rem));
                         ib.observed_at_utc = eb.observed_at_utc.or(Some(ex.captured_at_utc));
                         ib.anchor_day_key = eb.anchor_day_key.clone();
                         ib.anchor_day_units = eb.anchor_day_units;
@@ -1346,35 +1604,80 @@ pub fn merge_statusline_quota_with_burn(
                                 }
                             }
                         }
+                        if eb.calib_ref_fraction.is_some()
+                            && eb.calib_ref_day_key.is_some()
+                            && eb.calib_ref_day_units.is_some()
+                        {
+                            ib.calib_ref_fraction = eb.calib_ref_fraction;
+                            ib.calib_ref_day_key = eb.calib_ref_day_key.clone();
+                            ib.calib_ref_day_units = eb.calib_ref_day_units;
+                        } else if ib.anchor_day_key.is_some() && ib.anchor_day_units.is_some() {
+                            ib.calib_ref_fraction = ib.remaining_fraction;
+                            ib.calib_ref_day_key = ib.anchor_day_key.clone();
+                            ib.calib_ref_day_units = ib.anchor_day_units;
+                        }
                         if ib.pct_per_usd.is_none() {
                             ib.pct_per_usd = try_cold_start_rate(ib, now, burn_ctx);
                         }
                         handled_with_eb = true;
                     } else if same_window && ib_rem < eb_rem - 0.0005 {
                         // Official quota genuinely dropped within the same window:
-                        // online-calibrate `pct_per_usd` from the previous anchor, then advance anchor.
-                        let drop_pct = (eb_rem - ib_rem) * 100.0;
-                        if drop_pct >= 0.4 {
-                            if let (Some(ctx), Some(prev_day), Some(prev_units)) = (
-                                burn_ctx,
-                                eb.anchor_day_key.as_deref(),
-                                eb.anchor_day_units,
-                            ) {
-                                if let Some(cum) = ctx.query_since_day(prev_day, fam) {
-                                    let delta_units = (cum - prev_units).max(0.0);
-                                    if delta_units >= 0.15 {
-                                        let sample_rate = drop_pct / delta_units;
+                        // decouple calibration interval baseline (`calib_ref_*`) from the live
+                        // projection anchor (`anchor_day_*`) so sub-threshold batch ticks never
+                        // drop accumulated local spend before the server catches up.
+                        let is_long_window = ib.is_long_window_at(now, now);
+                        let (min_drop_pct, min_delta_units, max_rate) = if is_long_window {
+                            (
+                                LONG_WINDOW_MIN_CALIB_DROP_PCT,
+                                LONG_WINDOW_MIN_CALIB_DELTA_UNITS,
+                                MAX_LONG_WINDOW_PCT_PER_USD,
+                            )
+                        } else {
+                            (
+                                SHORT_WINDOW_MIN_CALIB_DROP_PCT,
+                                SHORT_WINDOW_MIN_CALIB_DELTA_UNITS,
+                                MAX_CALIB_PCT_PER_USD,
+                            )
+                        };
+                        let ref_frac = eb.calib_ref_fraction.unwrap_or(eb_rem);
+                        let ref_day = eb
+                            .calib_ref_day_key
+                            .as_deref()
+                            .or(eb.anchor_day_key.as_deref());
+                        let ref_units = eb.calib_ref_day_units.or(eb.anchor_day_units);
+                        let calib_drop_pct = (ref_frac - ib_rem) * 100.0;
+                        let mut advance_calib_ref = false;
+
+                        if let (Some(ctx), Some(prev_day), Some(prev_units)) =
+                            (burn_ctx, ref_day, ref_units)
+                        {
+                            if let Some(cum) = ctx.query_since_day(prev_day, fam) {
+                                let delta_units = (cum - prev_units).max(0.0);
+                                if calib_drop_pct >= min_drop_pct {
+                                    if delta_units >= min_delta_units {
+                                        let sample_rate = calib_drop_pct / delta_units;
                                         let (new_rate, new_samples) = refine_pct_per_usd(
                                             ib.pct_per_usd,
                                             ib.calib_samples,
                                             sample_rate,
+                                            max_rate,
                                         );
                                         ib.pct_per_usd = new_rate;
                                         ib.calib_samples = new_samples;
                                     }
+                                    // Either calibrated cleanly or saw a large drop with negligible local spend
+                                    // (e.g. cross-device usage): advance baseline so unattributable spend
+                                    // does not bleed into the next calibration interval.
+                                    advance_calib_ref = true;
                                 }
+                            } else {
+                                // Calibration baseline fell outside the lookback horizon; re-seed cleanly.
+                                advance_calib_ref = true;
                             }
+                        } else {
+                            advance_calib_ref = true;
                         }
+
                         if ib.pct_per_usd.is_none() {
                             ib.pct_per_usd = try_cold_start_rate(ib, now, burn_ctx);
                         }
@@ -1384,6 +1687,21 @@ pub fn merge_statusline_quota_with_burn(
                                 ib.anchor_day_key = Some(ctx.today_key.clone());
                                 ib.anchor_day_units = Some(ctx.today_burn.get(fam));
                             }
+                        }
+                        if advance_calib_ref {
+                            if ib.anchor_day_key.is_some() && ib.anchor_day_units.is_some() {
+                                ib.calib_ref_fraction = Some(ib_rem);
+                                ib.calib_ref_day_key = ib.anchor_day_key.clone();
+                                ib.calib_ref_day_units = ib.anchor_day_units;
+                            } else {
+                                ib.calib_ref_fraction = None;
+                                ib.calib_ref_day_key = None;
+                                ib.calib_ref_day_units = None;
+                            }
+                        } else {
+                            ib.calib_ref_fraction = Some(ref_frac);
+                            ib.calib_ref_day_key = ref_day.map(str::to_string);
+                            ib.calib_ref_day_units = ref_units;
                         }
                         handled_with_eb = true;
                     }
@@ -1403,11 +1721,30 @@ pub fn merge_statusline_quota_with_burn(
                     ib.anchor_day_units = Some(ctx.today_burn.get(fam));
                 }
             }
+            if ib.anchor_day_key.is_some() && ib.anchor_day_units.is_some() {
+                ib.calib_ref_fraction = ib.remaining_fraction;
+                ib.calib_ref_day_key = ib.anchor_day_key.clone();
+                ib.calib_ref_day_units = ib.anchor_day_units;
+            }
             if ib.pct_per_usd.is_none() {
                 ib.pct_per_usd = try_cold_start_rate(ib, now, burn_ctx);
             }
         }
     }
+
+    // 1) Wipe clearly poisoned long-window slopes (> same-family short window) before window capping
+    //    so a corrupted weekly rate starts fresh instead of keeping an artificial ceiling prior.
+    enforce_family_window_rate_hierarchy(&mut merged.buckets, now);
+    // 2) Bound any remaining over-estimated slopes by actual in-window cumulative burn.
+    if let Some(ctx) = burn_ctx {
+        for ib in &mut merged.buckets {
+            if !ib.disabled {
+                apply_window_burn_rate_cap(ib, now, ctx);
+            }
+        }
+    }
+    // 3) Re-verify hierarchy in case step 2 lowered a short-window slope below a long-window slope.
+    enforce_family_window_rate_hierarchy(&mut merged.buckets, now);
 
     merged
 }
@@ -2547,6 +2884,9 @@ mod tests {
             anchor_day_units: None,
             pct_per_usd: None,
             calib_samples: 0,
+            calib_ref_fraction: None,
+            calib_ref_day_key: None,
+            calib_ref_day_units: None,
             projected_remaining_fraction: None,
             delta_units_since_anchor: 0.0,
         };
@@ -2654,6 +2994,9 @@ mod tests {
                 anchor_day_units: None,
                 pct_per_usd: None,
                 calib_samples: 0,
+                calib_ref_fraction: None,
+                calib_ref_day_key: None,
+                calib_ref_day_units: None,
                 projected_remaining_fraction: None,
                 delta_units_since_anchor: 0.0,
             }],
@@ -2662,6 +3005,7 @@ mod tests {
         // 1) First observation cold-starts pct_per_usd = 40% / $10.0 = 4.0%/$, anchors at today_burn = $20.0.
         let burn_t0 = QuotaBurnContext {
             today_key: "2026-12-01".into(),
+            today_start_utc: None,
             today_burn: QuotaFamilyBurn {
                 gemini: 20.0,
                 third_party: 0.0,
@@ -2684,6 +3028,7 @@ mod tests {
         let t1 = t0 + chrono::Duration::minutes(5);
         let burn_t1 = QuotaBurnContext {
             today_key: "2026-12-01".into(),
+            today_start_utc: None,
             today_burn: QuotaFamilyBurn {
                 gemini: 22.5,
                 third_party: 0.0,
@@ -2738,6 +3083,7 @@ mod tests {
         let t3 = t2 + chrono::Duration::minutes(20);
         let burn_midnight = QuotaBurnContext {
             today_key: "2026-12-02".into(),
+            today_start_utc: None,
             today_burn: QuotaFamilyBurn {
                 gemini: 1.5,
                 third_party: 0.0,
@@ -2808,6 +3154,9 @@ mod tests {
                     anchor_day_units: None,
                     pct_per_usd: None,
                     calib_samples: 0,
+                    calib_ref_fraction: None,
+                    calib_ref_day_key: None,
+                    calib_ref_day_units: None,
                     projected_remaining_fraction: None,
                     delta_units_since_anchor: 0.0,
                 },
@@ -2824,6 +3173,9 @@ mod tests {
                     anchor_day_units: Some(10.0),
                     pct_per_usd: Some(4.0),
                     calib_samples: 2,
+                    calib_ref_fraction: Some(0.28),
+                    calib_ref_day_key: Some("2026-12-01".into()),
+                    calib_ref_day_units: Some(10.0),
                     projected_remaining_fraction: Some(0.18),
                     delta_units_since_anchor: 2.5,
                 },
@@ -2850,5 +3202,314 @@ mod tests {
         assert_eq!(g_alert.severity, AlertSeverity::Warn);
         assert!(g_alert.message.contains("推演剩 18%"));
         assert!(g_alert.message.contains("官方锚点 28%"));
+    }
+
+    #[test]
+    fn test_weekly_batch_settlement_preserves_calib_ref_and_prevents_slope_inflation() {
+        let t0 = DateTime::parse_from_rfc3339("2026-12-03T16:12:25Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let reset_wk = DateTime::parse_from_rfc3339("2026-12-09T15:47:54Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let today_start = DateTime::parse_from_rfc3339("2026-12-03T16:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let make_wk = |ts: DateTime<Utc>, rem: f64| StatuslineSnapshot {
+            captured_at_utc: ts,
+            plan_tier: "Google AI Ultra".into(),
+            model_display: "Gemini 4 Neon (XHigh)".into(),
+            agent_state: "working".into(),
+            context_used_pct: Some(10.0),
+            context_window_size: Some(1_048_576),
+            official_cost_usd: None,
+            buckets: vec![QuotaBucket {
+                id: "gemini-weekly".into(),
+                label: friendly_bucket_label("gemini-weekly"),
+                remaining_fraction: Some(rem),
+                remaining_amount: None,
+                reset_time_utc: Some(reset_wk),
+                reset_in_seconds: Some((reset_wk - ts).num_seconds().max(0)),
+                disabled: false,
+                observed_at_utc: None,
+                anchor_day_key: None,
+                anchor_day_units: None,
+                pct_per_usd: None,
+                calib_samples: 0,
+                calib_ref_fraction: None,
+                calib_ref_day_key: None,
+                calib_ref_day_units: None,
+                projected_remaining_fraction: None,
+                delta_units_since_anchor: 0.0,
+            }],
+        };
+
+        let burn_at = |units: f64| QuotaBurnContext {
+            today_key: "2026-12-04".into(),
+            today_start_utc: Some(today_start),
+            today_burn: QuotaFamilyBurn {
+                gemini: units,
+                third_party: 0.0,
+                argon: 0.0,
+            },
+            since_day_burn: Vec::new(),
+            window_burn_by_bucket: Vec::new(),
+        };
+
+        // T0: seed anchor & calibration baseline at 84.30% ($11.60).
+        let s0 = merge_statusline_quota_with_burn(&make_wk(t0, 0.8430), None, Some(&burn_at(11.60)));
+        assert!((s0.buckets[0].calib_ref_fraction.unwrap() - 0.8430).abs() < 1e-6);
+        assert!((s0.buckets[0].calib_ref_day_units.unwrap() - 11.60).abs() < 1e-6);
+
+        // T1 (+15m, +$26.95): server lags and only ticks down 0.21% (84.30% -> 84.09%).
+        // Live anchor MUST advance to $38.55, but calib_ref MUST stay at (0.8430, $11.60) so spend isn't lost!
+        let t1 = t0 + chrono::Duration::minutes(15);
+        let s1 = merge_statusline_quota_with_burn(
+            &make_wk(t1, 0.8409),
+            Some(&s0),
+            Some(&burn_at(38.55)),
+        );
+        assert!(s1.buckets[0].pct_per_usd.is_none());
+        assert_eq!(s1.buckets[0].calib_samples, 0);
+        assert!((s1.buckets[0].anchor_day_units.unwrap() - 38.55).abs() < 1e-6);
+        assert!((s1.buckets[0].calib_ref_fraction.unwrap() - 0.8430).abs() < 1e-6);
+        assert!((s1.buckets[0].calib_ref_day_units.unwrap() - 11.60).abs() < 1e-6);
+
+        // Verify calib_ref round-trips cleanly across disk save/load.
+        let tmp = std::env::temp_dir().join(format!("gauge_calib_ref_rt_{}.json", std::process::id()));
+        save_statusline_state(&tmp, &s1).unwrap();
+        let s1_reloaded = load_statusline_state(&tmp).expect("reload calib_ref");
+        let _ = fs::remove_file(&tmp);
+        assert!((s1_reloaded.buckets[0].calib_ref_fraction.unwrap() - 0.8430).abs() < 1e-4);
+        assert!((s1_reloaded.buckets[0].calib_ref_day_units.unwrap() - 11.60).abs() < 1e-4);
+
+        // T2 (+92s, +$4.65): server catches up by -0.68% (84.09% -> 83.41%).
+        // Cumulative drop from calib_ref is 0.89% (< 1.0% weekly min), so still accumulates!
+        let t2 = t1 + chrono::Duration::seconds(92);
+        let s2 = merge_statusline_quota_with_burn(
+            &make_wk(t2, 0.8341),
+            Some(&s1_reloaded),
+            Some(&burn_at(43.20)),
+        );
+        assert!(s2.buckets[0].pct_per_usd.is_none());
+        assert!((s2.buckets[0].calib_ref_fraction.unwrap() - 0.8430).abs() < 1e-4);
+
+        // T3 (+3m, +$5.00): official drops to 83.20% (cumulative 1.10% over $36.60 => 0.03005 %/$).
+        let t3 = t2 + chrono::Duration::minutes(3);
+        let mut s3 = merge_statusline_quota_with_burn(
+            &make_wk(t3, 0.8320),
+            Some(&s2),
+            Some(&burn_at(48.20)),
+        );
+        let rate = s3.buckets[0].pct_per_usd.expect("weekly calibrated");
+        assert!((rate - (1.10 / 36.60)).abs() < 0.002, "expected ~0.030, got {rate}");
+        assert_eq!(s3.buckets[0].calib_samples, 1);
+        assert!((s3.buckets[0].calib_ref_fraction.unwrap() - 0.8320).abs() < 1e-6);
+        assert!((s3.buckets[0].calib_ref_day_units.unwrap() - 48.20).abs() < 1e-6);
+
+        // With only 1 calibration sample, weekly projection stays conservative (disabled) until >= 2 samples.
+        s3.apply_local_projection(|day, fam| burn_at(88.20).query_since_day(day, fam), t3);
+        assert!(!s3.buckets[0].is_projected());
+    }
+
+    #[test]
+    fn test_dormant_terminal_cannot_rollback_same_window_after_stale_gap() {
+        let t_night = DateTime::parse_from_rfc3339("2026-12-03T18:27:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t_morning = t_night + chrono::Duration::hours(8); // >> 10m STATUSLINE_STALE_SECS
+        let reset_wk = DateTime::parse_from_rfc3339("2026-12-09T15:47:54Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let reset_5h_expired = t_night - chrono::Duration::hours(1);
+        let reset_5h_active = t_morning + chrono::Duration::hours(2);
+
+        let make_b = |id: &str, rem: f64, reset: DateTime<Utc>| QuotaBucket {
+            id: id.into(),
+            label: friendly_bucket_label(id),
+            remaining_fraction: Some(rem),
+            remaining_amount: None,
+            reset_time_utc: Some(reset),
+            reset_in_seconds: Some((reset - t_morning).num_seconds().max(0)),
+            disabled: false,
+            observed_at_utc: Some(t_night),
+            anchor_day_key: Some("2026-12-04".into()),
+            anchor_day_units: Some(168.0),
+            pct_per_usd: Some(0.05),
+            calib_samples: 5,
+            calib_ref_fraction: Some(rem),
+            calib_ref_day_key: Some("2026-12-04".into()),
+            calib_ref_day_units: Some(168.0),
+            projected_remaining_fraction: None,
+            delta_units_since_anchor: 0.0,
+        };
+
+        let existing = StatuslineSnapshot {
+            captured_at_utc: t_night,
+            plan_tier: "Google AI Ultra".into(),
+            model_display: "Gemini 4 Neon (XHigh)".into(),
+            agent_state: "idle".into(),
+            context_used_pct: Some(20.0),
+            context_window_size: Some(1_048_576),
+            official_cost_usd: None,
+            buckets: vec![
+                make_b("gemini-weekly", 0.77, reset_wk),
+                make_b("gemini-5h", 0.91, reset_5h_active),
+            ],
+        };
+        // Dormant terminal wakes up 8h later with stale higher weekly (83.34%) and expired old 5h window.
+        let dormant_incoming = StatuslineSnapshot {
+            captured_at_utc: t_morning,
+            plan_tier: "Google AI Ultra".into(),
+            model_display: "Gemini 4 Neon (XHigh)".into(),
+            agent_state: "working".into(),
+            context_used_pct: Some(12.0),
+            context_window_size: Some(1_048_576),
+            official_cost_usd: None,
+            buckets: vec![
+                make_b("gemini-weekly", 0.8334, reset_wk),
+                make_b("gemini-5h", 0.83, reset_5h_expired),
+            ],
+        };
+
+        let merged = merge_statusline_quota_with_burn(&dormant_incoming, Some(&existing), None);
+        let wk = merged.buckets.iter().find(|b| b.id == "gemini-weekly").unwrap();
+        let b5 = merged.buckets.iter().find(|b| b.id == "gemini-5h").unwrap();
+        assert!((wk.remaining_fraction.unwrap() - 0.77).abs() < 1e-6);
+        assert_eq!(wk.observed_at_utc, Some(t_night));
+        assert!((b5.remaining_fraction.unwrap() - 0.91).abs() < 1e-6);
+        assert_eq!(b5.reset_time_utc, Some(reset_5h_active));
+    }
+
+    #[test]
+    fn test_poisoned_weekly_slope_is_unblocked_capped_and_hierarchy_enforced() {
+        // 1) Asymmetric outlier guard: still rejects >4x upward spikes, but allows downward convergence.
+        let (rej_up, s_up) = refine_pct_per_usd(Some(0.05), 10, 0.50, MAX_LONG_WINDOW_PCT_PER_USD);
+        assert!((rej_up.unwrap() - 0.05).abs() < 1e-9);
+        assert_eq!(s_up, 10);
+
+        let (pulled, s_dn) = refine_pct_per_usd(Some(0.676), 79, 0.05, MAX_LONG_WINDOW_PCT_PER_USD);
+        assert!(pulled.unwrap() < 0.55, "must pull down instead of deadlocking at 0.676");
+        assert_eq!(s_dn, 80);
+
+        // 2) Legacy poisoned state: gemini-weekly (0.5434) > gemini-5h (0.2159), 3p-weekly = 24.9783 (> 20.0 cap).
+        let now = DateTime::parse_from_rfc3339("2026-12-04T03:03:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let today_start = DateTime::parse_from_rfc3339("2026-12-03T16:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let reset_wk = DateTime::parse_from_rfc3339("2026-12-09T15:47:54Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let reset_5h = now + chrono::Duration::hours(3);
+
+        let raw_poisoned = format!(
+            r#"{{"schema_version":1,"captured_at":"{}","payload":{{"plan_tier":"Google AI Ultra","model":{{"display_name":"Gemini 4 Neon (XHigh)"}},"agent_state":"working","quota":{{"gemini-5h":{{"remaining_fraction":0.84,"reset_time":"{}","observed_at":"{}","anchor_day_key":"2026-12-04","anchor_day_units":160.0,"pct_per_usd":0.2159,"calib_samples":51}},"gemini-weekly":{{"remaining_fraction":0.8334,"reset_time":"{}","observed_at":"{}","anchor_day_key":"2026-12-04","anchor_day_units":120.0,"pct_per_usd":0.5434,"calib_samples":80}},"3p-weekly":{{"remaining_fraction":1.0,"reset_time":"1970-01-01T00:00:00+00:00","pct_per_usd":24.9783,"calib_samples":1}}}}}}}}"#,
+            now.to_rfc3339(),
+            reset_5h.to_rfc3339(),
+            now.to_rfc3339(),
+            reset_wk.to_rfc3339(),
+            now.to_rfc3339(),
+        );
+        let mut parsed = parse_statusline_payload(&raw_poisoned, now).unwrap();
+        // Parsing immediately scrubs absurd >20.0 long-window rate on 3p-weekly.
+        let p3 = parsed.buckets.iter().find(|b| b.id == "3p-weekly").unwrap();
+        assert!(p3.pct_per_usd.is_none());
+
+        // Even before merge, apply_local_projection refuses to project poisoned weekly > short_rate * 1.05.
+        parsed.apply_local_projection(|_, _| Some(168.0), now);
+        let wk_proj = parsed.buckets.iter().find(|b| b.id == "gemini-weekly").unwrap();
+        assert!(!wk_proj.is_projected());
+        assert!((wk_proj.effective_remaining_pct().unwrap() - 83.34).abs() < 0.05);
+
+        // Merge with real today burn ($168.0): hierarchy check wipes poisoned weekly > 5h.
+        let burn = QuotaBurnContext {
+            today_key: "2026-12-04".into(),
+            today_start_utc: Some(today_start),
+            today_burn: QuotaFamilyBurn {
+                gemini: 168.0,
+                third_party: 0.0,
+                argon: 0.0,
+            },
+            since_day_burn: Vec::new(),
+            window_burn_by_bucket: Vec::new(),
+        };
+        let merged = merge_statusline_quota_with_burn(&parsed, Some(&parsed), Some(&burn));
+        let wk_m = merged.buckets.iter().find(|b| b.id == "gemini-weekly").unwrap();
+        assert!(wk_m.pct_per_usd.is_none());
+        assert_eq!(wk_m.calib_samples, 0);
+
+        // Standalone weekly (no 5h bucket) with $168 spent inside window and only 16.66% used
+        // gets capped by in-window ceiling (16.66 / 168 * 1.6 = 0.1587 %/$) and drops sample inertia.
+        let mut wk_only = parsed.clone();
+        wk_only.buckets.retain(|b| b.id == "gemini-weekly");
+        let capped = merge_statusline_quota_with_burn(&wk_only, Some(&wk_only), Some(&burn));
+        let wk_c = &capped.buckets[0];
+        assert!(wk_c.pct_per_usd.unwrap() < 0.165);
+        assert!(wk_c.calib_samples <= 1);
+    }
+
+    #[test]
+    fn test_primary_bucket_long_window_projection_hysteresis() {
+        let now = DateTime::parse_from_rfc3339("2026-12-04T03:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let make_b = |id: &str, off: f64, proj: Option<f64>| QuotaBucket {
+            id: id.into(),
+            label: friendly_bucket_label(id),
+            remaining_fraction: Some(off),
+            remaining_amount: None,
+            reset_time_utc: Some(now + chrono::Duration::hours(if id.contains("5h") { 2 } else { 120 })),
+            reset_in_seconds: Some(if id.contains("5h") { 7200 } else { 120 * 3600 }),
+            disabled: false,
+            observed_at_utc: Some(now),
+            anchor_day_key: Some("2026-12-04".into()),
+            anchor_day_units: Some(10.0),
+            pct_per_usd: Some(0.05),
+            calib_samples: 4,
+            calib_ref_fraction: Some(off),
+            calib_ref_day_key: Some("2026-12-04".into()),
+            calib_ref_day_units: Some(10.0),
+            projected_remaining_fraction: proj,
+            delta_units_since_anchor: 20.0,
+        };
+
+        // G7d official 83.4% projected slightly to 82.5% vs live G5h 83.2%:
+        // marginal 0.7% projection must NOT preempt live G5h!
+        let snap_marginal = StatuslineSnapshot {
+            captured_at_utc: now,
+            plan_tier: "Google AI Ultra".into(),
+            model_display: "Gemini 4 Neon".into(),
+            agent_state: "working".into(),
+            context_used_pct: Some(20.0),
+            context_window_size: Some(1_048_576),
+            official_cost_usd: None,
+            buckets: vec![
+                make_b("gemini-5h", 0.832, None),
+                make_b("gemini-weekly", 0.834, Some(0.825)),
+            ],
+        };
+        assert_eq!(snap_marginal.primary_bucket(None).unwrap().id, "gemini-5h");
+
+        // When G7d official itself is tighter (82% vs 86%) or projected clearly below (>2% below 5h), G7d wins.
+        let snap_real_tight = StatuslineSnapshot {
+            buckets: vec![
+                make_b("gemini-5h", 0.86, None),
+                make_b("gemini-weekly", 0.82, Some(0.81)),
+            ],
+            ..snap_marginal.clone()
+        };
+        assert_eq!(snap_real_tight.primary_bucket(None).unwrap().id, "gemini-weekly");
+
+        let snap_heavy_drop = StatuslineSnapshot {
+            buckets: vec![
+                make_b("gemini-5h", 0.832, None),
+                make_b("gemini-weekly", 0.834, Some(0.80)),
+            ],
+            ..snap_marginal
+        };
+        assert_eq!(snap_heavy_drop.primary_bucket(None).unwrap().id, "gemini-weekly");
     }
 }
