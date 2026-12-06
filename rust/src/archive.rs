@@ -1,21 +1,28 @@
-//! Lightweight local usage archive (`archive.json`) stored ONLY in the application's own
-//! directory so history survives when Antigravity prunes old sessions from `~/.gemini`.
+//! Lightweight local usage archive stored ONLY in the application's own directory as monthly
+//! shards (`archive/YYYY-MM.json`, plus `archive/undated.json` for timestamp-less sessions) so
+//! history survives when Antigravity prunes old sessions from `~/.gemini` without rewriting cold
+//! historical months on every debounce cycle.
 //!
-//! Safety & Privacy:
-//!   - NEVER writes inside `~/.gemini`, `~/.claude`, or `~/.codex`.
+//! Safety, Privacy & Compatibility:
+//!   - NEVER writes inside `~/.gemini`, `~/.claude`, `~/.codex`, or `~/.grok`.
 //!   - Stores only compact turn telemetry (timestamp, model, token counters, tool names,
 //!     thinking length) and session metadata — never raw prompts or file contents.
 //!   - Live sessions currently on disk ALWAYS take precedence over archived entries,
 //!     guaranteeing zero double-counting.
 //!   - Streaming `serde` reader & writer (zero intermediate `serde_json::Value` DOM or full-file
-//!     `String`), keeping 100% `schema_version: 1` compatibility with `gauge_stats.py`.
+//!     `String`), keeping 100% `schema_version: 1` per-shard compatibility.
+//!   - Smooth backward-compatible migration: when a legacy monolithic `archive.json` is detected,
+//!     it is atomically split into monthly shards, verified key-for-key against disk, and only
+//!     then safely renamed to `archive.json.bak` (zero data loss on crash or read-only runs).
+//!   - Dirty-month-only persistence: idle cycles perform ZERO disk writes, and active sessions
+//!     only rewrite their own month's shard (`archive/YYYY-MM.json`).
 //!   - Zero live-session turn duplication in RAM: persisted live sessions are tracked via a compact
 //!     `LiveArchiveSig` fingerprint and serialized directly from `&[SessionInfo]`.
 
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Datelike, Local, Utc};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
@@ -260,15 +267,185 @@ impl LiveSigMap {
     }
 }
 
+/// Monthly archive shard identifier (`archive/YYYY-MM.json`, or `archive/undated.json`).
+/// Variant ordering places `Undated` before dated months so ascending shard loads let newer
+/// dated shards supersede older/undated entries if a duplicate ever appears after an interrupted move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ShardId {
+    Undated,
+    Month { year: i32, month: u8 },
+}
+
+impl ShardId {
+    pub fn from_utc(dt: DateTime<Utc>) -> Self {
+        Self::Month {
+            year: dt.year(),
+            month: dt.month() as u8,
+        }
+    }
+
+    pub fn from_opt_utc(dt: Option<DateTime<Utc>>) -> Self {
+        dt.map_or(Self::Undated, Self::from_utc)
+    }
+
+    pub fn filename(&self) -> String {
+        match *self {
+            Self::Undated => "undated.json".to_string(),
+            Self::Month { year, month } => format!("{year:04}-{month:02}.json"),
+        }
+    }
+
+    pub fn parse_filename(name: &str) -> Option<Self> {
+        if name == "undated.json" {
+            return Some(Self::Undated);
+        }
+        let stem = name.strip_suffix(".json")?;
+        let bytes = stem.as_bytes();
+        if bytes.len() != 7 || bytes[4] != b'-' {
+            return None;
+        }
+        if !bytes[0..4].iter().all(u8::is_ascii_digit)
+            || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        {
+            return None;
+        }
+        let year: i32 = stem[0..4].parse().ok()?;
+        let month: u8 = stem[5..7].parse().ok()?;
+        if (1..=12).contains(&month) {
+            Some(Self::Month { year, month })
+        } else {
+            None
+        }
+    }
+
+    pub fn path_in(&self, shard_dir: &Path) -> PathBuf {
+        shard_dir.join(self.filename())
+    }
+}
+
+/// Derives the monthly shard directory (`<dir>/archive`) from the legacy companion path
+/// (`<dir>/archive.json`).
+pub fn shard_dir_for_archive_path(path: &Path) -> PathBuf {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+        path.with_extension("")
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn choose_legacy_backup_path(legacy_path: &Path) -> PathBuf {
+    let mut primary = legacy_path.as_os_str().to_os_string();
+    primary.push(".bak");
+    let primary_path = PathBuf::from(primary);
+    if !primary_path.exists() {
+        return primary_path;
+    }
+    let ts = Utc::now().timestamp();
+    let mut fallback = legacy_path.as_os_str().to_os_string();
+    fallback.push(format!(".migrated.{ts}.bak"));
+    PathBuf::from(fallback)
+}
+
+fn is_symlink_path(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+fn discover_shard_files(shard_dir: &Path) -> Vec<(ShardId, PathBuf)> {
+    if crate::sources::stat_dir_fast(shard_dir).is_none() {
+        return Vec::new();
+    }
+    let Ok(rd) = std::fs::read_dir(shard_dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(shard_id) = ShardId::parse_filename(name_str) else {
+            continue;
+        };
+        let path = entry.path();
+        if crate::sources::stat_regular_file_fast(&path).is_some() {
+            found.push((shard_id, path));
+        }
+    }
+    found.sort_unstable_by_key(|(id, _)| *id);
+    found
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskLoc {
+    Legacy,
+    Shard(ShardId),
+}
+
+#[derive(Default)]
+struct ShardMap {
+    by_family: [HashMap<String, DiskLoc>; 5],
+}
+
+impl ShardMap {
+    #[inline]
+    fn get(&self, family: AgentFamily, cid: &str) -> Option<DiskLoc> {
+        self.by_family[family_slot(family)].get(cid).copied()
+    }
+
+    #[inline]
+    fn insert(&mut self, (family, cid): (AgentFamily, String), loc: DiskLoc) -> Option<DiskLoc> {
+        self.by_family[family_slot(family)].insert(cid, loc)
+    }
+
+    fn clear(&mut self) {
+        for m in &mut self.by_family {
+            m.clear();
+        }
+    }
+}
+
+fn shard_for_turns(turns: &[TurnRecord]) -> ShardId {
+    ShardId::from_opt_utc(turns.iter().filter_map(|t| t.timestamp_utc()).max())
+}
+
+fn shard_for_session(s: &SessionInfo) -> ShardId {
+    let ts = s
+        .turns
+        .iter()
+        .filter_map(|t| t.timestamp_utc())
+        .max()
+        .or_else(|| s.last_time.map(|dt| dt.with_timezone(&Utc)))
+        .or_else(|| s.first_time.map(|dt| dt.with_timezone(&Utc)));
+    ShardId::from_opt_utc(ts)
+}
+
+fn shard_for_session_with_summary(
+    s: &SessionInfo,
+    summary: Option<&SessionSummaryData>,
+) -> ShardId {
+    let ts = summary
+        .and_then(|sum| sum.last_time_utc.or(sum.first_time_utc))
+        .or_else(|| s.turns.iter().filter_map(|t| t.timestamp_utc()).max())
+        .or_else(|| s.last_time.map(|dt| dt.with_timezone(&Utc)))
+        .or_else(|| s.first_time.map(|dt| dt.with_timezone(&Utc)));
+    ShardId::from_opt_utc(ts)
+}
+
+fn shard_for_archived(a: &ArchivedSession) -> ShardId {
+    shard_for_turns(&a.turns)
+}
+
 pub struct UsageArchive {
+    /// Legacy companion path (`<dir>/archive.json`); monthly shards live under
+    /// `shard_dir_for_archive_path(path)` (`<dir>/archive/YYYY-MM.json`).
     path: Option<PathBuf>,
     enabled: bool,
     /// When `true`, never retains full historical `TurnRecord` arrays in RAM for pruned sessions
-    /// and flushes updates via streaming raw-JSON pass-through merge (copying unchanged sessions
-    /// verbatim from disk and loading only dirty active sessions one at a time).
+    /// and flushes updates via per-shard streaming raw-JSON pass-through merge (copying unchanged
+    /// sessions verbatim from the dirty shard and loading only dirty active sessions one at a time).
     summary_only: bool,
-    /// Deferred initial load flag: `archive.json` is parsed on first `sync_and_backfill_cached`
-    /// with live-key filtering so live sessions never allocate `TurnRecord` buffers at startup.
+    /// Deferred initial load flag: shards are parsed on first `sync_and_backfill_*` with live-key
+    /// filtering so live sessions never allocate `TurnRecord` buffers at startup.
     loaded: bool,
     /// Archived-only sessions (plus any unpersisted live sessions awaiting their first write).
     /// Once persisted to disk, live sessions are evicted from here into `live_sigs` so zero
@@ -280,9 +457,14 @@ pub struct UsageArchive {
     dirty_live_keys: HashSet<(AgentFamily, String)>,
     /// Compact 48-byte fingerprints for persisted live sessions currently on disk.
     live_sigs: LiveSigMap,
-    /// Keys confirmed present in `archive.json` on disk.
-    on_disk_keys: HashSet<(AgentFamily, String)>,
-    dirty: bool,
+    /// Keys confirmed present on disk, mapped to either legacy `archive.json` or their monthly shard.
+    on_disk_locs: ShardMap,
+    /// Monthly shards that have pending writes (dirty/new sessions or cross-month removals).
+    /// When empty, idle cycles perform ZERO disk writes.
+    dirty_shards: HashSet<ShardId>,
+    /// `true` if a legacy monolithic `archive.json` was observed during a read-only load (or a
+    /// prior migration failed) and should be atomically migrated on the next persistable sync.
+    legacy_pending_migration: bool,
     /// Cached priced materializations of `archived_only` entries for fast scans when pricing is unchanged.
     cached_backfill_pricing_gen: u64,
     cached_backfill_filter: Option<SourceDiscoveryFilter>,
@@ -302,8 +484,9 @@ impl UsageArchive {
             archived_summaries: HashMap::new(),
             dirty_live_keys: HashSet::new(),
             live_sigs: LiveSigMap::default(),
-            on_disk_keys: HashSet::new(),
-            dirty: false,
+            on_disk_locs: ShardMap::default(),
+            dirty_shards: HashSet::new(),
+            legacy_pending_migration: false,
             cached_backfill_pricing_gen: u64::MAX,
             cached_backfill_filter: None,
             cached_backfill_dirty: true,
@@ -320,8 +503,9 @@ impl UsageArchive {
             self.archived_summaries.clear();
             self.dirty_live_keys.clear();
             self.live_sigs = LiveSigMap::default();
-            self.on_disk_keys.clear();
-            self.dirty = false;
+            self.on_disk_locs.clear();
+            self.dirty_shards.clear();
+            self.legacy_pending_migration = false;
             self.cached_backfill.clear();
             self.cached_backfill_summaries.clear();
             self.cached_backfill_dirty = true;
@@ -332,130 +516,342 @@ impl UsageArchive {
         default_companion_path("archive.json")
     }
 
+    pub fn shard_dir(&self) -> Option<PathBuf> {
+        self.path.as_deref().map(shard_dir_for_archive_path)
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        !self.dirty_shards.is_empty()
     }
 
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
 
-    /// Parses `archive.json` via `serde_json::from_slice` with zero-copy borrowed `&str` keys
-    /// (zero intermediate `Value` DOM, ~6.5x faster than `from_reader` + `String` keys).
-    /// When `only_keys` is `Some`, loads only matching keys (used to recover a live session
-    /// that was pruned from disk after being evicted from `archived_only` into `live_sigs`).
-    fn load(&mut self, only_keys: Option<&HashSet<(AgentFamily, String)>>) {
-        let Some(path) = &self.path else { return };
-        if crate::sources::stat_regular_file_fast(path).is_none() {
-            return;
-        }
-        let Ok(bytes) = std::fs::read(path) else { return };
-        let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-        let mut de = serde_json::Deserializer::from_slice(slice);
-        let seed = ArchiveRootSeed {
-            only_keys,
-            out: &mut self.archived_only,
-            on_disk_keys: &mut self.on_disk_keys,
+    /// Returns readable archive files ordered from lowest to highest precedence:
+    /// legacy `archive.json` (if still present) followed by monthly shards in ascending order.
+    fn archive_read_sources(&self) -> (Vec<(DiskLoc, PathBuf)>, bool) {
+        let Some(legacy_path) = &self.path else {
+            return (Vec::new(), false);
         };
-        let _ = de::DeserializeSeed::deserialize(seed, &mut de);
+        let mut sources = Vec::new();
+        let legacy_exists = crate::sources::stat_regular_file_fast(legacy_path).is_some();
+        if legacy_exists {
+            sources.push((DiskLoc::Legacy, legacy_path.clone()));
+        }
+        let shard_dir = shard_dir_for_archive_path(legacy_path);
+        for (shard_id, path) in discover_shard_files(&shard_dir) {
+            sources.push((DiskLoc::Shard(shard_id), path));
+        }
+        (sources, legacy_exists)
+    }
+
+    /// Atomically migrates a legacy monolithic `archive.json` into monthly `archive/YYYY-MM.json`
+    /// shards via lossless raw-JSON byte pass-through, verifies every expected session key can be
+    /// read back from the written shards, and only then renames `archive.json` -> `archive.json.bak`.
+    ///
+    /// Never modifies or removes `archive.json` if parsing, shard writing, or verification fails.
+    fn migrate_legacy_monolith_if_needed(&mut self) -> Result<bool, String> {
+        let Some(legacy_path) = self.path.clone() else {
+            return Ok(false);
+        };
+        if crate::sources::stat_regular_file_fast(&legacy_path).is_none() {
+            self.legacy_pending_migration = false;
+            return Ok(false);
+        }
+        let shard_dir = shard_dir_for_archive_path(&legacy_path);
+        if is_symlink_path(&shard_dir) {
+            return Err(format!("拒绝写入符号链接归档目录: {}", shard_dir.display()));
+        }
+
+        let legacy_bytes =
+            std::fs::read(&legacy_path).map_err(|e| format!("读取旧归档失败: {e}"))?;
+        let raw_spans = scan_archive_session_value_spans_vec(&legacy_bytes)
+            .ok_or_else(|| "旧归档 JSON 结构无效，跳过迁移并保留原文件".to_string())?;
+
+        let mut by_shard: BTreeMap<ShardId, HashMap<(AgentFamily, String), (usize, usize)>> =
+            BTreeMap::new();
+        let mut expected_keys: HashMap<(AgentFamily, String), ShardId> =
+            HashMap::with_capacity(raw_spans.len());
+
+        for (raw_key, val_start, val_end) in raw_spans {
+            let mut de = serde_json::Deserializer::from_slice(&legacy_bytes[val_start..val_end]);
+            let meta = de::DeserializeSeed::deserialize(
+                ArchiveSessionMetaOnlySeed {
+                    raw_key: raw_key.as_str(),
+                },
+                &mut de,
+            )
+            .map_err(|e| format!("解析旧归档会话元数据失败: {e}"))?;
+            if let Some((actual_key, shard_id, turns_count)) = meta {
+                if turns_count == 0 {
+                    continue;
+                }
+                expected_keys.insert(actual_key.clone(), shard_id);
+                by_shard
+                    .entry(shard_id)
+                    .or_default()
+                    .insert(actual_key, (val_start, val_end));
+            }
+        }
+
+        std::fs::create_dir_all(&shard_dir).map_err(|e| format!("无法创建分片目录: {e}"))?;
+        let updated_at = Utc::now().to_rfc3339();
+
+        for (&shard_id, legacy_entries) in &by_shard {
+            let shard_path = shard_id.path_in(&shard_dir);
+            let existing_bytes = if crate::sources::stat_regular_file_fast(&shard_path).is_some() {
+                std::fs::read(&shard_path).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let existing_spans = if !existing_bytes.is_empty() {
+                scan_archive_session_value_spans(&existing_bytes).unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
+
+            let mut all_keys: HashSet<(AgentFamily, String)> =
+                HashSet::with_capacity(existing_spans.len() + legacy_entries.len());
+            for k in existing_spans.keys() {
+                all_keys.insert(k.clone());
+            }
+            for k in legacy_entries.keys() {
+                all_keys.insert(k.clone());
+            }
+            let mut sorted_keys: Vec<(AgentFamily, String)> = all_keys.into_iter().collect();
+            sorted_keys.sort_unstable();
+
+            atomic_write_file_with(&shard_path, true, |bw| {
+                write_raw_passthrough_shard(bw, &sorted_keys, &updated_at, |key| {
+                    if let Some(&(s, e)) = existing_spans.get(key) {
+                        Some(&existing_bytes[s..e])
+                    } else if let Some(&(s, e)) = legacy_entries.get(key) {
+                        Some(&legacy_bytes[s..e])
+                    } else {
+                        None
+                    }
+                })
+            })?;
+        }
+
+        // Strict verification pass: confirm every non-empty legacy session key is readable back
+        // from the written monthly shard files before renaming legacy `archive.json`.
+        let mut verified_keys: HashSet<(AgentFamily, String)> =
+            HashSet::with_capacity(expected_keys.len());
+        for &shard_id in by_shard.keys() {
+            let shard_path = shard_id.path_in(&shard_dir);
+            let verify_bytes =
+                std::fs::read(&shard_path).map_err(|e| format!("校验分片读取失败: {e}"))?;
+            let verify_spans = scan_archive_session_value_spans_vec(&verify_bytes)
+                .ok_or_else(|| format!("校验分片 JSON 解析失败: {}", shard_path.display()))?;
+            for (raw_key, s, e) in verify_spans {
+                let mut de = serde_json::Deserializer::from_slice(&verify_bytes[s..e]);
+                if let Ok(Some((actual_key, _, turns_count))) = de::DeserializeSeed::deserialize(
+                    ArchiveSessionMetaOnlySeed {
+                        raw_key: raw_key.as_str(),
+                    },
+                    &mut de,
+                ) {
+                    if turns_count > 0 {
+                        verified_keys.insert(actual_key);
+                    }
+                }
+            }
+        }
+        for key in expected_keys.keys() {
+            if !verified_keys.contains(key) {
+                return Err(format!(
+                    "旧归档迁移校验失败（缺失会话 {}:{}），已保留原 archive.json",
+                    key.0.as_str(),
+                    key.1
+                ));
+            }
+        }
+
+        let backup_path = choose_legacy_backup_path(&legacy_path);
+        match std::fs::rename(&legacy_path, &backup_path) {
+            Ok(()) => {}
+            Err(_) if !legacy_path.exists() => {
+                // Another concurrent Gauge instance already completed the rename.
+            }
+            Err(e) => {
+                self.legacy_pending_migration = true;
+                return Err(format!("备份旧归档失败（分片已写完校验）: {e}"));
+            }
+        }
+
+        self.legacy_pending_migration = false;
+        for (key, shard_id) in expected_keys {
+            self.on_disk_locs.insert(key, DiskLoc::Shard(shard_id));
+        }
+        Ok(true)
+    }
+
+    /// Selects the minimal set of archive files needed to recover `only_keys`.
+    fn target_sources_for_keys(
+        &self,
+        only_keys: Option<&HashSet<(AgentFamily, String)>>,
+    ) -> Vec<(DiskLoc, PathBuf)> {
+        let (all_sources, _) = self.archive_read_sources();
+        let Some(wanted) = only_keys else {
+            return all_sources;
+        };
+        let mut needed_shards: HashSet<ShardId> = HashSet::new();
+        let mut need_legacy = false;
+        let mut need_all = false;
+        for (fam, cid) in wanted {
+            match self.on_disk_locs.get(*fam, cid) {
+                Some(DiskLoc::Shard(sid)) => {
+                    needed_shards.insert(sid);
+                }
+                Some(DiskLoc::Legacy) => {
+                    need_legacy = true;
+                }
+                None => {
+                    need_all = true;
+                    break;
+                }
+            }
+        }
+        if need_all {
+            return all_sources;
+        }
+        all_sources
+            .into_iter()
+            .filter(|(loc, _)| match loc {
+                DiskLoc::Legacy => need_legacy,
+                DiskLoc::Shard(sid) => needed_shards.contains(sid),
+            })
+            .collect()
+    }
+
+    /// Parses archive shard(s) via `serde_json::from_slice` with zero-copy borrowed `&str` keys.
+    /// When `only_keys` is `Some`, reads only the shard(s) holding the vanished keys.
+    fn load(&mut self, only_keys: Option<&HashSet<(AgentFamily, String)>>) {
+        let sources = self.target_sources_for_keys(only_keys);
+        for (loc, path) in sources {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            let mut de = serde_json::Deserializer::from_slice(slice);
+            let seed = ArchiveRootSeed {
+                only_keys,
+                loc,
+                out: &mut self.archived_only,
+                on_disk_locs: &mut self.on_disk_locs,
+            };
+            let _ = de::DeserializeSeed::deserialize(seed, &mut de);
+        }
         self.cached_backfill_dirty = true;
     }
 
     /// Lazy initial load filtered by `live_keys`:
-    /// - Reads `archive.json` once into a transient byte buffer (dropped immediately on return) so
-    ///   `serde_json::Deserializer::from_slice` borrows all ~200K object keys with zero heap allocs.
+    /// - Reads each archive shard once into a transient byte buffer (dropped immediately) so
+    ///   `serde_json::Deserializer::from_slice` borrows all object keys with zero heap allocs.
     /// - For keys ALREADY present in `live_keys`, computes ONLY their 48-byte `LiveArchiveSig`
-    ///   without allocating any `Vec<TurnRecord>`, `TurnRecord`, or `tool_names` buffers (~6–8 MiB saved!).
+    ///   without allocating any `Vec<TurnRecord>` or `tool_names` buffers.
     /// - For pruned historical keys NOT in `live_keys`, materializes full `ArchivedSession`s for backfill.
     fn load_initial_filtered(&mut self, live_keys: &HashSet<(AgentFamily, &str)>) {
         self.loaded = true;
-        let Some(path) = &self.path else { return };
-        if crate::sources::stat_regular_file_fast(path).is_none() {
-            return;
-        }
-        let Ok(bytes) = std::fs::read(path) else { return };
-        let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-        let mut de = serde_json::Deserializer::from_slice(slice);
-        let mut mismatched: HashSet<(AgentFamily, String)> = HashSet::new();
-        let seed = ArchiveInitialRootSeed {
-            live_keys,
-            archived_only: &mut self.archived_only,
-            live_sigs: &mut self.live_sigs,
-            on_disk_keys: &mut self.on_disk_keys,
-            mismatched: &mut mismatched,
-        };
-        let _ = de::DeserializeSeed::deserialize(seed, &mut de);
-        if !mismatched.is_empty() {
-            let mut de2 = serde_json::Deserializer::from_slice(slice);
-            let seed2 = ArchiveRootSeed {
-                only_keys: Some(&mismatched),
-                out: &mut self.archived_only,
-                on_disk_keys: &mut self.on_disk_keys,
+        let (sources, legacy_exists) = self.archive_read_sources();
+        self.legacy_pending_migration = legacy_exists;
+        for (loc, path) in sources {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
             };
-            let _ = de::DeserializeSeed::deserialize(seed2, &mut de2);
+            let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            let mut de = serde_json::Deserializer::from_slice(slice);
+            let mut mismatched: HashSet<(AgentFamily, String)> = HashSet::new();
+            let seed = ArchiveInitialRootSeed {
+                live_keys,
+                loc,
+                archived_only: &mut self.archived_only,
+                live_sigs: &mut self.live_sigs,
+                on_disk_locs: &mut self.on_disk_locs,
+                mismatched: &mut mismatched,
+            };
+            let _ = de::DeserializeSeed::deserialize(seed, &mut de);
+            if !mismatched.is_empty() {
+                let mut de2 = serde_json::Deserializer::from_slice(slice);
+                let seed2 = ArchiveRootSeed {
+                    only_keys: Some(&mismatched),
+                    loc,
+                    out: &mut self.archived_only,
+                    on_disk_locs: &mut self.on_disk_locs,
+                };
+                let _ = de::DeserializeSeed::deserialize(seed2, &mut de2);
+            }
         }
         self.archived_only.shrink_to_fit();
         self.cached_backfill_dirty = true;
     }
 
     /// Summary-only initial load: computes ONLY 48-byte `LiveArchiveSig` for live keys and compact
-    /// `ArchivedSessionSummary` (~200 B/session, zero historical `TurnRecord`s) for pruned keys!
+    /// `ArchivedSessionSummary` (~200 B/session, zero historical `TurnRecord`s) for pruned keys.
     fn load_initial_filtered_summary(&mut self, live_keys: &HashSet<(AgentFamily, &str)>) {
         self.loaded = true;
-        let Some(path) = &self.path else { return };
-        if crate::sources::stat_regular_file_fast(path).is_none() {
-            return;
-        }
-        let Ok(bytes) = std::fs::read(path) else { return };
-        let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-        let mut de = serde_json::Deserializer::from_slice(slice);
-        let mut mismatched: HashSet<(AgentFamily, String)> = HashSet::new();
+        let (sources, legacy_exists) = self.archive_read_sources();
+        self.legacy_pending_migration = legacy_exists;
         let mut tz_cache = LocalTzCache::new();
-        let seed = ArchiveInitialSummaryRootSeed {
-            live_keys,
-            archived_summaries: &mut self.archived_summaries,
-            live_sigs: &mut self.live_sigs,
-            on_disk_keys: &mut self.on_disk_keys,
-            mismatched: &mut mismatched,
-            tz_cache: &mut tz_cache,
-        };
-        let _ = de::DeserializeSeed::deserialize(seed, &mut de);
-        if !mismatched.is_empty() {
-            let mut de2 = serde_json::Deserializer::from_slice(slice);
-            let seed2 = ArchiveSummaryRootSeed {
-                only_keys: Some(&mismatched),
-                out: &mut self.archived_summaries,
-                on_disk_keys: &mut self.on_disk_keys,
+        for (loc, path) in sources {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            let mut de = serde_json::Deserializer::from_slice(slice);
+            let mut mismatched: HashSet<(AgentFamily, String)> = HashSet::new();
+            let seed = ArchiveInitialSummaryRootSeed {
+                live_keys,
+                loc,
+                archived_summaries: &mut self.archived_summaries,
+                live_sigs: &mut self.live_sigs,
+                on_disk_locs: &mut self.on_disk_locs,
+                mismatched: &mut mismatched,
                 tz_cache: &mut tz_cache,
             };
-            let _ = de::DeserializeSeed::deserialize(seed2, &mut de2);
+            let _ = de::DeserializeSeed::deserialize(seed, &mut de);
+            if !mismatched.is_empty() {
+                let mut de2 = serde_json::Deserializer::from_slice(slice);
+                let seed2 = ArchiveSummaryRootSeed {
+                    only_keys: Some(&mismatched),
+                    loc,
+                    out: &mut self.archived_summaries,
+                    on_disk_locs: &mut self.on_disk_locs,
+                    tz_cache: &mut tz_cache,
+                };
+                let _ = de::DeserializeSeed::deserialize(seed2, &mut de2);
+            }
         }
         self.archived_summaries.shrink_to_fit();
         self.cached_backfill_dirty = true;
     }
 
-    /// Recovers specific vanished sessions from `archive.json` as compact `ArchivedSessionSummary`
-    /// without allocating historical `TurnRecord` arrays.
+    /// Recovers specific vanished sessions from their target shard(s) as compact
+    /// `ArchivedSessionSummary` without allocating historical `TurnRecord` arrays.
     fn load_summaries_only(&mut self, only_keys: &HashSet<(AgentFamily, String)>) {
-        let Some(path) = &self.path else { return };
-        if crate::sources::stat_regular_file_fast(path).is_none() {
-            return;
-        }
-        let Ok(bytes) = std::fs::read(path) else { return };
-        let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-        let mut de = serde_json::Deserializer::from_slice(slice);
+        let sources = self.target_sources_for_keys(Some(only_keys));
         let mut tz_cache = LocalTzCache::new();
-        let seed = ArchiveSummaryRootSeed {
-            only_keys: Some(only_keys),
-            out: &mut self.archived_summaries,
-            on_disk_keys: &mut self.on_disk_keys,
-            tz_cache: &mut tz_cache,
-        };
-        let _ = de::DeserializeSeed::deserialize(seed, &mut de);
+        for (loc, path) in sources {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            let mut de = serde_json::Deserializer::from_slice(slice);
+            let seed = ArchiveSummaryRootSeed {
+                only_keys: Some(only_keys),
+                loc,
+                out: &mut self.archived_summaries,
+                on_disk_locs: &mut self.on_disk_locs,
+                tz_cache: &mut tz_cache,
+            };
+            let _ = de::DeserializeSeed::deserialize(seed, &mut de);
+        }
         self.cached_backfill_dirty = true;
     }
 
@@ -515,7 +911,12 @@ impl UsageArchive {
             }
         }
         if !self.loaded {
+            if allow_persist {
+                let _ = self.migrate_legacy_monolith_if_needed();
+            }
             self.load_initial_filtered(&live_keys);
+        } else if allow_persist && self.legacy_pending_migration {
+            let _ = self.migrate_legacy_monolith_if_needed();
         }
 
         let mut any_live_changed = false;
@@ -526,12 +927,21 @@ impl UsageArchive {
                 continue;
             }
             let family = s.source.agent_family();
+            let target_shard = shard_for_session(s);
             let new_sig = sig_from_session(s);
+            let prev_loc = self.on_disk_locs.get(family, &s.conversation_id);
+            let moved_from_shard = match prev_loc {
+                Some(DiskLoc::Shard(old)) if old != target_shard => Some(old),
+                _ => None,
+            };
 
             if let Some(prev_sig) = self.live_sigs.get_mut(family, &s.conversation_id) {
-                if *prev_sig != new_sig {
+                if *prev_sig != new_sig || moved_from_shard.is_some() || prev_loc.is_none() {
                     *prev_sig = new_sig;
-                    self.dirty = true;
+                    self.dirty_shards.insert(target_shard);
+                    if let Some(old_shard) = moved_from_shard {
+                        self.dirty_shards.insert(old_shard);
+                    }
                     any_live_changed = true;
                 }
                 continue;
@@ -539,19 +949,26 @@ impl UsageArchive {
 
             let key = (family, s.conversation_id.clone());
             let prev_arch_sig = self.archived_only.get(&key).map(sig_from_archived);
+            let matches_disk_loc = matches!(
+                prev_loc,
+                Some(DiskLoc::Legacy) | Some(DiskLoc::Shard(_))
+            ) && moved_from_shard.is_none();
             match prev_arch_sig {
-                Some(prev_sig) if prev_sig == new_sig && self.on_disk_keys.contains(&key) => {
-                    // Live session matches what is already on disk: drop duplicate ArchivedSession
-                    // immediately and retain only the 48-byte LiveArchiveSig!
+                Some(prev_sig) if prev_sig == new_sig && matches_disk_loc => {
+                    // Live session matches what is already on disk in the same shard: drop duplicate
+                    // ArchivedSession immediately and retain only the 48-byte LiveArchiveSig!
                     self.archived_only.remove(&key);
                     self.live_sigs.insert(key, new_sig);
                     self.cached_backfill_dirty = true;
                 }
                 Some(_) => {
-                    // Live session updated since archive.json was last written.
-                    self.dirty = true;
+                    // Live session updated or moved across months since archive was last written.
+                    self.dirty_shards.insert(target_shard);
+                    if let Some(old_shard) = moved_from_shard {
+                        self.dirty_shards.insert(old_shard);
+                    }
                     any_live_changed = true;
-                    if self.on_disk_keys.contains(&key) {
+                    if prev_loc.is_some() {
                         self.archived_only.remove(&key);
                         self.live_sigs.insert(key, new_sig);
                     } else {
@@ -560,8 +977,11 @@ impl UsageArchive {
                     self.cached_backfill_dirty = true;
                 }
                 None => {
-                    // Brand-new live session not yet in archive.json.
-                    self.dirty = true;
+                    // Brand-new live session not yet in archive shards.
+                    self.dirty_shards.insert(target_shard);
+                    if let Some(old_shard) = moved_from_shard {
+                        self.dirty_shards.insert(old_shard);
+                    }
                     any_live_changed = true;
                     self.archived_only.insert(key, archived_from_session(s));
                     self.cached_backfill_dirty = true;
@@ -574,23 +994,24 @@ impl UsageArchive {
         self.live_sigs
             .retain_live_and_collect_vanished(&live_keys, &mut vanished_on_disk);
         if !vanished_on_disk.is_empty() {
-            // Recover vanished sessions from archive.json into `archived_only` so zero history is lost.
+            // Recover vanished sessions from their target shard(s) into `archived_only` so zero history is lost.
             self.load(Some(&vanished_on_disk));
             self.cached_backfill_dirty = true;
         }
 
-        if allow_persist && self.dirty {
-            if self.persist(live_sessions, sync_disk).is_ok() {
-                self.dirty = false;
-                // Now that all live sessions are safely persisted on disk, evict any remaining
-                // live duplicates from `archived_only` into compact `live_sigs`.
+        if allow_persist && !self.dirty_shards.is_empty() {
+            if self.persist_dirty_shards(live_sessions, sync_disk).is_ok() {
+                // Now that dirty shards are safely persisted on disk, evict any remaining live
+                // duplicates from `archived_only` into compact `live_sigs`.
                 for item in live_sessions {
                     let s = item.borrow();
                     if s.is_archived {
                         continue;
                     }
                     let key = (s.source.agent_family(), s.conversation_id.clone());
-                    self.on_disk_keys.insert(key.clone());
+                    let target_shard = shard_for_session(s);
+                    self.on_disk_locs
+                        .insert(key.clone(), DiskLoc::Shard(target_shard));
                     self.archived_only.remove(&key);
                     self.live_sigs.insert(key, sig_from_session(s));
                 }
@@ -635,8 +1056,9 @@ impl UsageArchive {
 
     /// Summary-only sync & backfill with zero historical `TurnRecord` retention:
     /// - Detects changes via exact 48-byte `LiveArchiveSig` computed from `SessionSummaryData`.
-    /// - Persists dirty/new sessions via streaming raw-JSON pass-through merge (`load_dirty_session`
-    ///   loads at most ONE dirty file at a time while copying all unchanged sessions verbatim from disk).
+    /// - Persists ONLY dirty monthly shards via streaming raw-JSON pass-through merge
+    ///   (`load_dirty_session` loads at most ONE dirty file at a time while copying all unchanged
+    ///   sessions in the dirty shard verbatim, leaving cold historical months untouched).
     /// - Returns priced `(SessionInfo, SessionSummaryData)` backfills for pruned historical sessions.
     #[allow(clippy::too_many_arguments)]
     pub fn sync_and_backfill_summary<F>(
@@ -663,7 +1085,12 @@ impl UsageArchive {
             }
         }
         if !self.loaded {
+            if allow_persist {
+                let _ = self.migrate_legacy_monolith_if_needed();
+            }
             self.load_initial_filtered_summary(&live_keys);
+        } else if allow_persist && self.legacy_pending_migration {
+            let _ = self.migrate_legacy_monolith_if_needed();
         }
 
         let mut any_live_changed = false;
@@ -673,12 +1100,21 @@ impl UsageArchive {
                 continue;
             }
             let family = s.source.agent_family();
+            let target_shard = shard_for_session_with_summary(s, *summary);
             let new_sig = sig_from_session_with_summary(s, *summary);
+            let prev_loc = self.on_disk_locs.get(family, &s.conversation_id);
+            let moved_from_shard = match prev_loc {
+                Some(DiskLoc::Shard(old)) if old != target_shard => Some(old),
+                _ => None,
+            };
 
             if let Some(prev_sig) = self.live_sigs.get_mut(family, &s.conversation_id) {
-                if *prev_sig != new_sig {
+                if *prev_sig != new_sig || moved_from_shard.is_some() || prev_loc.is_none() {
                     *prev_sig = new_sig;
-                    self.dirty = true;
+                    self.dirty_shards.insert(target_shard);
+                    if let Some(old_shard) = moved_from_shard {
+                        self.dirty_shards.insert(old_shard);
+                    }
                     any_live_changed = true;
                     self.dirty_live_keys
                         .insert((family, s.conversation_id.clone()));
@@ -691,14 +1127,21 @@ impl UsageArchive {
                 .archived_summaries
                 .get(&key)
                 .map(sig_from_archived_summary);
+            let matches_disk_loc = matches!(
+                prev_loc,
+                Some(DiskLoc::Legacy) | Some(DiskLoc::Shard(_))
+            ) && moved_from_shard.is_none();
             match prev_arch_sig {
-                Some(prev_sig) if prev_sig == new_sig && self.on_disk_keys.contains(&key) => {
+                Some(prev_sig) if prev_sig == new_sig && matches_disk_loc => {
                     self.archived_summaries.remove(&key);
                     self.live_sigs.insert(key, new_sig);
                     self.cached_backfill_dirty = true;
                 }
                 Some(_) => {
-                    self.dirty = true;
+                    self.dirty_shards.insert(target_shard);
+                    if let Some(old_shard) = moved_from_shard {
+                        self.dirty_shards.insert(old_shard);
+                    }
                     any_live_changed = true;
                     self.archived_summaries.remove(&key);
                     self.dirty_live_keys.insert(key.clone());
@@ -706,7 +1149,10 @@ impl UsageArchive {
                     self.cached_backfill_dirty = true;
                 }
                 None => {
-                    self.dirty = true;
+                    self.dirty_shards.insert(target_shard);
+                    if let Some(old_shard) = moved_from_shard {
+                        self.dirty_shards.insert(old_shard);
+                    }
                     any_live_changed = true;
                     self.dirty_live_keys.insert(key.clone());
                     self.live_sigs.insert(key, new_sig);
@@ -723,19 +1169,24 @@ impl UsageArchive {
             self.cached_backfill_dirty = true;
         }
 
-        if allow_persist && self.dirty {
+        if allow_persist && !self.dirty_shards.is_empty() {
             if self
-                .persist_streaming_passthrough(live_sessions, sync_disk, load_dirty_session)
+                .persist_dirty_shards_streaming_passthrough(
+                    live_sessions,
+                    sync_disk,
+                    load_dirty_session,
+                )
                 .is_ok()
             {
-                self.dirty = false;
                 self.dirty_live_keys.clear();
                 for (s, summary) in live_sessions {
                     if s.is_archived {
                         continue;
                     }
                     let key = (s.source.agent_family(), s.conversation_id.clone());
-                    self.on_disk_keys.insert(key.clone());
+                    let target_shard = shard_for_session_with_summary(s, *summary);
+                    self.on_disk_locs
+                        .insert(key.clone(), DiskLoc::Shard(target_shard));
                     self.archived_summaries.remove(&key);
                     self.live_sigs
                         .insert(key, sig_from_session_with_summary(s, *summary));
@@ -781,9 +1232,9 @@ impl UsageArchive {
         backfilled
     }
 
-    /// Streaming pass-through flush for `summary_only` mode: persists dirty/new live sessions by
-    /// loading at most ONE dirty session at a time while copying all unchanged/archived sessions
-    /// verbatim from existing `archive.json` bytes (`+0.00 MB` residual RAM via `VirtualFree`).
+    /// Streaming pass-through flush for `summary_only` mode: persists ONLY dirty monthly shards
+    /// by loading at most ONE dirty session at a time while copying unchanged/archived sessions
+    /// verbatim from the dirty shard's bytes (`+0.00 MB` residual RAM via `VirtualFree`).
     pub fn flush_summary<F>(
         &mut self,
         live_sessions: &[(&SessionInfo, Option<&SessionSummaryData>)],
@@ -793,21 +1244,26 @@ impl UsageArchive {
     where
         F: FnMut(AgentFamily, &str) -> Option<ArchivedSession>,
     {
-        if !self.enabled || !self.dirty {
+        if !self.enabled || self.dirty_shards.is_empty() {
             return false;
         }
         if self
-            .persist_streaming_passthrough(live_sessions, sync_disk, load_dirty_session)
+            .persist_dirty_shards_streaming_passthrough(
+                live_sessions,
+                sync_disk,
+                load_dirty_session,
+            )
             .is_ok()
         {
-            self.dirty = false;
             self.dirty_live_keys.clear();
             for (s, summary) in live_sessions {
                 if s.is_archived {
                     continue;
                 }
                 let key = (s.source.agent_family(), s.conversation_id.clone());
-                self.on_disk_keys.insert(key.clone());
+                let target_shard = shard_for_session_with_summary(s, *summary);
+                self.on_disk_locs
+                    .insert(key.clone(), DiskLoc::Shard(target_shard));
                 self.archived_summaries.remove(&key);
                 self.live_sigs
                     .insert(key, sig_from_session_with_summary(s, *summary));
@@ -821,12 +1277,12 @@ impl UsageArchive {
         }
     }
 
-    /// Streams `schema_version: 1` compact JSON directly to disk by merging:
-    /// - Raw byte slices copied verbatim from existing `archive.json` for unchanged/archived entries
-    ///   (ZERO turn deserialization, 100% lossless preservation of `tool_names`/`gen_secs`/etc.)
-    /// - Freshly serialized entries loaded one-at-a-time for dirty/new live sessions.
-    fn persist_streaming_passthrough<F>(
-        &self,
+    /// Streams `schema_version: 1` compact JSON ONLY for monthly shards in `self.dirty_shards`:
+    /// - Writes destination/updated shards BEFORE prune-only source shards (crash-safe cross-month moves).
+    /// - Copies unchanged/archived entries in each dirty shard verbatim from disk bytes.
+    /// - Never opens or touches clean historical month shards.
+    fn persist_dirty_shards_streaming_passthrough<F>(
+        &mut self,
         live_sessions: &[(&SessionInfo, Option<&SessionSummaryData>)],
         sync_disk: bool,
         mut load_dirty_session: F,
@@ -834,100 +1290,149 @@ impl UsageArchive {
     where
         F: FnMut(AgentFamily, &str) -> Option<ArchivedSession>,
     {
-        let Some(path) = &self.path else {
+        let Some(legacy_path) = self.path.clone() else {
             return Ok(());
         };
-
-        // Read existing archive bytes once (allocations > 512 KB hit VirtualAlloc/VirtualFree on Windows!).
-        let existing_bytes: Vec<u8> = if crate::sources::stat_regular_file_fast(path).is_some() {
-            std::fs::read(path).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let existing_spans: HashMap<(AgentFamily, String), (usize, usize)> =
-            if !existing_bytes.is_empty() {
-                scan_archive_session_value_spans(&existing_bytes).unwrap_or_default()
-            } else {
-                HashMap::new()
-            };
-
-        let mut all_keys: HashSet<(AgentFamily, String)> =
-            HashSet::with_capacity(existing_spans.len() + live_sessions.len());
-        for k in existing_spans.keys() {
-            all_keys.insert(k.clone());
+        if self.legacy_pending_migration {
+            let _ = self.migrate_legacy_monolith_if_needed()?;
         }
-        for (s, _) in live_sessions {
-            if !s.is_archived {
-                all_keys.insert((s.source.agent_family(), s.conversation_id.clone()));
+        let shard_dir = shard_dir_for_archive_path(&legacy_path);
+        if is_symlink_path(&shard_dir) {
+            return Err(format!("拒绝写入符号链接归档目录: {}", shard_dir.display()));
+        }
+
+        let mut live_by_shard: HashMap<ShardId, Vec<(AgentFamily, String)>> = HashMap::new();
+        let mut moved_out_by_shard: HashMap<ShardId, HashSet<(AgentFamily, String)>> =
+            HashMap::new();
+        let mut receiving_shards: HashSet<ShardId> = HashSet::new();
+
+        for (s, summary) in live_sessions {
+            if s.is_archived {
+                continue;
             }
+            let key = (s.source.agent_family(), s.conversation_id.clone());
+            let target_shard = shard_for_session_with_summary(s, *summary);
+            if let Some(DiskLoc::Shard(old_shard)) = self.on_disk_locs.get(key.0, &key.1) {
+                if old_shard != target_shard {
+                    self.dirty_shards.insert(target_shard);
+                    self.dirty_shards.insert(old_shard);
+                    moved_out_by_shard
+                        .entry(old_shard)
+                        .or_default()
+                        .insert(key.clone());
+                    receiving_shards.insert(target_shard);
+                }
+            }
+            if self.dirty_live_keys.contains(&key) {
+                receiving_shards.insert(target_shard);
+            }
+            live_by_shard.entry(target_shard).or_default().push(key);
         }
-        let mut sorted_keys: Vec<(AgentFamily, String)> = all_keys.into_iter().collect();
-        sorted_keys.sort_unstable();
+
+        // Write receiving/updated shards BEFORE prune-only source shards for crash safety.
+        let mut ordered_shards: Vec<ShardId> = self.dirty_shards.iter().copied().collect();
+        ordered_shards.sort_unstable_by_key(|sid| (!receiving_shards.contains(sid), *sid));
 
         let updated_at = Utc::now().to_rfc3339();
         let dirty_live_keys = &self.dirty_live_keys;
 
-        atomic_write_file_with(path, sync_disk, |bw| {
-            bw.write_all(b"{\"schema_version\":1,\"sessions\":{")
-                .map_err(|e| format!("写入归档头失败: {e}"))?;
-
-            let mut wrote_any = false;
-            let mut key_buf = String::new();
-            for key in &sorted_keys {
-                let (family, cid) = (key.0, key.1.as_str());
-                let raw_span = existing_spans.get(key).copied();
-                let need_fresh = dirty_live_keys.contains(key) || raw_span.is_none();
-
-                let fresh_arch: Option<ArchivedSession> = if need_fresh {
-                    load_dirty_session(family, cid)
+        for shard_id in ordered_shards {
+            let shard_path = shard_id.path_in(&shard_dir);
+            let existing_bytes: Vec<u8> =
+                if crate::sources::stat_regular_file_fast(&shard_path).is_some() {
+                    std::fs::read(&shard_path).unwrap_or_default()
                 } else {
-                    None
+                    Vec::new()
+                };
+            let existing_spans: HashMap<(AgentFamily, String), (usize, usize)> =
+                if !existing_bytes.is_empty() {
+                    scan_archive_session_value_spans(&existing_bytes).unwrap_or_default()
+                } else {
+                    HashMap::new()
                 };
 
-                if fresh_arch.is_none() && raw_span.is_none() {
-                    continue;
+            let moved_out = moved_out_by_shard.get(&shard_id);
+            let live_in_shard = live_by_shard.get(&shard_id);
+            let mut all_keys: HashSet<(AgentFamily, String)> = HashSet::with_capacity(
+                existing_spans.len() + live_in_shard.map_or(0, Vec::len),
+            );
+            for k in existing_spans.keys() {
+                if moved_out.is_none_or(|m| !m.contains(k)) {
+                    all_keys.insert(k.clone());
                 }
-
-                if wrote_any {
-                    bw.write_all(b",")
-                        .map_err(|e| format!("写入归档分隔符失败: {e}"))?;
+            }
+            if let Some(live_keys) = live_in_shard {
+                for k in live_keys {
+                    all_keys.insert(k.clone());
                 }
-                if family == AgentFamily::Antigravity {
-                    serde_json::to_writer(&mut *bw, cid)
-                        .map_err(|e| format!("序列化归档键失败: {e}"))?;
-                } else {
-                    key_buf.clear();
-                    key_buf.push_str(family.as_str());
-                    key_buf.push(':');
-                    key_buf.push_str(cid);
-                    serde_json::to_writer(&mut *bw, &key_buf)
-                        .map_err(|e| format!("序列化归档键失败: {e}"))?;
-                }
-                bw.write_all(b":")
-                    .map_err(|e| format!("写入归档键值分隔符失败: {e}"))?;
-
-                if let Some(arch) = fresh_arch {
-                    let wr = ArchiveWriteRef::Archived(&arch);
-                    serde_json::to_writer(&mut *bw, &ArchiveSessionSerializer(&wr))
-                        .map_err(|e| format!("序列化归档会话失败: {e}"))?;
-                } else if let Some((start, end)) = raw_span {
-                    bw.write_all(&existing_bytes[start..end])
-                        .map_err(|e| format!("直通写入归档会话失败: {e}"))?;
-                }
-                wrote_any = true;
             }
 
-            bw.write_all(b"},\"updated_at\":")
-                .map_err(|e| format!("写入归档尾失败: {e}"))?;
-            serde_json::to_writer(&mut *bw, &updated_at)
-                .map_err(|e| format!("序列化归档时间失败: {e}"))?;
-            bw.write_all(b"}")
-                .map_err(|e| format!("写入归档结束符失败: {e}"))?;
-            Ok(())
-        })
+            if all_keys.is_empty() {
+                if crate::sources::stat_regular_file_fast(&shard_path).is_some() {
+                    let _ = std::fs::remove_file(&shard_path);
+                }
+                self.dirty_shards.remove(&shard_id);
+                continue;
+            }
+
+            let mut sorted_keys: Vec<(AgentFamily, String)> = all_keys.into_iter().collect();
+            sorted_keys.sort_unstable();
+
+            atomic_write_file_with(&shard_path, sync_disk, |bw| {
+                bw.write_all(b"{\"schema_version\":1,\"sessions\":{")
+                    .map_err(|e| format!("写入归档头失败: {e}"))?;
+
+                let mut wrote_any = false;
+                let mut key_buf = String::new();
+                for key in &sorted_keys {
+                    let (family, cid) = (key.0, key.1.as_str());
+                    let raw_span = existing_spans.get(key).copied();
+                    let need_fresh = dirty_live_keys.contains(key) || raw_span.is_none();
+
+                    let fresh_arch: Option<ArchivedSession> = if need_fresh {
+                        load_dirty_session(family, cid)
+                    } else {
+                        None
+                    };
+
+                    if fresh_arch.is_none() && raw_span.is_none() {
+                        continue;
+                    }
+
+                    if wrote_any {
+                        bw.write_all(b",")
+                            .map_err(|e| format!("写入归档分隔符失败: {e}"))?;
+                    }
+                    write_archive_json_key(bw, family, cid, &mut key_buf)?;
+                    bw.write_all(b":")
+                        .map_err(|e| format!("写入归档键值分隔符失败: {e}"))?;
+
+                    if let Some(arch) = fresh_arch {
+                        let wr = ArchiveWriteRef::Archived(&arch);
+                        serde_json::to_writer(&mut *bw, &ArchiveSessionSerializer(&wr))
+                            .map_err(|e| format!("序列化归档会话失败: {e}"))?;
+                    } else if let Some((start, end)) = raw_span {
+                        bw.write_all(&existing_bytes[start..end])
+                            .map_err(|e| format!("直通写入归档会话失败: {e}"))?;
+                    }
+                    wrote_any = true;
+                }
+
+                bw.write_all(b"},\"updated_at\":")
+                    .map_err(|e| format!("写入归档尾失败: {e}"))?;
+                serde_json::to_writer(&mut *bw, &updated_at)
+                    .map_err(|e| format!("序列化归档时间失败: {e}"))?;
+                bw.write_all(b"}")
+                    .map_err(|e| format!("写入归档结束符失败: {e}"))?;
+                Ok(())
+            })?;
+
+            self.dirty_shards.remove(&shard_id);
+        }
+        Ok(())
     }
 
-    /// Immediately persists pending dirty changes to `archive.json` (used on clean shutdown
+    /// Immediately persists pending dirty monthly shards to disk (used on clean shutdown
     /// or when debounce interval elapses). Returns `true` if a write was performed.
     /// Safely ignores any `is_archived` backfill entries if caller passes the combined session list.
     pub fn flush<T: std::borrow::Borrow<SessionInfo>>(
@@ -935,18 +1440,19 @@ impl UsageArchive {
         live_sessions: &[T],
         sync_disk: bool,
     ) -> bool {
-        if !self.enabled || !self.dirty {
+        if !self.enabled || self.dirty_shards.is_empty() {
             return false;
         }
-        if self.persist(live_sessions, sync_disk).is_ok() {
-            self.dirty = false;
+        if self.persist_dirty_shards(live_sessions, sync_disk).is_ok() {
             for item in live_sessions {
                 let s = item.borrow();
                 if s.is_archived {
                     continue;
                 }
                 let key = (s.source.agent_family(), s.conversation_id.clone());
-                self.on_disk_keys.insert(key.clone());
+                let target_shard = shard_for_session(s);
+                self.on_disk_locs
+                    .insert(key.clone(), DiskLoc::Shard(target_shard));
                 self.archived_only.remove(&key);
                 self.live_sigs.insert(key, sig_from_session(s));
             }
@@ -959,49 +1465,154 @@ impl UsageArchive {
         }
     }
 
-    /// Streams `schema_version: 1` compact JSON directly to disk via `BufWriter` + atomic replace.
-    fn persist<T: std::borrow::Borrow<SessionInfo>>(
-        &self,
+    /// Streams `schema_version: 1` compact JSON ONLY for dirty monthly shards via `BufWriter`
+    /// + atomic replace, leaving untouched historical months completely cold.
+    fn persist_dirty_shards<T: std::borrow::Borrow<SessionInfo>>(
+        &mut self,
         live_sessions: &[T],
         sync_disk: bool,
     ) -> Result<(), String> {
-        let Some(path) = &self.path else {
+        let Some(legacy_path) = self.path.clone() else {
             return Ok(());
         };
-
-        // Build a sorted view over live_sessions + non-live archived_only entries (zero turn clones!).
-        let mut live_by_key: HashMap<(AgentFamily, &str), &SessionInfo> =
-            HashMap::with_capacity(live_sessions.len());
-        for item in live_sessions {
-            let s = item.borrow();
-            if !s.is_archived {
-                live_by_key.insert((s.source.agent_family(), s.conversation_id.as_str()), s);
-            }
+        if self.legacy_pending_migration {
+            let _ = self.migrate_legacy_monolith_if_needed()?;
+        }
+        let shard_dir = shard_dir_for_archive_path(&legacy_path);
+        if is_symlink_path(&shard_dir) {
+            return Err(format!("拒绝写入符号链接归档目录: {}", shard_dir.display()));
         }
 
-        let mut entries: Vec<((AgentFamily, &str), ArchiveWriteRef<'_>)> =
-            Vec::with_capacity(live_by_key.len() + self.archived_only.len());
-        for (k, &s) in &live_by_key {
-            entries.push((*k, ArchiveWriteRef::Live(s)));
+        // Partition live sessions + non-live archived_only entries by target ShardId (zero turn clones!).
+        let mut live_by_key: HashMap<(AgentFamily, &str), (&SessionInfo, ShardId)> =
+            HashMap::with_capacity(live_sessions.len());
+        let mut by_shard: HashMap<ShardId, Vec<((AgentFamily, &str), ArchiveWriteRef<'_>)>> =
+            HashMap::new();
+        let mut receiving_shards: HashSet<ShardId> = HashSet::new();
+
+        for item in live_sessions {
+            let s = item.borrow();
+            if s.is_archived {
+                continue;
+            }
+            let family = s.source.agent_family();
+            let cid = s.conversation_id.as_str();
+            let target_shard = shard_for_session(s);
+            if let Some(DiskLoc::Shard(old_shard)) = self.on_disk_locs.get(family, cid) {
+                if old_shard != target_shard {
+                    self.dirty_shards.insert(target_shard);
+                    self.dirty_shards.insert(old_shard);
+                    receiving_shards.insert(target_shard);
+                }
+            }
+            live_by_key.insert((family, cid), (s, target_shard));
+        }
+
+        for (&k, &(s, target_shard)) in &live_by_key {
+            if self.dirty_shards.contains(&target_shard) {
+                by_shard
+                    .entry(target_shard)
+                    .or_default()
+                    .push((k, ArchiveWriteRef::Live(s)));
+                receiving_shards.insert(target_shard);
+            }
         }
         for (k, a) in &self.archived_only {
             let key_ref = (k.0, k.1.as_str());
-            if !live_by_key.contains_key(&key_ref) {
-                entries.push((key_ref, ArchiveWriteRef::Archived(a)));
+            if live_by_key.contains_key(&key_ref) {
+                continue;
+            }
+            let target_shard = shard_for_archived(a);
+            if self.dirty_shards.contains(&target_shard) {
+                by_shard
+                    .entry(target_shard)
+                    .or_default()
+                    .push((key_ref, ArchiveWriteRef::Archived(a)));
             }
         }
-        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        // Write shards containing live/new data FIRST before pruning source shards.
+        let mut ordered_shards: Vec<ShardId> = self.dirty_shards.iter().copied().collect();
+        ordered_shards.sort_unstable_by_key(|sid| (!receiving_shards.contains(sid), *sid));
 
         let updated_at = Utc::now().to_rfc3339();
-        let root_ser = ArchiveRootSerializer {
-            updated_at: &updated_at,
-            entries: &entries,
-        };
-
-        atomic_write_file_with(path, sync_disk, |bw| {
-            serde_json::to_writer(bw, &root_ser).map_err(|e| format!("序列化归档失败: {e}"))
-        })
+        for shard_id in ordered_shards {
+            let shard_path = shard_id.path_in(&shard_dir);
+            let mut entries = by_shard.remove(&shard_id).unwrap_or_default();
+            if entries.is_empty() {
+                if crate::sources::stat_regular_file_fast(&shard_path).is_some() {
+                    let _ = std::fs::remove_file(&shard_path);
+                }
+                self.dirty_shards.remove(&shard_id);
+                continue;
+            }
+            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let root_ser = ArchiveRootSerializer {
+                updated_at: &updated_at,
+                entries: &entries,
+            };
+            atomic_write_file_with(&shard_path, sync_disk, |bw| {
+                serde_json::to_writer(bw, &root_ser).map_err(|e| format!("序列化归档失败: {e}"))
+            })?;
+            self.dirty_shards.remove(&shard_id);
+        }
+        Ok(())
     }
+}
+
+fn write_archive_json_key<W: Write>(
+    bw: &mut W,
+    family: AgentFamily,
+    cid: &str,
+    key_buf: &mut String,
+) -> Result<(), String> {
+    if family == AgentFamily::Antigravity {
+        serde_json::to_writer(bw, cid).map_err(|e| format!("序列化归档键失败: {e}"))
+    } else {
+        key_buf.clear();
+        key_buf.push_str(family.as_str());
+        key_buf.push(':');
+        key_buf.push_str(cid);
+        serde_json::to_writer(bw, key_buf).map_err(|e| format!("序列化归档键失败: {e}"))
+    }
+}
+
+fn write_raw_passthrough_shard<'a, W, F>(
+    bw: &mut W,
+    sorted_keys: &[(AgentFamily, String)],
+    updated_at: &str,
+    mut resolve_bytes: F,
+) -> Result<(), String>
+where
+    W: Write,
+    F: FnMut(&(AgentFamily, String)) -> Option<&'a [u8]>,
+{
+    bw.write_all(b"{\"schema_version\":1,\"sessions\":{")
+        .map_err(|e| format!("写入归档头失败: {e}"))?;
+    let mut wrote_any = false;
+    let mut key_buf = String::new();
+    for key in sorted_keys {
+        let Some(raw_val) = resolve_bytes(key) else {
+            continue;
+        };
+        if wrote_any {
+            bw.write_all(b",")
+                .map_err(|e| format!("写入归档分隔符失败: {e}"))?;
+        }
+        write_archive_json_key(bw, key.0, &key.1, &mut key_buf)?;
+        bw.write_all(b":")
+            .map_err(|e| format!("写入归档键值分隔符失败: {e}"))?;
+        bw.write_all(raw_val)
+            .map_err(|e| format!("直通写入归档会话失败: {e}"))?;
+        wrote_any = true;
+    }
+    bw.write_all(b"},\"updated_at\":")
+        .map_err(|e| format!("写入归档尾失败: {e}"))?;
+    serde_json::to_writer(&mut *bw, &updated_at)
+        .map_err(|e| format!("序列化归档时间失败: {e}"))?;
+    bw.write_all(b"}")
+        .map_err(|e| format!("写入归档结束符失败: {e}"))?;
+    Ok(())
 }
 
 fn archived_from_session(s: &SessionInfo) -> ArchivedSession {
@@ -1197,9 +1808,10 @@ fn parse_archive_raw_key(raw_key: &str) -> (AgentFamily, &str) {
 
 struct ArchiveInitialRootSeed<'a, 'k> {
     live_keys: &'a HashSet<(AgentFamily, &'k str)>,
+    loc: DiskLoc,
     archived_only: &'a mut HashMap<(AgentFamily, String), ArchivedSession>,
     live_sigs: &'a mut LiveSigMap,
-    on_disk_keys: &'a mut HashSet<(AgentFamily, String)>,
+    on_disk_locs: &'a mut ShardMap,
     mismatched: &'a mut HashSet<(AgentFamily, String)>,
 }
 
@@ -1209,24 +1821,26 @@ impl<'de, 'a, 'k> de::DeserializeSeed<'de> for ArchiveInitialRootSeed<'a, 'k> {
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         struct V<'a, 'k> {
             live_keys: &'a HashSet<(AgentFamily, &'k str)>,
+            loc: DiskLoc,
             archived_only: &'a mut HashMap<(AgentFamily, String), ArchivedSession>,
             live_sigs: &'a mut LiveSigMap,
-            on_disk_keys: &'a mut HashSet<(AgentFamily, String)>,
+            on_disk_locs: &'a mut ShardMap,
             mismatched: &'a mut HashSet<(AgentFamily, String)>,
         }
         impl<'de, 'a, 'k> Visitor<'de> for V<'a, 'k> {
             type Value = ();
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("archive.json root object")
+                f.write_str("archive root object")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 while let Some(KeyStr(key)) = map.next_key::<KeyStr<'de>>()? {
                     if key.as_ref() == "sessions" {
                         map.next_value_seed(ArchiveInitialSessionsMapSeed {
                             live_keys: self.live_keys,
+                            loc: self.loc,
                             archived_only: self.archived_only,
                             live_sigs: self.live_sigs,
-                            on_disk_keys: self.on_disk_keys,
+                            on_disk_locs: self.on_disk_locs,
                             mismatched: self.mismatched,
                         })?;
                     } else {
@@ -1238,9 +1852,10 @@ impl<'de, 'a, 'k> de::DeserializeSeed<'de> for ArchiveInitialRootSeed<'a, 'k> {
         }
         deserializer.deserialize_any(V {
             live_keys: self.live_keys,
+            loc: self.loc,
             archived_only: self.archived_only,
             live_sigs: self.live_sigs,
-            on_disk_keys: self.on_disk_keys,
+            on_disk_locs: self.on_disk_locs,
             mismatched: self.mismatched,
         })
     }
@@ -1248,9 +1863,10 @@ impl<'de, 'a, 'k> de::DeserializeSeed<'de> for ArchiveInitialRootSeed<'a, 'k> {
 
 struct ArchiveInitialSessionsMapSeed<'a, 'k> {
     live_keys: &'a HashSet<(AgentFamily, &'k str)>,
+    loc: DiskLoc,
     archived_only: &'a mut HashMap<(AgentFamily, String), ArchivedSession>,
     live_sigs: &'a mut LiveSigMap,
-    on_disk_keys: &'a mut HashSet<(AgentFamily, String)>,
+    on_disk_locs: &'a mut ShardMap,
     mismatched: &'a mut HashSet<(AgentFamily, String)>,
 }
 
@@ -1260,9 +1876,10 @@ impl<'de, 'a, 'k> de::DeserializeSeed<'de> for ArchiveInitialSessionsMapSeed<'a,
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         struct V<'a, 'k> {
             live_keys: &'a HashSet<(AgentFamily, &'k str)>,
+            loc: DiskLoc,
             archived_only: &'a mut HashMap<(AgentFamily, String), ArchivedSession>,
             live_sigs: &'a mut LiveSigMap,
-            on_disk_keys: &'a mut HashSet<(AgentFamily, String)>,
+            on_disk_locs: &'a mut ShardMap,
             mismatched: &'a mut HashSet<(AgentFamily, String)>,
         }
         impl<'de, 'a, 'k> Visitor<'de> for V<'a, 'k> {
@@ -1279,7 +1896,7 @@ impl<'de, 'a, 'k> de::DeserializeSeed<'de> for ArchiveInitialSessionsMapSeed<'a,
                                 raw_key: raw_key.as_ref(),
                             })?
                         {
-                            self.on_disk_keys.insert(actual_key.clone());
+                            self.on_disk_locs.insert(actual_key.clone(), self.loc);
                             if self.live_keys.contains(&(actual_key.0, actual_key.1.as_str())) {
                                 self.live_sigs.insert(actual_key, sig);
                             } else {
@@ -1290,7 +1907,7 @@ impl<'de, 'a, 'k> de::DeserializeSeed<'de> for ArchiveInitialSessionsMapSeed<'a,
                         raw_key: raw_key.as_ref(),
                     })? {
                         let key = (entry.source.agent_family(), entry.conversation_id.clone());
-                        self.on_disk_keys.insert(key.clone());
+                        self.on_disk_locs.insert(key.clone(), self.loc);
                         if self.live_keys.contains(&(key.0, key.1.as_str())) {
                             self.live_sigs.insert(key, sig_from_archived(&entry));
                         } else {
@@ -1306,9 +1923,10 @@ impl<'de, 'a, 'k> de::DeserializeSeed<'de> for ArchiveInitialSessionsMapSeed<'a,
         }
         deserializer.deserialize_any(V {
             live_keys: self.live_keys,
+            loc: self.loc,
             archived_only: self.archived_only,
             live_sigs: self.live_sigs,
-            on_disk_keys: self.on_disk_keys,
+            on_disk_locs: self.on_disk_locs,
             mismatched: self.mismatched,
         })
     }
@@ -1641,8 +2259,9 @@ impl<'de> de::DeserializeSeed<'de> for ArchiveToolNonEmptySeed {
 
 struct ArchiveRootSeed<'a> {
     only_keys: Option<&'a HashSet<(AgentFamily, String)>>,
+    loc: DiskLoc,
     out: &'a mut HashMap<(AgentFamily, String), ArchivedSession>,
-    on_disk_keys: &'a mut HashSet<(AgentFamily, String)>,
+    on_disk_locs: &'a mut ShardMap,
 }
 
 impl<'de, 'a> de::DeserializeSeed<'de> for ArchiveRootSeed<'a> {
@@ -1651,21 +2270,23 @@ impl<'de, 'a> de::DeserializeSeed<'de> for ArchiveRootSeed<'a> {
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         struct RootVisitor<'a> {
             only_keys: Option<&'a HashSet<(AgentFamily, String)>>,
+            loc: DiskLoc,
             out: &'a mut HashMap<(AgentFamily, String), ArchivedSession>,
-            on_disk_keys: &'a mut HashSet<(AgentFamily, String)>,
+            on_disk_locs: &'a mut ShardMap,
         }
         impl<'de, 'a> Visitor<'de> for RootVisitor<'a> {
             type Value = ();
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("archive.json root object")
+                f.write_str("archive root object")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 while let Some(KeyStr(key)) = map.next_key::<KeyStr<'de>>()? {
                     if key.as_ref() == "sessions" {
                         map.next_value_seed(ArchiveSessionsMapSeed {
                             only_keys: self.only_keys,
+                            loc: self.loc,
                             out: self.out,
-                            on_disk_keys: self.on_disk_keys,
+                            on_disk_locs: self.on_disk_locs,
                         })?;
                     } else {
                         let _: IgnoredAny = map.next_value()?;
@@ -1676,16 +2297,18 @@ impl<'de, 'a> de::DeserializeSeed<'de> for ArchiveRootSeed<'a> {
         }
         deserializer.deserialize_any(RootVisitor {
             only_keys: self.only_keys,
+            loc: self.loc,
             out: self.out,
-            on_disk_keys: self.on_disk_keys,
+            on_disk_locs: self.on_disk_locs,
         })
     }
 }
 
 struct ArchiveSessionsMapSeed<'a> {
     only_keys: Option<&'a HashSet<(AgentFamily, String)>>,
+    loc: DiskLoc,
     out: &'a mut HashMap<(AgentFamily, String), ArchivedSession>,
-    on_disk_keys: &'a mut HashSet<(AgentFamily, String)>,
+    on_disk_locs: &'a mut ShardMap,
 }
 
 impl<'de, 'a> de::DeserializeSeed<'de> for ArchiveSessionsMapSeed<'a> {
@@ -1694,8 +2317,9 @@ impl<'de, 'a> de::DeserializeSeed<'de> for ArchiveSessionsMapSeed<'a> {
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         struct SessionsVisitor<'a> {
             only_keys: Option<&'a HashSet<(AgentFamily, String)>>,
+            loc: DiskLoc,
             out: &'a mut HashMap<(AgentFamily, String), ArchivedSession>,
-            on_disk_keys: &'a mut HashSet<(AgentFamily, String)>,
+            on_disk_locs: &'a mut ShardMap,
         }
         impl<'de, 'a> Visitor<'de> for SessionsVisitor<'a> {
             type Value = ();
@@ -1729,7 +2353,7 @@ impl<'de, 'a> de::DeserializeSeed<'de> for ArchiveSessionsMapSeed<'a> {
                                 continue;
                             }
                         }
-                        self.on_disk_keys.insert(key.clone());
+                        self.on_disk_locs.insert(key.clone(), self.loc);
                         self.out.insert(key, entry);
                     }
                 }
@@ -1741,8 +2365,9 @@ impl<'de, 'a> de::DeserializeSeed<'de> for ArchiveSessionsMapSeed<'a> {
         }
         deserializer.deserialize_any(SessionsVisitor {
             only_keys: self.only_keys,
+            loc: self.loc,
             out: self.out,
-            on_disk_keys: self.on_disk_keys,
+            on_disk_locs: self.on_disk_locs,
         })
     }
 }
@@ -2210,12 +2835,9 @@ fn materialize_archived_session(
     }
 }
 
-/// Scans top-level `"sessions": { "<key>": <json_value>, ... }` in raw `archive.json` bytes and
-/// returns the exact `(start, end)` byte span of each session's raw JSON value object.
-/// Enables zero-deserialization verbatim pass-through merging of unchanged historical sessions.
-fn scan_archive_session_value_spans(
-    bytes: &[u8],
-) -> Option<HashMap<(AgentFamily, String), (usize, usize)>> {
+/// Scans top-level `"sessions": { "<key>": <json_value>, ... }` in raw archive JSON bytes and
+/// returns `(raw_key, val_start, val_end)` spans for every session value.
+fn scan_archive_session_value_spans_vec(bytes: &[u8]) -> Option<Vec<(String, usize, usize)>> {
     let mut pos = 0usize;
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         pos = 3;
@@ -2227,10 +2849,10 @@ fn scan_archive_session_value_spans(
     pos += 1;
     skip_json_ws_bytes(bytes, &mut pos);
     if bytes.get(pos) == Some(&b'}') {
-        return Some(HashMap::new());
+        return Some(Vec::new());
     }
 
-    let mut spans: HashMap<(AgentFamily, String), (usize, usize)> = HashMap::new();
+    let mut spans: Vec<(String, usize, usize)> = Vec::new();
     let mut found_sessions = false;
 
     loop {
@@ -2272,8 +2894,7 @@ fn scan_archive_session_value_spans(
                         skip_json_value_bytes(bytes, &mut pos)?;
                         let val_end = pos;
 
-                        let (fam, cid) = parse_archive_raw_key(&raw_key);
-                        spans.insert((fam, cid.to_string()), (val_start, val_end));
+                        spans.push((raw_key, val_start, val_end));
 
                         skip_json_ws_bytes(bytes, &mut pos);
                         match bytes.get(pos)? {
@@ -2302,13 +2923,189 @@ fn scan_archive_session_value_spans(
     found_sessions.then_some(spans)
 }
 
+/// Scans top-level `"sessions": { "<key>": <json_value>, ... }` in raw archive JSON bytes and
+/// returns the exact `(start, end)` byte span of each session's raw JSON value object.
+/// Enables zero-deserialization verbatim pass-through merging of unchanged historical sessions.
+fn scan_archive_session_value_spans(
+    bytes: &[u8],
+) -> Option<HashMap<(AgentFamily, String), (usize, usize)>> {
+    let raw = scan_archive_session_value_spans_vec(bytes)?;
+    let mut spans = HashMap::with_capacity(raw.len());
+    for (raw_key, val_start, val_end) in raw {
+        let (fam, cid) = parse_archive_raw_key(&raw_key);
+        spans.insert((fam, cid.to_string()), (val_start, val_end));
+    }
+    Some(spans)
+}
+
+/// Zero-turn-allocation streaming visitor used during legacy monolith migration & verification:
+/// extracts ONLY the canonical `(AgentFamily, conversation_id)`, target `ShardId` (max turn UTC
+/// timestamp), and non-empty turn count while skipping all token/tool fields.
+struct ArchiveSessionMetaOnlySeed<'a> {
+    raw_key: &'a str,
+}
+
+impl<'de, 'a> de::DeserializeSeed<'de> for ArchiveSessionMetaOnlySeed<'a> {
+    type Value = Option<((AgentFamily, String), ShardId, usize)>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V<'a> {
+            raw_key: &'a str,
+        }
+        impl<'de, 'a> Visitor<'de> for V<'a> {
+            type Value = Option<((AgentFamily, String), ShardId, usize)>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("archived session object (meta-only)")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut source_str: Option<String> = None;
+                let mut conversation_id: Option<String> = None;
+                let mut turns_meta: Option<(usize, Option<DateTime<Utc>>)> = None;
+
+                while let Some(KeyStr(key)) = map.next_key::<KeyStr<'de>>()? {
+                    match key.as_ref() {
+                        "source" => {
+                            if let OptFlexString(Some(s)) = map.next_value()? {
+                                source_str = Some(s);
+                            }
+                        }
+                        "conversation_id" => {
+                            if let OptFlexString(Some(s)) = map.next_value()? {
+                                if !s.is_empty() {
+                                    conversation_id = Some(s);
+                                }
+                            }
+                        }
+                        "turns" => {
+                            turns_meta = map.next_value_seed(ArchiveTurnsTsOnlySeed)?;
+                        }
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+
+                let Some((turns_count, max_ts)) = turns_meta else {
+                    return Ok(None);
+                };
+                if turns_count == 0 {
+                    return Ok(None);
+                }
+                let source = source_str
+                    .as_deref()
+                    .map(SourceKind::from_str_lossy)
+                    .unwrap_or(SourceKind::Cli);
+                let cid = conversation_id.unwrap_or_else(|| {
+                    let prefix = format!("{}:", source.agent_family().as_str());
+                    self.raw_key
+                        .strip_prefix(&prefix)
+                        .unwrap_or(self.raw_key)
+                        .to_string()
+                });
+                Ok(Some((
+                    (source.agent_family(), cid),
+                    ShardId::from_opt_utc(max_ts),
+                    turns_count,
+                )))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(V {
+            raw_key: self.raw_key,
+        })
+    }
+}
+
+struct ArchiveTurnsTsOnlySeed;
+
+impl<'de> de::DeserializeSeed<'de> for ArchiveTurnsTsOnlySeed {
+    type Value = Option<(usize, Option<DateTime<Utc>>)>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<(usize, Option<DateTime<Utc>>)>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("archived turns array (ts-only)")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut count = 0usize;
+                let mut max_ts: Option<DateTime<Utc>> = None;
+                while let Some(opt_ts) = seq.next_element_seed(ArchiveTurnTsOnlySeed)? {
+                    if let Some(ts_opt) = opt_ts {
+                        count += 1;
+                        if let Some(ts) = ts_opt {
+                            max_ts = Some(match max_ts {
+                                Some(prev) if prev >= ts => prev,
+                                _ => ts,
+                            });
+                        }
+                    }
+                }
+                Ok(Some((count, max_ts)))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct ArchiveTurnTsOnlySeed;
+
+impl<'de> de::DeserializeSeed<'de> for ArchiveTurnTsOnlySeed {
+    type Value = Option<Option<DateTime<Utc>>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<Option<DateTime<Utc>>>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("archived turn object (ts-only)")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut ts_utc: Option<DateTime<Utc>> = None;
+                while let Some(KeyStr(key)) = map.next_key::<KeyStr<'de>>()? {
+                    if key.as_ref() == "ts" {
+                        let FlexTimestamp(ts) = map.next_value()?;
+                        ts_utc = ts;
+                    } else {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+                Ok(Some(ts_utc))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 // ---------- Summary-Only Streaming Archive Deserializers (Zero Historical Turns in RAM) ----------
 
 struct ArchiveInitialSummaryRootSeed<'a, 'k> {
     live_keys: &'a HashSet<(AgentFamily, &'k str)>,
+    loc: DiskLoc,
     archived_summaries: &'a mut HashMap<(AgentFamily, String), ArchivedSessionSummary>,
     live_sigs: &'a mut LiveSigMap,
-    on_disk_keys: &'a mut HashSet<(AgentFamily, String)>,
+    on_disk_locs: &'a mut ShardMap,
     mismatched: &'a mut HashSet<(AgentFamily, String)>,
     tz_cache: &'a mut LocalTzCache,
 }
@@ -2319,25 +3116,27 @@ impl<'de, 'a, 'k> de::DeserializeSeed<'de> for ArchiveInitialSummaryRootSeed<'a,
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         struct V<'a, 'k> {
             live_keys: &'a HashSet<(AgentFamily, &'k str)>,
+            loc: DiskLoc,
             archived_summaries: &'a mut HashMap<(AgentFamily, String), ArchivedSessionSummary>,
             live_sigs: &'a mut LiveSigMap,
-            on_disk_keys: &'a mut HashSet<(AgentFamily, String)>,
+            on_disk_locs: &'a mut ShardMap,
             mismatched: &'a mut HashSet<(AgentFamily, String)>,
             tz_cache: &'a mut LocalTzCache,
         }
         impl<'de, 'a, 'k> Visitor<'de> for V<'a, 'k> {
             type Value = ();
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("archive.json root object (summary)")
+                f.write_str("archive root object (summary)")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 while let Some(KeyStr(key)) = map.next_key::<KeyStr<'de>>()? {
                     if key.as_ref() == "sessions" {
                         map.next_value_seed(ArchiveInitialSummarySessionsMapSeed {
                             live_keys: self.live_keys,
+                            loc: self.loc,
                             archived_summaries: self.archived_summaries,
                             live_sigs: self.live_sigs,
-                            on_disk_keys: self.on_disk_keys,
+                            on_disk_locs: self.on_disk_locs,
                             mismatched: self.mismatched,
                             tz_cache: self.tz_cache,
                         })?;
@@ -2350,9 +3149,10 @@ impl<'de, 'a, 'k> de::DeserializeSeed<'de> for ArchiveInitialSummaryRootSeed<'a,
         }
         deserializer.deserialize_any(V {
             live_keys: self.live_keys,
+            loc: self.loc,
             archived_summaries: self.archived_summaries,
             live_sigs: self.live_sigs,
-            on_disk_keys: self.on_disk_keys,
+            on_disk_locs: self.on_disk_locs,
             mismatched: self.mismatched,
             tz_cache: self.tz_cache,
         })
@@ -2361,9 +3161,10 @@ impl<'de, 'a, 'k> de::DeserializeSeed<'de> for ArchiveInitialSummaryRootSeed<'a,
 
 struct ArchiveInitialSummarySessionsMapSeed<'a, 'k> {
     live_keys: &'a HashSet<(AgentFamily, &'k str)>,
+    loc: DiskLoc,
     archived_summaries: &'a mut HashMap<(AgentFamily, String), ArchivedSessionSummary>,
     live_sigs: &'a mut LiveSigMap,
-    on_disk_keys: &'a mut HashSet<(AgentFamily, String)>,
+    on_disk_locs: &'a mut ShardMap,
     mismatched: &'a mut HashSet<(AgentFamily, String)>,
     tz_cache: &'a mut LocalTzCache,
 }
@@ -2374,9 +3175,10 @@ impl<'de, 'a, 'k> de::DeserializeSeed<'de> for ArchiveInitialSummarySessionsMapS
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         struct V<'a, 'k> {
             live_keys: &'a HashSet<(AgentFamily, &'k str)>,
+            loc: DiskLoc,
             archived_summaries: &'a mut HashMap<(AgentFamily, String), ArchivedSessionSummary>,
             live_sigs: &'a mut LiveSigMap,
-            on_disk_keys: &'a mut HashSet<(AgentFamily, String)>,
+            on_disk_locs: &'a mut ShardMap,
             mismatched: &'a mut HashSet<(AgentFamily, String)>,
             tz_cache: &'a mut LocalTzCache,
         }
@@ -2394,7 +3196,7 @@ impl<'de, 'a, 'k> de::DeserializeSeed<'de> for ArchiveInitialSummarySessionsMapS
                                 raw_key: raw_key.as_ref(),
                             })?
                         {
-                            self.on_disk_keys.insert(actual_key.clone());
+                            self.on_disk_locs.insert(actual_key.clone(), self.loc);
                             if self.live_keys.contains(&(actual_key.0, actual_key.1.as_str())) {
                                 self.live_sigs.insert(actual_key, sig);
                             } else {
@@ -2406,7 +3208,7 @@ impl<'de, 'a, 'k> de::DeserializeSeed<'de> for ArchiveInitialSummarySessionsMapS
                         tz_cache: self.tz_cache,
                     })? {
                         let key = (entry.source.agent_family(), entry.conversation_id.clone());
-                        self.on_disk_keys.insert(key.clone());
+                        self.on_disk_locs.insert(key.clone(), self.loc);
                         if self.live_keys.contains(&(key.0, key.1.as_str())) {
                             self.live_sigs.insert(key, sig_from_archived_summary(&entry));
                         } else {
@@ -2422,9 +3224,10 @@ impl<'de, 'a, 'k> de::DeserializeSeed<'de> for ArchiveInitialSummarySessionsMapS
         }
         deserializer.deserialize_any(V {
             live_keys: self.live_keys,
+            loc: self.loc,
             archived_summaries: self.archived_summaries,
             live_sigs: self.live_sigs,
-            on_disk_keys: self.on_disk_keys,
+            on_disk_locs: self.on_disk_locs,
             mismatched: self.mismatched,
             tz_cache: self.tz_cache,
         })
@@ -2433,8 +3236,9 @@ impl<'de, 'a, 'k> de::DeserializeSeed<'de> for ArchiveInitialSummarySessionsMapS
 
 struct ArchiveSummaryRootSeed<'a> {
     only_keys: Option<&'a HashSet<(AgentFamily, String)>>,
+    loc: DiskLoc,
     out: &'a mut HashMap<(AgentFamily, String), ArchivedSessionSummary>,
-    on_disk_keys: &'a mut HashSet<(AgentFamily, String)>,
+    on_disk_locs: &'a mut ShardMap,
     tz_cache: &'a mut LocalTzCache,
 }
 
@@ -2444,22 +3248,24 @@ impl<'de, 'a> de::DeserializeSeed<'de> for ArchiveSummaryRootSeed<'a> {
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         struct V<'a> {
             only_keys: Option<&'a HashSet<(AgentFamily, String)>>,
+            loc: DiskLoc,
             out: &'a mut HashMap<(AgentFamily, String), ArchivedSessionSummary>,
-            on_disk_keys: &'a mut HashSet<(AgentFamily, String)>,
+            on_disk_locs: &'a mut ShardMap,
             tz_cache: &'a mut LocalTzCache,
         }
         impl<'de, 'a> Visitor<'de> for V<'a> {
             type Value = ();
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("archive.json root object (summary filter)")
+                f.write_str("archive root object (summary filter)")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 while let Some(KeyStr(key)) = map.next_key::<KeyStr<'de>>()? {
                     if key.as_ref() == "sessions" {
                         map.next_value_seed(ArchiveSummarySessionsMapSeed {
                             only_keys: self.only_keys,
+                            loc: self.loc,
                             out: self.out,
-                            on_disk_keys: self.on_disk_keys,
+                            on_disk_locs: self.on_disk_locs,
                             tz_cache: self.tz_cache,
                         })?;
                     } else {
@@ -2471,8 +3277,9 @@ impl<'de, 'a> de::DeserializeSeed<'de> for ArchiveSummaryRootSeed<'a> {
         }
         deserializer.deserialize_any(V {
             only_keys: self.only_keys,
+            loc: self.loc,
             out: self.out,
-            on_disk_keys: self.on_disk_keys,
+            on_disk_locs: self.on_disk_locs,
             tz_cache: self.tz_cache,
         })
     }
@@ -2480,8 +3287,9 @@ impl<'de, 'a> de::DeserializeSeed<'de> for ArchiveSummaryRootSeed<'a> {
 
 struct ArchiveSummarySessionsMapSeed<'a> {
     only_keys: Option<&'a HashSet<(AgentFamily, String)>>,
+    loc: DiskLoc,
     out: &'a mut HashMap<(AgentFamily, String), ArchivedSessionSummary>,
-    on_disk_keys: &'a mut HashSet<(AgentFamily, String)>,
+    on_disk_locs: &'a mut ShardMap,
     tz_cache: &'a mut LocalTzCache,
 }
 
@@ -2491,8 +3299,9 @@ impl<'de, 'a> de::DeserializeSeed<'de> for ArchiveSummarySessionsMapSeed<'a> {
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         struct V<'a> {
             only_keys: Option<&'a HashSet<(AgentFamily, String)>>,
+            loc: DiskLoc,
             out: &'a mut HashMap<(AgentFamily, String), ArchivedSessionSummary>,
-            on_disk_keys: &'a mut HashSet<(AgentFamily, String)>,
+            on_disk_locs: &'a mut ShardMap,
             tz_cache: &'a mut LocalTzCache,
         }
         impl<'de, 'a> Visitor<'de> for V<'a> {
@@ -2526,7 +3335,7 @@ impl<'de, 'a> de::DeserializeSeed<'de> for ArchiveSummarySessionsMapSeed<'a> {
                                 continue;
                             }
                         }
-                        self.on_disk_keys.insert(key.clone());
+                        self.on_disk_locs.insert(key.clone(), self.loc);
                         self.out.insert(key, entry);
                     }
                 }
@@ -2538,8 +3347,9 @@ impl<'de, 'a> de::DeserializeSeed<'de> for ArchiveSummarySessionsMapSeed<'a> {
         }
         deserializer.deserialize_any(V {
             only_keys: self.only_keys,
+            loc: self.loc,
             out: self.out,
-            on_disk_keys: self.on_disk_keys,
+            on_disk_locs: self.on_disk_locs,
             tz_cache: self.tz_cache,
         })
     }
@@ -2935,7 +3745,9 @@ mod tests {
             assert!(a1.archived_only.is_empty());
             assert_eq!(a1.live_sigs.len(), 1);
         }
-        assert!(arch_path.is_file());
+        let shard_2026_11 = dir.join("archive").join("2026-11.json");
+        assert!(shard_2026_11.is_file());
+        assert!(!arch_path.exists());
 
         // Reload in a fresh instance: when live session is gone, archive backfills it with re-computed cost.
         {
@@ -3049,8 +3861,14 @@ mod tests {
             assert_eq!(back[0].turns[0].cache_write_1h_tokens(), 0);
         }
 
-        // Verify persisted JSON omits `rt`/`cw1h` when 0 (AGY) and keeps them when >0 (Claude).
-        let raw = std::fs::read_to_string(&arch_path).unwrap();
+        // Legacy archive.json must be safely migrated to archive/2026-11.json and backed up to archive.json.bak.
+        let shard_2026_11 = dir.join("archive").join("2026-11.json");
+        assert!(shard_2026_11.is_file());
+        assert!(dir.join("archive.json.bak").is_file());
+        assert!(!arch_path.exists());
+
+        // Verify persisted shard JSON omits `rt`/`cw1h` when 0 (AGY) and keeps them when >0 (Claude).
+        let raw = std::fs::read_to_string(&shard_2026_11).unwrap();
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         let agy_turn = &parsed["sessions"]["shared-id"]["turns"][0];
         assert!(agy_turn.get("rt").is_none());
@@ -3425,6 +4243,403 @@ mod tests {
             p.turn_tool_names(&p.turns[0]).collect::<Vec<_>>(),
             vec!["search_web"]
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_archive_shard_id_parsing_and_ordering() {
+        assert_eq!(ShardId::parse_filename("undated.json"), Some(ShardId::Undated));
+        assert_eq!(
+            ShardId::parse_filename("2026-12.json"),
+            Some(ShardId::Month { year: 2026, month: 12 })
+        );
+        assert_eq!(ShardId::parse_filename("2026-00.json"), None);
+        assert_eq!(ShardId::parse_filename("2026-13.json"), None);
+        assert_eq!(ShardId::parse_filename("2026-12.json.tmp.123"), None);
+        assert_eq!(ShardId::parse_filename("archive.json.bak"), None);
+        assert!(ShardId::Undated < ShardId::Month { year: 2026, month: 10 });
+        assert!(
+            ShardId::Month { year: 2026, month: 11 } < ShardId::Month { year: 2026, month: 12 }
+        );
+    }
+
+    #[test]
+    fn test_archive_legacy_monolith_smooth_migration_and_backup_safety() {
+        let dir = std::env::temp_dir().join(format!(
+            "agy_gauge_legacy_migrate_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let arch_path = dir.join("archive.json");
+        let pricing = PricingCatalog::new(None);
+
+        // Seed a multi-month legacy monolithic archive.json (Oct, Nov, Dec + undated + multi-agent).
+        let legacy = json!({
+            "schema_version": 1,
+            "sessions": {
+                "oct-agy": {
+                    "source": "cli",
+                    "title": "Oct Session",
+                    "workspace": "C:/oct",
+                    "turns": [{"step": 1, "ts": "2026-10-15T08:00:00Z", "m": "gemini-4-neon-xhigh", "in": 100, "cr": 200, "out": 30, "tools": ["read_file"], "gen": 3}]
+                },
+                "claude-code:nov-cc": {
+                    "conversation_id": "nov-cc",
+                    "source": "claude-code",
+                    "title": "Nov Claude",
+                    "workspace": "C:/nov",
+                    "turns": [{"step": 1, "ts": "2026-11-22T09:00:00Z", "m": "claude-opus-5-5", "in": 500, "cr": 1000, "cw": 200, "cw1h": 200, "out": 80, "rt": 40, "tools": ["edit_file"]}]
+                },
+                "dec-agy": {
+                    "source": "cli",
+                    "title": "Dec Session",
+                    "workspace": "C:/dec",
+                    "turns": [{"step": 1, "ts": "2026-12-03T10:00:00Z", "m": "gemini-4-neon-xhigh", "in": 700, "cr": 3000, "out": 150}]
+                },
+                "undated-agy": {
+                    "source": "cli",
+                    "title": "No Timestamp",
+                    "workspace": "C:/undated",
+                    "turns": [{"step": 1, "m": "gpt-5", "in": 50, "cr": 0, "out": 20}]
+                }
+            },
+            "updated_at": "2026-12-03T11:00:00Z"
+        });
+        let legacy_text = legacy.to_string();
+        std::fs::write(&arch_path, &legacy_text).unwrap();
+
+        // 1) Read-only sync (`allow_persist = false`) must read ALL 4 sessions losslessly WITHOUT touching disk!
+        {
+            let mut ro = UsageArchive::new(Some(arch_path.clone()), true);
+            let back = ro.sync_and_backfill(&[], &pricing, false);
+            assert_eq!(back.len(), 4);
+            assert!(!ro.is_dirty());
+            assert!(arch_path.is_file());
+            assert!(!dir.join("archive").exists());
+            assert!(!dir.join("archive.json.bak").exists());
+            assert!(!ro.flush::<SessionInfo>(&[], false));
+        }
+
+        // 2) First persistable sync (`allow_persist = true`) migrates atomically into monthly shards,
+        //    verifies all keys, and moves legacy archive.json -> archive.json.bak!
+        {
+            let mut mig = UsageArchive::new(Some(arch_path.clone()), true);
+            let back = mig.sync_and_backfill(&[], &pricing, true);
+            assert_eq!(back.len(), 4);
+            assert!(!mig.is_dirty());
+        }
+        assert!(!arch_path.exists(), "legacy archive.json should be renamed to .bak after verification");
+        let bak_path = dir.join("archive.json.bak");
+        assert!(bak_path.is_file(), "legacy backup archive.json.bak must be preserved");
+        assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), legacy_text);
+        assert!(dir.join("archive").join("2026-10.json").is_file());
+        assert!(dir.join("archive").join("2026-11.json").is_file());
+        assert!(dir.join("archive").join("2026-12.json").is_file());
+        assert!(dir.join("archive").join("undated.json").is_file());
+
+        // 3) Fresh reload reads all 4 sessions losslessly across all shards (including tools, gen, rt, cw1h).
+        {
+            let mut verify = UsageArchive::new(Some(arch_path.clone()), true);
+            let all = verify.sync_and_backfill(&[], &pricing, false);
+            assert_eq!(all.len(), 4);
+            let oct = all.iter().find(|s| s.conversation_id == "oct-agy").unwrap();
+            assert_eq!(oct.turns[0].gen_secs(), Some(3));
+            assert_eq!(oct.turn_tool_names(&oct.turns[0]).collect::<Vec<_>>(), vec!["read_file"]);
+            let nov = all.iter().find(|s| s.conversation_id == "nov-cc").unwrap();
+            assert_eq!(nov.source, SourceKind::ClaudeCode);
+            assert_eq!(nov.turns[0].reasoning_tokens(), 40);
+            assert_eq!(nov.turns[0].cache_write_1h_tokens(), 200);
+            assert_eq!(nov.turn_tool_names(&nov.turns[0]).collect::<Vec<_>>(), vec!["edit_file"]);
+            assert!(all.iter().any(|s| s.conversation_id == "dec-agy"));
+            assert!(all.iter().any(|s| s.conversation_id == "undated-agy"));
+        }
+
+        // 4) Corrupt legacy archive.json must NEVER be deleted or renamed!
+        let corrupt_dir = dir.join("corrupt_case");
+        std::fs::create_dir_all(&corrupt_dir).unwrap();
+        let corrupt_path = corrupt_dir.join("archive.json");
+        std::fs::write(&corrupt_path, "{broken json").unwrap();
+        {
+            let mut bad = UsageArchive::new(Some(corrupt_path.clone()), true);
+            let _ = bad.sync_and_backfill(&[], &pricing, true);
+        }
+        assert!(corrupt_path.is_file(), "corrupt legacy archive.json must be preserved untouched");
+        assert!(!corrupt_dir.join("archive.json.bak").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_archive_monthly_shards_dirty_only_and_zero_idle_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "agy_gauge_dirty_shard_only_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let arch_path = dir.join("archive.json");
+        let pricing = PricingCatalog::new(None);
+
+        let mk_sess = |cid: &str, ts_str: &str, out: u64| {
+            let ts = DateTime::parse_from_rfc3339(ts_str)
+                .unwrap()
+                .with_timezone(&Utc);
+            SessionInfo {
+                conversation_id: cid.into(),
+                title: format!("Title {cid}"),
+                workspace: "C:/w".into(),
+                source: SourceKind::Cli,
+                is_archived: false,
+                is_subagent: false,
+                parent_id: None,
+                parent_title: String::new(),
+                turns: vec![TurnRecord::new(
+                    1,
+                    Some(ts),
+                    intern_str_id("gemini-4-neon-xhigh"),
+                    false,
+                    100,
+                    200,
+                    0,
+                    0,
+                    out,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    CostBreakdown::default(),
+                )]
+                .into(),
+                tool_pool: Arc::from([]),
+                counts: TokenCounts::default(),
+                models: std::collections::BTreeSet::new(),
+                first_time: None,
+                last_time: None,
+                last_file_mtime_utc: None,
+                is_running_hint: false,
+                primary_model: intern_str("gemini-4-neon-xhigh"),
+                active_duration_secs: 10,
+                compaction_count: 0,
+                thinking_turns: 0,
+            }
+        };
+
+        let s_oct = mk_sess("s-oct", "2026-10-10T01:00:00Z", 10);
+        let s_nov = mk_sess("s-nov", "2026-11-10T01:00:00Z", 20);
+        let s_dec_v1 = mk_sess("s-dec", "2026-12-05T01:00:00Z", 30);
+
+        let mut arch = UsageArchive::new(Some(arch_path.clone()), true);
+        let _ = arch.sync_and_backfill(&[s_oct.clone(), s_nov.clone(), s_dec_v1.clone()], &pricing, true);
+        assert!(!arch.is_dirty());
+
+        let p_oct = dir.join("archive").join("2026-10.json");
+        let p_nov = dir.join("archive").join("2026-11.json");
+        let p_dec = dir.join("archive").join("2026-12.json");
+        assert!(p_oct.is_file() && p_nov.is_file() && p_dec.is_file());
+
+        // Record exact raw bytes (including `updated_at` timestamp!) of Oct/Nov/Dec shards.
+        let oct_bytes_1 = std::fs::read(&p_oct).unwrap();
+        let nov_bytes_1 = std::fs::read(&p_nov).unwrap();
+        let dec_bytes_1 = std::fs::read(&p_dec).unwrap();
+
+        // Wait briefly so any rewrite would change `updated_at` and file mtime.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // 1) Idle cycle with unchanged sessions: ZERO disk writes across ALL shards!
+        let _ = arch.sync_and_backfill(&[s_oct.clone(), s_nov.clone(), s_dec_v1.clone()], &pricing, true);
+        assert!(!arch.is_dirty());
+        assert!(!arch.flush(&[s_oct.clone(), s_nov.clone(), s_dec_v1], false));
+        assert_eq!(std::fs::read(&p_oct).unwrap(), oct_bytes_1);
+        assert_eq!(std::fs::read(&p_nov).unwrap(), nov_bytes_1);
+        assert_eq!(std::fs::read(&p_dec).unwrap(), dec_bytes_1);
+
+        // 2) Update ONLY the December session -> ONLY 2026-12.json changes; Oct & Nov remain byte-identical!
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let s_dec_v2 = mk_sess("s-dec", "2026-12-05T02:00:00Z", 999);
+        let _ = arch.sync_and_backfill(&[s_oct.clone(), s_nov.clone(), s_dec_v2.clone()], &pricing, true);
+        assert!(!arch.is_dirty());
+        assert_eq!(std::fs::read(&p_oct).unwrap(), oct_bytes_1, "cold Oct shard must NOT be rewritten");
+        assert_eq!(std::fs::read(&p_nov).unwrap(), nov_bytes_1, "cold Nov shard must NOT be rewritten");
+        assert_ne!(std::fs::read(&p_dec).unwrap(), dec_bytes_1, "dirty Dec shard must be updated");
+
+        // 3) Same guarantee in summary_only pill mode: idle writes nothing, dirty Dec touches ONLY Dec!
+        let mut tz = LocalTzCache::new();
+        let sum_oct = SessionSummaryData::from_turns(&s_oct.turns, &mut tz);
+        let sum_nov = SessionSummaryData::from_turns(&s_nov.turns, &mut tz);
+        let sum_dec_v2 = SessionSummaryData::from_turns(&s_dec_v2.turns, &mut tz);
+
+        let mut pill_arch = UsageArchive::new(Some(arch_path.clone()), true);
+        pill_arch.set_summary_only(true);
+        let pairs_idle = [
+            (&s_oct, Some(&sum_oct)),
+            (&s_nov, Some(&sum_nov)),
+            (&s_dec_v2, Some(&sum_dec_v2)),
+        ];
+        let dec_bytes_2 = std::fs::read(&p_dec).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut load_calls = 0usize;
+        let _ = pill_arch.sync_and_backfill_summary(
+            &pairs_idle,
+            &pricing,
+            1,
+            true,
+            false,
+            &SourceDiscoveryFilter::All,
+            |_, _| {
+                load_calls += 1;
+                None
+            },
+        );
+        assert_eq!(load_calls, 0, "idle summary sync must not load or write any shard");
+        assert!(!pill_arch.is_dirty());
+        assert_eq!(std::fs::read(&p_oct).unwrap(), oct_bytes_1);
+        assert_eq!(std::fs::read(&p_nov).unwrap(), nov_bytes_1);
+        assert_eq!(std::fs::read(&p_dec).unwrap(), dec_bytes_2);
+
+        // Now dirty ONLY Dec in summary mode
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let s_dec_v3 = mk_sess("s-dec", "2026-12-06T03:00:00Z", 1234);
+        let sum_dec_v3 = SessionSummaryData::from_turns(&s_dec_v3.turns, &mut tz);
+        let pairs_dirty = [
+            (&s_oct, Some(&sum_oct)),
+            (&s_nov, Some(&sum_nov)),
+            (&s_dec_v3, Some(&sum_dec_v3)),
+        ];
+        let _ = pill_arch.sync_and_backfill_summary(
+            &pairs_dirty,
+            &pricing,
+            2,
+            true,
+            false,
+            &SourceDiscoveryFilter::All,
+            |fam, cid| {
+                assert_eq!((fam, cid), (AgentFamily::Antigravity, "s-dec"));
+                load_calls += 1;
+                Some(archived_from_session(&s_dec_v3))
+            },
+        );
+        assert_eq!(load_calls, 1);
+        assert_eq!(std::fs::read(&p_oct).unwrap(), oct_bytes_1, "cold Oct shard untouched in summary mode");
+        assert_eq!(std::fs::read(&p_nov).unwrap(), nov_bytes_1, "cold Nov shard untouched in summary mode");
+        assert_ne!(std::fs::read(&p_dec).unwrap(), dec_bytes_2, "dirty Dec shard updated in summary mode");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_archive_cross_month_session_continuation_moves_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "agy_gauge_cross_month_move_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let arch_path = dir.join("archive.json");
+        let pricing = PricingCatalog::new(None);
+
+        let ts_nov = Utc.with_ymd_and_hms(2026, 11, 30, 23, 55, 0).unwrap();
+        let ts_dec = Utc.with_ymd_and_hms(2026, 12, 1, 0, 5, 0).unwrap();
+
+        let t_nov = TurnRecord::new(
+            1,
+            Some(ts_nov),
+            intern_str_id("gemini-4-neon-xhigh"),
+            false,
+            100,
+            200,
+            0,
+            0,
+            50,
+            0,
+            0,
+            0,
+            0,
+            None,
+            CostBreakdown::default(),
+        );
+        let t_dec = TurnRecord::new(
+            2,
+            Some(ts_dec),
+            intern_str_id("gemini-4-neon-xhigh"),
+            false,
+            150,
+            300,
+            0,
+            0,
+            75,
+            0,
+            0,
+            0,
+            0,
+            None,
+            CostBreakdown::default(),
+        );
+
+        let mk = |cid: &str, turns: Vec<TurnRecord>| SessionInfo {
+            conversation_id: cid.into(),
+            title: cid.into(),
+            workspace: "C:/w".into(),
+            source: SourceKind::Cli,
+            is_archived: false,
+            is_subagent: false,
+            parent_id: None,
+            parent_title: String::new(),
+            turns: turns.into(),
+            tool_pool: Arc::from([]),
+            counts: TokenCounts::default(),
+            models: std::collections::BTreeSet::new(),
+            first_time: None,
+            last_time: None,
+            last_file_mtime_utc: None,
+            is_running_hint: false,
+            primary_model: intern_str("gemini-4-neon-xhigh"),
+            active_duration_secs: 10,
+            compaction_count: 0,
+            thinking_turns: 0,
+        };
+
+        let nov_stay = mk("nov-stay", vec![t_nov]);
+        let straddle_v1 = mk("straddle", vec![t_nov]);
+        let mut arch = UsageArchive::new(Some(arch_path.clone()), true);
+        let _ = arch.sync_and_backfill(&[nov_stay.clone(), straddle_v1], &pricing, true);
+
+        let p_nov = dir.join("archive").join("2026-11.json");
+        let p_dec = dir.join("archive").join("2026-12.json");
+        assert!(p_nov.is_file());
+        assert!(!p_dec.exists());
+
+        // Continue `straddle` into December: moves cleanly from 2026-11.json -> 2026-12.json while keeping `nov-stay`!
+        let straddle_v2 = mk("straddle", vec![t_nov, t_dec]);
+        let _ = arch.sync_and_backfill(&[nov_stay.clone(), straddle_v2], &pricing, true);
+        assert!(p_nov.is_file());
+        assert!(p_dec.is_file());
+
+        let nov_val: Value = serde_json::from_str(&std::fs::read_to_string(&p_nov).unwrap()).unwrap();
+        let dec_val: Value = serde_json::from_str(&std::fs::read_to_string(&p_dec).unwrap()).unwrap();
+        assert!(nov_val["sessions"].get("nov-stay").is_some());
+        assert!(nov_val["sessions"].get("straddle").is_none(), "moved session must be pruned from old month shard");
+        assert_eq!(dec_val["sessions"]["straddle"]["turns"].as_array().unwrap().len(), 2);
+
+        // Subsequent December turn touches ONLY 2026-12.json; 2026-11.json stays cold!
+        let nov_bytes_after_move = std::fs::read(&p_nov).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut t_dec2 = t_dec;
+        t_dec2.set_step_index(3);
+        t_dec2.set_output_tokens(88);
+        let straddle_v3 = mk("straddle", vec![t_nov, t_dec, t_dec2]);
+        let _ = arch.sync_and_backfill(&[nov_stay, straddle_v3], &pricing, true);
+        assert_eq!(std::fs::read(&p_nov).unwrap(), nov_bytes_after_move);
+
+        // Fresh reload sees both sessions cleanly with zero duplication.
+        let mut check = UsageArchive::new(Some(arch_path), true);
+        let all = check.sync_and_backfill(&[], &pricing, false);
+        assert_eq!(all.len(), 2);
+        let st = all.iter().find(|s| s.conversation_id == "straddle").unwrap();
+        assert_eq!(st.turns.len(), 3);
+        assert_eq!(st.turns[2].output_tokens(), 88);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

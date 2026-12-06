@@ -243,7 +243,7 @@ pub(crate) fn print_cli_help() {
   --agents <列表>            按来源过滤（逗号分隔：agy,claude,codex,grok,gemini）\n\
   --data-dir <目录>          指定单个自定义只读日志目录\n\
   --pricing <文件>           指定自定义单价 JSON 路径\n\
-  --no-archive               禁用同目录 archive.json 轻量归档",
+  --no-archive               禁用同目录 archive/ 按月分片轻量归档",
         env!("CARGO_PKG_VERSION")
     );
 }

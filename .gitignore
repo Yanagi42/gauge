@@ -7,6 +7,9 @@ statusline_state.json
 statusline_config.json
 budget.json
 archive.json
+archive.json.bak
+archive.json.*.bak
+archive/
 pricing.json
 session_meta.json
 terminal.json
@@ -18,6 +21,3 @@ __pycache__/
 # OS / editor noise
 Thumbs.db
 .DS_Store
-
-# Local promo video workspace (large media & node_modules)
-promo/

@@ -4767,11 +4767,12 @@ mod tests {
         assert!(watched.iter().any(|p| p == &companion_dir));
         assert!(!watched.iter().any(|p| p == &convs_sqlite_dir));
 
-        // First dirty scan persists archive.json immediately.
+        // First dirty scan persists into monthly shard archive/2026-11.json immediately.
+        let shard_2026_11 = companion_dir.join("archive").join("2026-11.json");
         let mut snap = scanner.scan();
         assert_eq!(snap.agg.total.calls, 1);
         let raw1: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&arch_path).unwrap()).unwrap();
+            serde_json::from_str(&fs::read_to_string(&shard_2026_11).unwrap()).unwrap();
         assert_eq!(raw1["schema_version"], 1);
         assert_eq!(raw1["sessions"]["deb-sess"]["turns"].as_array().unwrap().len(), 1);
 
@@ -4788,7 +4789,7 @@ mod tests {
         assert!(d.changed);
         assert_eq!(snap.agg.total.calls, 2);
         let raw2: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&arch_path).unwrap()).unwrap();
+            serde_json::from_str(&fs::read_to_string(&shard_2026_11).unwrap()).unwrap();
         assert_eq!(
             raw2["sessions"]["deb-sess"]["turns"].as_array().unwrap().len(),
             1,
@@ -4798,7 +4799,7 @@ mod tests {
         // Explicit flush_archive writes turn 2 immediately!
         scanner.flush_archive();
         let raw3: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&arch_path).unwrap()).unwrap();
+            serde_json::from_str(&fs::read_to_string(&shard_2026_11).unwrap()).unwrap();
         assert_eq!(raw3["sessions"]["deb-sess"]["turns"].as_array().unwrap().len(), 2);
 
         drop(scanner);

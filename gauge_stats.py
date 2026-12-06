@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """Strictly read-only multi-agent token usage analyzer for Gauge.
 
+DEPRECATED / MAINTENANCE-FROZEN:
+  This Python stdlib CLI is frozen in maintenance-only mode and retained solely
+  so existing `gauge-cli.cmd` / script workflows keep working without breakage.
+  Active development focuses on the native Rust binaries (`gauge.exe` and
+  `agy-statusline.exe`). Note that `gauge.exe` now stores local archives in
+  monthly shards (`archive/YYYY-MM.json`); this frozen script still only checks
+  the legacy monolithic `archive.json` if present.
+
 Reads only whitelisted plain-text local transcript and metadata files:
   - Antigravity (~/.gemini/antigravity{,-cli,-ide}):
       brain/<conversation-id>/.system_generated/logs/transcript.jsonl

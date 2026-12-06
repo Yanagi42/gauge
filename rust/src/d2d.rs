@@ -6,29 +6,32 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f32::consts::PI;
+use std::ffi::c_void;
 use std::mem::zeroed;
+use std::ptr;
+use std::sync::OnceLock;
 
-use windows::core::{w, Interface, Result, PCWSTR};
-use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{BOOL, HWND};
+use windows::core::{s, w, Error, Interface, Result, GUID, HRESULT, PCWSTR};
+use windows::Win32::Foundation::{FreeLibrary, BOOL, E_POINTER, HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
     D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1LinearGradientBrush,
-    ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
-    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    ID2D1Factory, ID2D1GradientStopCollection, ID2D1HwndRenderTarget, ID2D1LinearGradientBrush,
+    ID2D1PathGeometry, ID2D1RenderTarget, ID2D1RenderTarget_Vtbl, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS,
+    D2D1_FACTORY_TYPE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
     D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat, DWRITE_FACTORY_TYPE,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
@@ -38,6 +41,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 
 pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -391,6 +397,233 @@ fn enter_brush_scope<'a>(
     Some(BrushScopeGuard { grad_owner })
 }
 
+/// Exact ABI mirror of Direct2D `D2D_MATRIX_3X2_F` (6 `f32` scalars, 24 bytes, align 4).
+/// Defined locally instead of enabling `windows::Foundation_Numerics` because `windows-0.58`'s
+/// `Foundation_Numerics` extension compiles static `d2d1.dll` (`D2D1MakeRotateMatrix` and
+/// `D2D1SinCos`) link directives into `libwindows.rlib`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct D2DMatrix3x2 {
+    m11: f32,
+    m12: f32,
+    m21: f32,
+    m22: f32,
+    m31: f32,
+    m32: f32,
+}
+
+const VTBL_SLOT_CREATE_SOLID_COLOR_BRUSH: usize = 8;
+const VTBL_SLOT_CREATE_LINEAR_GRADIENT_BRUSH: usize = 10;
+const VTBL_SLOT_SET_TRANSFORM: usize = 30;
+const VTBL_SLOT_GET_TRANSFORM: usize = 31;
+
+// Compile-time layout proof: verify our COM vtable indices against `ID2D1RenderTarget_Vtbl`'s
+// adjacent public fields (`CreateGradientStopCollection` at 9, `DrawGlyphRun` at 29,
+// `SetAntialiasMode` at 32) and pointer-sized alignment.
+const _: () = {
+    let ptr_sz = std::mem::size_of::<*const c_void>();
+    assert!(std::mem::size_of::<D2DMatrix3x2>() == 6 * std::mem::size_of::<f32>());
+    assert!(std::mem::align_of::<D2DMatrix3x2>() == std::mem::align_of::<f32>());
+    assert!(ptr_sz == std::mem::size_of::<usize>());
+    assert!(std::mem::align_of::<ID2D1RenderTarget_Vtbl>() == std::mem::align_of::<*const c_void>());
+    assert!(
+        std::mem::offset_of!(ID2D1RenderTarget_Vtbl, CreateGradientStopCollection)
+            == (VTBL_SLOT_CREATE_SOLID_COLOR_BRUSH + 1) * ptr_sz
+    );
+    assert!(
+        std::mem::offset_of!(ID2D1RenderTarget_Vtbl, CreateGradientStopCollection)
+            == (VTBL_SLOT_CREATE_LINEAR_GRADIENT_BRUSH - 1) * ptr_sz
+    );
+    assert!(
+        std::mem::offset_of!(ID2D1RenderTarget_Vtbl, DrawGlyphRun)
+            == (VTBL_SLOT_SET_TRANSFORM - 1) * ptr_sz
+    );
+    assert!(
+        std::mem::offset_of!(ID2D1RenderTarget_Vtbl, SetAntialiasMode)
+            == (VTBL_SLOT_GET_TRANSFORM + 1) * ptr_sz
+    );
+    assert!((VTBL_SLOT_GET_TRANSFORM + 1) * ptr_sz <= std::mem::size_of::<ID2D1RenderTarget_Vtbl>());
+};
+
+/// Reads raw function pointer slot `slot` from an `ID2D1RenderTarget` COM vtable.
+///
+/// # Safety
+/// - `slot * size_of::<*const c_void>() < size_of::<ID2D1RenderTarget_Vtbl>()` must hold.
+/// - `slot` must correspond to a valid function-pointer entry in `ID2D1RenderTarget_Vtbl`.
+#[inline]
+unsafe fn rt_vtbl_slot(rt: &ID2D1RenderTarget, slot: usize) -> *const c_void {
+    let vtbl: *const ID2D1RenderTarget_Vtbl = Interface::vtable(rt);
+    let slots: *const *const c_void = vtbl.cast();
+    // SAFETY:
+    // Operations: `slots.add(slot)` and `.read()`.
+    // Contract (`pointer::add` & `pointer::read`): offset must stay within the single allocated
+    //   `ID2D1RenderTarget_Vtbl` object; resulting pointer must be aligned for `*const c_void`
+    //   and point to an initialized pointer-sized vtable entry.
+    // Premises:
+    // - `Interface::vtable(rt)` returns a valid aligned reference to `rt`'s live COM vtable.
+    // - `align_of::<ID2D1RenderTarget_Vtbl>() == align_of::<*const c_void>()` (compile-time assert).
+    // - Caller `# Safety` precondition guarantees `slot` is strictly in-bounds of
+    //   `ID2D1RenderTarget_Vtbl` and addresses a pointer-sized vtable slot.
+    unsafe { slots.add(slot).read() }
+}
+
+fn rt_create_solid_color_brush(
+    rt: &ID2D1RenderTarget,
+    color: &D2D1_COLOR_F,
+) -> Result<ID2D1SolidColorBrush> {
+    type CreateSolidColorBrushFn = unsafe extern "system" fn(
+        this: *mut c_void,
+        color: *const D2D1_COLOR_F,
+        brush_properties: *const c_void,
+        solid_color_brush: *mut *mut c_void,
+    ) -> HRESULT;
+
+    // SAFETY:
+    // Operation: `rt_vtbl_slot(rt, VTBL_SLOT_CREATE_SOLID_COLOR_BRUSH)`.
+    // Contract (`rt_vtbl_slot`): slot 8 is in-bounds and matches `ID2D1RenderTarget::CreateSolidColorBrush`.
+    // Premises: compile-time assert proves slot 8 sits immediately before `CreateGradientStopCollection` (slot 9).
+    let raw_fn = unsafe { rt_vtbl_slot(rt, VTBL_SLOT_CREATE_SOLID_COLOR_BRUSH) };
+    if raw_fn.is_null() {
+        return Err(Error::from_hresult(E_POINTER));
+    }
+
+    // SAFETY:
+    // Operation: `core::mem::transmute::<*const c_void, CreateSolidColorBrushFn>(raw_fn)`.
+    // Contract: `raw_fn` is non-null, pointer-sized, and points to `ID2D1RenderTarget::CreateSolidColorBrush`
+    //   matching the exact `d2d1.h` COM method ABI.
+    // Premises: `!raw_fn.is_null()` checked above; slot 8 of a valid `ID2D1RenderTarget` COM vtable
+    //   implements `HRESULT CreateSolidColorBrush(const D2D1_COLOR_F*, const D2D1_BRUSH_PROPERTIES*, ID2D1SolidColorBrush**)`.
+    let func: CreateSolidColorBrushFn = unsafe { std::mem::transmute(raw_fn) };
+
+    let mut out: *mut c_void = ptr::null_mut();
+    // SAFETY:
+    // Operation: COM vtable call `func(rt.as_raw(), color, ptr::null(), &mut out)`.
+    // Contract (`ID2D1RenderTarget::CreateSolidColorBrush`): valid `this` pointer, valid `color`
+    //   pointer, optional (nullable) `brushProperties`, and valid writable out-pointer.
+    // Premises: `rt` is a live `ID2D1RenderTarget`, `color` is a valid shared reference,
+    //   `brushProperties` is null (default opacity 1.0 + identity transform), and `&mut out` is
+    //   a live aligned stack slot initialized to null.
+    // Postcondition: if `hr.is_ok()` and `!out.is_null()`, `out` is an owned COM pointer
+    //   (refcount 1) implementing `ID2D1SolidColorBrush`.
+    let hr = unsafe { func(rt.as_raw(), color, ptr::null(), &mut out) };
+    hr.ok()?;
+    if out.is_null() {
+        return Err(Error::from_hresult(E_POINTER));
+    }
+
+    // SAFETY:
+    // Operation: `ID2D1SolidColorBrush::from_raw(out)`.
+    // Contract (`Interface::from_raw`): `out` is non-null, caller-owned, and points to a valid
+    //   `ID2D1SolidColorBrush` COM object.
+    // Premises: `hr.ok()?` succeeded and `!out.is_null()` was verified above; `d2d1.dll` is pinned
+    //   for `'static` by `D2D_PROCS`.
+    // Postcondition: ownership transfers into the returned `ID2D1SolidColorBrush`.
+    Ok(unsafe { ID2D1SolidColorBrush::from_raw(out) })
+}
+
+fn rt_create_linear_gradient_brush(
+    rt: &ID2D1RenderTarget,
+    props: &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    stops: &ID2D1GradientStopCollection,
+) -> Result<ID2D1LinearGradientBrush> {
+    type CreateLinearGradientBrushFn = unsafe extern "system" fn(
+        this: *mut c_void,
+        linear_gradient_brush_properties: *const D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+        brush_properties: *const c_void,
+        gradient_stop_collection: *mut c_void,
+        linear_gradient_brush: *mut *mut c_void,
+    ) -> HRESULT;
+
+    // SAFETY:
+    // Operation: `rt_vtbl_slot(rt, VTBL_SLOT_CREATE_LINEAR_GRADIENT_BRUSH)`.
+    // Premises: compile-time assert proves slot 10 sits immediately after `CreateGradientStopCollection` (slot 9).
+    let raw_fn = unsafe { rt_vtbl_slot(rt, VTBL_SLOT_CREATE_LINEAR_GRADIENT_BRUSH) };
+    if raw_fn.is_null() {
+        return Err(Error::from_hresult(E_POINTER));
+    }
+
+    // SAFETY:
+    // Operation: `core::mem::transmute::<*const c_void, CreateLinearGradientBrushFn>(raw_fn)`.
+    // Premises: `!raw_fn.is_null()` checked above; slot 10 of `ID2D1RenderTarget_Vtbl` matches
+    //   `d2d1.h`'s `CreateLinearGradientBrush` COM ABI.
+    let func: CreateLinearGradientBrushFn = unsafe { std::mem::transmute(raw_fn) };
+
+    let mut out: *mut c_void = ptr::null_mut();
+    // SAFETY:
+    // Operation: COM vtable call `func(rt.as_raw(), props, ptr::null(), stops.as_raw(), &mut out)`.
+    // Contract (`ID2D1RenderTarget::CreateLinearGradientBrush`): valid `this`, valid `props`,
+    //   nullable `brushProperties`, valid `ID2D1GradientStopCollection`, writable out-pointer.
+    // Premises: `rt` and `stops` are live COM interfaces; `props` is a valid reference; `&mut out`
+    //   is an initialized local stack slot.
+    // Postcondition: if `hr.is_ok()` and `!out.is_null()`, `out` is an owned `ID2D1LinearGradientBrush`
+    //   COM pointer (refcount 1).
+    let hr = unsafe { func(rt.as_raw(), props, ptr::null(), stops.as_raw(), &mut out) };
+    hr.ok()?;
+    if out.is_null() {
+        return Err(Error::from_hresult(E_POINTER));
+    }
+
+    // SAFETY:
+    // Operation: `ID2D1LinearGradientBrush::from_raw(out)`.
+    // Premises: `hr.ok()?` succeeded and `!out.is_null()` checked above; `d2d1.dll` is pinned `'static`.
+    // Postcondition: ownership transfers into the returned `ID2D1LinearGradientBrush`.
+    Ok(unsafe { ID2D1LinearGradientBrush::from_raw(out) })
+}
+
+fn rt_get_transform(rt: &ID2D1RenderTarget) -> D2DMatrix3x2 {
+    type GetTransformFn = unsafe extern "system" fn(
+        this: *mut c_void,
+        transform: *mut D2DMatrix3x2,
+    );
+
+    let mut matrix = D2DMatrix3x2::default();
+    // SAFETY:
+    // Operation: `rt_vtbl_slot(rt, VTBL_SLOT_GET_TRANSFORM)`.
+    // Premises: compile-time assert proves slot 31 sits immediately before `SetAntialiasMode` (slot 32).
+    let raw_fn = unsafe { rt_vtbl_slot(rt, VTBL_SLOT_GET_TRANSFORM) };
+    if raw_fn.is_null() {
+        return matrix;
+    }
+
+    // SAFETY:
+    // Operation: `core::mem::transmute::<*const c_void, GetTransformFn>(raw_fn)`.
+    // Premises: `!raw_fn.is_null()` checked above; slot 31 of `ID2D1RenderTarget_Vtbl` matches
+    //   `void GetTransform(D2D1_MATRIX_3X2_F*)`, and `D2DMatrix3x2` is `#[repr(C)]` layout-identical.
+    let func: GetTransformFn = unsafe { std::mem::transmute(raw_fn) };
+
+    // SAFETY:
+    // Operation: COM vtable call `func(rt.as_raw(), &mut matrix)`.
+    // Premises: `rt` is a live `ID2D1RenderTarget` and `&mut matrix` is a valid aligned writable pointer.
+    unsafe { func(rt.as_raw(), &mut matrix) };
+    matrix
+}
+
+fn rt_set_transform(rt: &ID2D1RenderTarget, matrix: &D2DMatrix3x2) {
+    type SetTransformFn = unsafe extern "system" fn(
+        this: *mut c_void,
+        transform: *const D2DMatrix3x2,
+    );
+
+    // SAFETY:
+    // Operation: `rt_vtbl_slot(rt, VTBL_SLOT_SET_TRANSFORM)`.
+    // Premises: compile-time assert proves slot 30 sits immediately after `DrawGlyphRun` (slot 29).
+    let raw_fn = unsafe { rt_vtbl_slot(rt, VTBL_SLOT_SET_TRANSFORM) };
+    if raw_fn.is_null() {
+        return;
+    }
+
+    // SAFETY:
+    // Operation: `core::mem::transmute::<*const c_void, SetTransformFn>(raw_fn)`.
+    // Premises: `!raw_fn.is_null()` checked above; slot 30 of `ID2D1RenderTarget_Vtbl` matches
+    //   `void SetTransform(const D2D1_MATRIX_3X2_F*)`, and `D2DMatrix3x2` is `#[repr(C)]` layout-identical.
+    let func: SetTransformFn = unsafe { std::mem::transmute(raw_fn) };
+
+    // SAFETY:
+    // Operation: COM vtable call `func(rt.as_raw(), matrix)`.
+    // Premises: `rt` is a live `ID2D1RenderTarget` and `matrix` is a valid aligned readable reference.
+    unsafe { func(rt.as_raw(), matrix) };
+}
+
 #[inline]
 fn with_solid_brush(
     rt: &ID2D1RenderTarget,
@@ -411,10 +644,263 @@ fn with_solid_brush(
         }
     });
     if let Some(cb) = f {
-        if let Some(b) = unsafe { rt.CreateSolidColorBrush(&color, None).ok() } {
+        if let Ok(b) = rt_create_solid_color_brush(rt, &color) {
             cb(&b);
         }
     }
+}
+
+type D2D1CreateFactoryFn = unsafe extern "system" fn(
+    factory_type: D2D1_FACTORY_TYPE,
+    riid: *const GUID,
+    factory_options: *const D2D1_FACTORY_OPTIONS,
+    factory: *mut *mut c_void,
+) -> HRESULT;
+
+type DWriteCreateFactoryFn = unsafe extern "system" fn(
+    factory_type: DWRITE_FACTORY_TYPE,
+    iid: *const GUID,
+    factory: *mut *mut c_void,
+) -> HRESULT;
+
+/// Dynamically resolved Direct2D and DirectWrite factory entry points loaded strictly from
+/// `%SystemRoot%\System32` on first dashboard initialization.
+///
+/// Module invariant: once `D2D_PROCS` is initialized to `Ok(procs)`, both `d2d1.dll` and
+/// `dwrite.dll` have been loaded via `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` and
+/// their module handles are intentionally kept pinned (never passed to `FreeLibrary`) for the
+/// remainder of the process lifetime. Consequently, both function pointers and every COM vtable
+/// returned by those DLLs remain mapped and executable for `'static`, regardless of drop order
+/// or `core::mem::forget`.
+#[derive(Clone, Copy)]
+struct D2DProcs {
+    d2d1_create_factory: D2D1CreateFactoryFn,
+    dwrite_create_factory: DWriteCreateFactoryFn,
+}
+
+static D2D_PROCS: OnceLock<std::result::Result<D2DProcs, HRESULT>> = OnceLock::new();
+
+/// Reports `(d2d1_loaded, dwrite_loaded)` in the current process without loading either DLL.
+pub fn loaded_graphics_dlls() -> (bool, bool) {
+    // SAFETY:
+    // Operation: `GetModuleHandleW(w!("d2d1.dll"))`.
+    // Contract (Win32 `GetModuleHandleW`): `lpModuleName` must be a valid NUL-terminated UTF-16
+    //   string (or null). The call does not increment the module reference count and never loads
+    //   an unmapped DLL.
+    // Premises: `w!("d2d1.dll")` is a `'static` NUL-terminated UTF-16 literal (compile-time fact).
+    // Postcondition: returned `HMODULE` (if `Ok`) is not retained or dereferenced; only its
+    //   presence (`is_ok()`) is observed.
+    let d2d1 = unsafe { GetModuleHandleW(w!("d2d1.dll")) }.is_ok();
+
+    // SAFETY:
+    // Operation: `GetModuleHandleW(w!("dwrite.dll"))`.
+    // Contract (Win32 `GetModuleHandleW`): `lpModuleName` must be a valid NUL-terminated UTF-16
+    //   string. Does not alter loader refcounts.
+    // Premises: `w!("dwrite.dll")` is a `'static` NUL-terminated UTF-16 literal.
+    // Postcondition: returned handle (if `Ok`) is discarded immediately.
+    let dwrite = unsafe { GetModuleHandleW(w!("dwrite.dll")) }.is_ok();
+    (d2d1, dwrite)
+}
+
+fn load_d2d_procs() -> Result<D2DProcs> {
+    let cached = D2D_PROCS.get_or_init(|| {
+        // SAFETY:
+        // Operation: `LoadLibraryExW(w!("d2d1.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)`.
+        // Contract (Win32 `LoadLibraryExW`): `lpLibFileName` must be a valid NUL-terminated UTF-16
+        //   string, `hFile` must be null (`None`), and `dwFlags` must be valid `LOAD_LIBRARY_FLAGS`.
+        // Premises:
+        // - `w!("d2d1.dll")` is a `'static` NUL-terminated UTF-16 literal (compile-time fact).
+        // - `hFile` is `None` (ABI null HANDLE) and `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts search
+        //   strictly to `%SystemRoot%\System32` to prevent local-directory DLL hijacking.
+        // - `OnceLock::get_or_init` synchronizes initialization so this runs at most once per process.
+        // Postcondition: on `Ok(d2d1_mod)`, the OS loader refcount of `d2d1.dll` is incremented by 1
+        //   and `d2d1_mod` is a valid loaded `HMODULE` until freed or process exit.
+        let d2d1_mod: HMODULE =
+            match unsafe { LoadLibraryExW(w!("d2d1.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) } {
+                Ok(m) => m,
+                Err(e) => return Err(e.code()),
+            };
+
+        // SAFETY:
+        // Operation: `GetProcAddress(d2d1_mod, s!("D2D1CreateFactory"))`.
+        // Contract (Win32 `GetProcAddress`): `hModule` must be a valid loaded module handle and
+        //   `lpProcName` must be a valid NUL-terminated ASCII export name.
+        // Premises:
+        // - `d2d1_mod` was returned by `LoadLibraryExW` immediately above and has not been freed.
+        // - `s!("D2D1CreateFactory")` is a `'static` NUL-terminated ASCII literal.
+        let d2d1_raw = match unsafe { GetProcAddress(d2d1_mod, s!("D2D1CreateFactory")) } {
+            Some(proc) => proc,
+            None => {
+                let hr = Error::from_win32().code();
+                // SAFETY:
+                // Operation: `FreeLibrary(d2d1_mod)` rollback on symbol-resolution failure.
+                // Contract (Win32 `FreeLibrary`): `hLibModule` must be a valid `HMODULE` acquired
+                //   via `LoadLibrary*` with no live function pointers or COM objects depending on
+                //   this reference.
+                // Premises: `d2d1_mod` was acquired in this closure above, `GetProcAddress` failed,
+                //   and no pointers or COM objects from `d2d1.dll` were created or exposed.
+                // Postcondition: this reference to `d2d1_mod` is released; handle is never reused.
+                let _ = unsafe { FreeLibrary(d2d1_mod) };
+                return Err(hr);
+            }
+        };
+
+        // SAFETY:
+        // Operation: `core::mem::transmute::<unsafe extern "system" fn() -> isize, D2D1CreateFactoryFn>(d2d1_raw)`.
+        // Contract (`core::mem::transmute` & Win32 ABI): both types are non-null `extern "system"`
+        //   function pointers of identical size (`size_of::<usize>()`), and the exported symbol
+        //   `d2d1.dll!D2D1CreateFactory` must match `D2D1CreateFactoryFn`'s calling convention and
+        //   parameter/return ABI.
+        // Premises:
+        // - `d2d1_raw` is the non-null `FARPROC` unwrapped from `GetProcAddress` for export
+        //   `"D2D1CreateFactory"` in `%SystemRoot%\System32\d2d1.dll`.
+        // - Per Microsoft Direct2D SDK (`d2d1.h`) and `windows-0.58.0` generated bindings,
+        //   `D2D1CreateFactory` has signature
+        //   `extern "system" fn(D2D1_FACTORY_TYPE, *const GUID, *const D2D1_FACTORY_OPTIONS, *mut *mut c_void) -> HRESULT`.
+        // - `d2d1_create_factory` is only returned if the closure succeeds, in which case `d2d1_mod`
+        //   remains pinned for the lifetime of the process (never passed to `FreeLibrary`).
+        let d2d1_create_factory: D2D1CreateFactoryFn = unsafe { std::mem::transmute(d2d1_raw) };
+
+        // SAFETY:
+        // Operation: `LoadLibraryExW(w!("dwrite.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)`.
+        // Contract (Win32 `LoadLibraryExW`): valid NUL-terminated UTF-16 path, null `hFile`, valid flags.
+        // Premises: `w!("dwrite.dll")` is a `'static` NUL-terminated UTF-16 literal; `hFile` is `None`.
+        // Postcondition: on `Ok(dwrite_mod)`, the OS loader refcount of `dwrite.dll` is incremented by 1.
+        let dwrite_mod: HMODULE =
+            match unsafe { LoadLibraryExW(w!("dwrite.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) } {
+                Ok(m) => m,
+                Err(e) => {
+                    // SAFETY:
+                    // Operation: `FreeLibrary(d2d1_mod)` rollback after `dwrite.dll` load failure.
+                    // Contract (Win32 `FreeLibrary`): valid `HMODULE` with no live dependents.
+                    // Premises: `d2d1_mod` was loaded in this closure, `d2d1_create_factory` has
+                    //   never been called, and neither pointer nor handle escapes on this `Err` path.
+                    // Postcondition: `d2d1_mod` refcount is restored; handle is not used again.
+                    let _ = unsafe { FreeLibrary(d2d1_mod) };
+                    return Err(e.code());
+                }
+            };
+
+        // SAFETY:
+        // Operation: `GetProcAddress(dwrite_mod, s!("DWriteCreateFactory"))`.
+        // Contract (Win32 `GetProcAddress`): valid loaded `HMODULE` and NUL-terminated ASCII name.
+        // Premises: `dwrite_mod` succeeded above and has not been freed; `s!("DWriteCreateFactory")`
+        //   is a `'static` NUL-terminated ASCII literal.
+        let dwrite_raw = match unsafe { GetProcAddress(dwrite_mod, s!("DWriteCreateFactory")) } {
+            Some(proc) => proc,
+            None => {
+                let hr = Error::from_win32().code();
+                // SAFETY:
+                // Operation: `FreeLibrary(dwrite_mod)` rollback on `GetProcAddress` failure.
+                // Premises: `dwrite_mod` was loaded above, no symbol was invoked, nothing escapes.
+                // Postcondition: `dwrite_mod` refcount is restored; handle is not used again.
+                let _ = unsafe { FreeLibrary(dwrite_mod) };
+                // SAFETY:
+                // Operation: `FreeLibrary(d2d1_mod)` rollback on `dwrite.dll` symbol failure.
+                // Premises: `d2d1_mod` was loaded above, `d2d1_create_factory` was never called,
+                //   and no pointers escape on this `Err` path.
+                // Postcondition: `d2d1_mod` refcount is restored; handle is not used again.
+                let _ = unsafe { FreeLibrary(d2d1_mod) };
+                return Err(hr);
+            }
+        };
+
+        // SAFETY:
+        // Operation: `core::mem::transmute::<unsafe extern "system" fn() -> isize, DWriteCreateFactoryFn>(dwrite_raw)`.
+        // Contract (`core::mem::transmute` & Win32 ABI): both types are non-null `extern "system"`
+        //   function pointers of identical size, and `dwrite.dll!DWriteCreateFactory` matches
+        //   `DWriteCreateFactoryFn`'s exact ABI signature.
+        // Premises:
+        // - `dwrite_raw` is the non-null export `"DWriteCreateFactory"` from system `dwrite.dll`.
+        // - Per Microsoft DirectWrite SDK (`dwrite.h`) and `windows-0.58.0` bindings,
+        //   `DWriteCreateFactory` has signature
+        //   `extern "system" fn(DWRITE_FACTORY_TYPE, *const GUID, *mut *mut c_void) -> HRESULT`.
+        // - Neither `d2d1_mod` nor `dwrite_mod` is ever freed on this `Ok` path, establishing the
+        //   process-lifetime pin invariant of `D2DProcs`.
+        let dwrite_create_factory: DWriteCreateFactoryFn = unsafe { std::mem::transmute(dwrite_raw) };
+
+        Ok(D2DProcs {
+            d2d1_create_factory,
+            dwrite_create_factory,
+        })
+    });
+    (*cached).map_err(Error::from_hresult)
+}
+
+fn create_d2d1_factory_dynamic(factory_type: D2D1_FACTORY_TYPE) -> Result<ID2D1Factory> {
+    let procs = load_d2d_procs()?;
+    let mut raw: *mut c_void = ptr::null_mut();
+
+    // SAFETY:
+    // Operation: FFI call `(procs.d2d1_create_factory)(factory_type, &ID2D1Factory::IID, ptr::null(), &mut raw)`.
+    // Contract (Win32 `D2D1CreateFactory`):
+    // - `riid` must point to a valid `GUID` for the requested COM interface.
+    // - `pFactoryOptions` may be null to request default factory options.
+    // - `ppIFactory` must be a valid, aligned writable `*mut *mut c_void` output pointer.
+    // - `d2d1.dll` must remain loaded for the call and for the lifetime of any returned COM object.
+    // Premises:
+    // - `procs` was returned by `load_d2d_procs()`, whose module invariant guarantees `d2d1.dll`
+    //   is pinned in memory for `'static` and `d2d1_create_factory` matches the system ABI.
+    // - `&ID2D1Factory::IID` is a `'static` reference to `ID2D1Factory`'s interface GUID.
+    // - `&mut raw` points to an aligned, live local stack slot initialized to null.
+    // Postcondition: if `hr.is_ok()` and `!raw.is_null()`, `raw` is an owned COM interface pointer
+    //   (refcount 1) implementing `ID2D1Factory`.
+    let hr = unsafe {
+        (procs.d2d1_create_factory)(factory_type, &ID2D1Factory::IID, ptr::null(), &mut raw)
+    };
+    hr.ok()?;
+    if raw.is_null() {
+        return Err(Error::from_hresult(E_POINTER));
+    }
+
+    // SAFETY:
+    // Operation: `ID2D1Factory::from_raw(raw)`.
+    // Contract (`windows::core::Interface::from_raw`): `raw` must be non-null, owned by the caller,
+    //   and point to a valid COM interface whose vtable starts with `IUnknown` and matches `ID2D1Factory`.
+    // Premises:
+    // - `hr.ok()?` succeeded and `raw.is_null()` was rejected immediately above (control-flow facts).
+    // - `D2D1CreateFactory` was invoked with `&ID2D1Factory::IID`, so upon `S_OK` it transfers an
+    //   owned `ID2D1Factory` COM pointer (refcount 1) via `raw`.
+    // - `d2d1.dll` is pinned for `'static` by `D2D_PROCS`, keeping the COM vtable valid for the
+    //   object's entire lifetime.
+    // Postcondition: ownership transfers into the returned `ID2D1Factory` (which calls `Release`
+    //   on drop); `raw` is not used after this line.
+    Ok(unsafe { ID2D1Factory::from_raw(raw) })
+}
+
+fn create_dwrite_factory_dynamic(factory_type: DWRITE_FACTORY_TYPE) -> Result<IDWriteFactory> {
+    let procs = load_d2d_procs()?;
+    let mut raw: *mut c_void = ptr::null_mut();
+
+    // SAFETY:
+    // Operation: FFI call `(procs.dwrite_create_factory)(factory_type, &IDWriteFactory::IID, &mut raw)`.
+    // Contract (Win32 `DWriteCreateFactory`):
+    // - `iid` must point to a valid `GUID` for a DirectWrite factory interface.
+    // - `factory` must be a valid, aligned writable `*mut *mut c_void` output pointer.
+    // - `dwrite.dll` must remain loaded during the call and while returned COM objects exist.
+    // Premises:
+    // - `procs` came from `load_d2d_procs()`, pinning `dwrite.dll` for `'static`.
+    // - `&IDWriteFactory::IID` is a `'static` reference to `IDWriteFactory`'s interface GUID.
+    // - `&mut raw` is a valid, aligned local stack slot initialized to null.
+    // Postcondition: if `hr.is_ok()` and `!raw.is_null()`, `raw` is an owned COM interface pointer
+    //   (refcount 1) implementing `IDWriteFactory`.
+    let hr = unsafe { (procs.dwrite_create_factory)(factory_type, &IDWriteFactory::IID, &mut raw) };
+    hr.ok()?;
+    if raw.is_null() {
+        return Err(Error::from_hresult(E_POINTER));
+    }
+
+    // SAFETY:
+    // Operation: `IDWriteFactory::from_raw(raw)`.
+    // Contract (`windows::core::Interface::from_raw`): `raw` must be non-null, owned by the caller,
+    //   and point to a valid COM interface matching `IDWriteFactory`'s vtable.
+    // Premises:
+    // - `hr.ok()?` succeeded and `raw.is_null()` was rejected immediately above.
+    // - `DWriteCreateFactory` was called with `&IDWriteFactory::IID`, returning an owned
+    //   `IDWriteFactory` COM reference (refcount 1) on `S_OK`.
+    // - `dwrite.dll` is pinned for `'static` by `D2D_PROCS`, keeping the vtable valid.
+    // Postcondition: ownership transfers to the returned `IDWriteFactory`; `raw` is not reused.
+    Ok(unsafe { IDWriteFactory::from_raw(raw) })
 }
 
 pub struct D2DFactories {
@@ -430,40 +916,47 @@ pub struct D2DFactories {
 
 impl D2DFactories {
     pub fn new() -> Result<Self> {
-        unsafe {
-            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let d2d = create_d2d1_factory_dynamic(D2D1_FACTORY_TYPE_SINGLE_THREADED)?;
+        let dwrite = create_dwrite_factory_dynamic(DWRITE_FACTORY_TYPE_SHARED)?;
 
-            let sp_cap = D2D1_STROKE_STYLE_PROPERTIES {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                ..Default::default()
-            };
-            let stroke_round_cap = d2d.CreateStrokeStyle(&sp_cap, None).ok();
+        let sp_cap = D2D1_STROKE_STYLE_PROPERTIES {
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
+            ..Default::default()
+        };
+        // SAFETY:
+        // Operation: `d2d.CreateStrokeStyle(&sp_cap, None)`.
+        // Contract (Direct2D `ID2D1Factory::CreateStrokeStyle`): `d2d` is a live COM factory,
+        //   `&sp_cap` points to an initialized `D2D1_STROKE_STYLE_PROPERTIES`, and `dashes` is `None`.
+        // Premises: `d2d` was created immediately above; `sp_cap` is fully initialized on the stack.
+        let stroke_round_cap = unsafe { d2d.CreateStrokeStyle(&sp_cap, None) }.ok();
 
-            let sp_cap_join = D2D1_STROKE_STYLE_PROPERTIES {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                lineJoin: D2D1_LINE_JOIN_ROUND,
-                ..Default::default()
-            };
-            let stroke_round_cap_join = d2d.CreateStrokeStyle(&sp_cap_join, None).ok();
+        let sp_cap_join = D2D1_STROKE_STYLE_PROPERTIES {
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
+            lineJoin: D2D1_LINE_JOIN_ROUND,
+            ..Default::default()
+        };
+        // SAFETY:
+        // Operation: `d2d.CreateStrokeStyle(&sp_cap_join, None)`.
+        // Contract & Premises: `d2d` is a valid `ID2D1Factory`; `sp_cap_join` is fully initialized;
+        //   `dashes` is `None`.
+        let stroke_round_cap_join = unsafe { d2d.CreateStrokeStyle(&sp_cap_join, None) }.ok();
 
-            let brand_track_geo = Self::build_centered_arc_geo(&d2d, 3.85, 0.75 * PI, 1.5 * PI);
-            let brand_reading_geo =
-                Self::build_centered_arc_geo(&d2d, 3.85, 0.75 * PI, 193.0_f32.to_radians());
+        let brand_track_geo = Self::build_centered_arc_geo(&d2d, 3.85, 0.75 * PI, 1.5 * PI);
+        let brand_reading_geo =
+            Self::build_centered_arc_geo(&d2d, 3.85, 0.75 * PI, 193.0_f32.to_radians());
 
-            Ok(Self {
-                d2d,
-                dwrite,
-                stroke_round_cap,
-                stroke_round_cap_join,
-                brand_track_geo,
-                brand_reading_geo,
-                measure_cache: RefCell::new(MeasureCache::default()),
-                ring_arc_cache: RefCell::new(RingArcCache::default()),
-            })
-        }
+        Ok(Self {
+            d2d,
+            dwrite,
+            stroke_round_cap,
+            stroke_round_cap_join,
+            brand_track_geo,
+            brand_reading_geo,
+            measure_cache: RefCell::new(MeasureCache::default()),
+            ring_arc_cache: RefCell::new(RingArcCache::default()),
+        })
     }
 
     fn get_or_build_ring_arc(
@@ -781,7 +1274,7 @@ impl WindowSurface {
             let rt = factories.d2d.CreateHwndRenderTarget(&props, &hprops)?;
             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            let solid_brush = rt.CreateSolidColorBrush(&rgba(0, 0, 0, 1.0), None).ok();
+            let solid_brush = rt_create_solid_color_brush(&rt, &rgba(0, 0, 0, 1.0)).ok();
 
             Ok(Self {
                 rt: Some(rt),
@@ -908,7 +1401,7 @@ pub fn brush(rt: &ID2D1RenderTarget, color: D2D1_COLOR_F) -> Option<ID2D1SolidCo
             }
         })
     });
-    cached.or_else(|| unsafe { rt.CreateSolidColorBrush(&color, None).ok() })
+    cached.or_else(|| rt_create_solid_color_brush(rt, &color).ok())
 }
 
 pub fn linear_v_brush(
@@ -945,7 +1438,7 @@ pub fn linear_v_brush(
             startPoint: pt(0.0, y0),
             endPoint: pt(0.0, y1),
         };
-        rt.CreateLinearGradientBrush(&props, None, &coll).ok()?
+        rt_create_linear_gradient_brush(rt, &props, &coll).ok()?
     };
     ACTIVE_BRUSHES.with(|tls| {
         if let Some(active) = tls.borrow_mut().as_mut() {
@@ -1070,23 +1563,20 @@ pub fn draw_arc_rad(
         return;
     }
     if let Some(geo) = factories.get_or_build_ring_arc(radius, start_rad, sweep_rad) {
-        unsafe {
-            let mut prev = Matrix3x2::default();
-            rt.GetTransform(&mut prev);
-            let shifted = Matrix3x2 {
-                M11: prev.M11,
-                M12: prev.M12,
-                M21: prev.M21,
-                M22: prev.M22,
-                M31: prev.M31 + cx * prev.M11 + cy * prev.M21,
-                M32: prev.M32 + cx * prev.M12 + cy * prev.M22,
-            };
-            rt.SetTransform(&shifted);
-            with_solid_brush(rt, color, |b| {
-                rt.DrawGeometry(&geo, b, stroke_w, factories.stroke_round_cap.as_ref());
-            });
-            rt.SetTransform(&prev);
-        }
+        let prev = rt_get_transform(rt);
+        let shifted = D2DMatrix3x2 {
+            m11: prev.m11,
+            m12: prev.m12,
+            m21: prev.m21,
+            m22: prev.m22,
+            m31: prev.m31 + cx * prev.m11 + cy * prev.m21,
+            m32: prev.m32 + cx * prev.m12 + cy * prev.m22,
+        };
+        rt_set_transform(rt, &shifted);
+        with_solid_brush(rt, color, |b| unsafe {
+            rt.DrawGeometry(&geo, b, stroke_w, factories.stroke_round_cap.as_ref());
+        });
+        rt_set_transform(rt, &prev);
     }
 }
 
@@ -1151,26 +1641,23 @@ pub fn draw_brand_dial_icon(
 
     // 3-4) 270 deg track arc + primary reading arc using prebuilt static geometries
     if let (Some(track_geo), Some(read_geo)) = (&factories.brand_track_geo, &factories.brand_reading_geo) {
-        unsafe {
-            let mut prev = Matrix3x2::default();
-            rt.GetTransform(&mut prev);
-            let shifted = Matrix3x2 {
-                M11: prev.M11,
-                M12: prev.M12,
-                M21: prev.M21,
-                M22: prev.M22,
-                M31: prev.M31 + cx * prev.M11 + cy * prev.M21,
-                M32: prev.M32 + cx * prev.M12 + cy * prev.M22,
-            };
-            rt.SetTransform(&shifted);
-            with_solid_brush(rt, rgb(210, 206, 195), |b| {
-                rt.DrawGeometry(track_geo, b, 1.45, factories.stroke_round_cap.as_ref());
-            });
-            with_solid_brush(rt, arc_col, |b| {
-                rt.DrawGeometry(read_geo, b, 1.45, factories.stroke_round_cap.as_ref());
-            });
-            rt.SetTransform(&prev);
-        }
+        let prev = rt_get_transform(rt);
+        let shifted = D2DMatrix3x2 {
+            m11: prev.m11,
+            m12: prev.m12,
+            m21: prev.m21,
+            m22: prev.m22,
+            m31: prev.m31 + cx * prev.m11 + cy * prev.m21,
+            m32: prev.m32 + cx * prev.m12 + cy * prev.m22,
+        };
+        rt_set_transform(rt, &shifted);
+        with_solid_brush(rt, rgb(210, 206, 195), |b| unsafe {
+            rt.DrawGeometry(track_geo, b, 1.45, factories.stroke_round_cap.as_ref());
+        });
+        with_solid_brush(rt, arc_col, |b| unsafe {
+            rt.DrawGeometry(read_geo, b, 1.45, factories.stroke_round_cap.as_ref());
+        });
+        rt_set_transform(rt, &prev);
     } else {
         let start_rad = 0.75 * PI;
         draw_arc_rad(factories, rt, cx, cy, 3.85, 1.45, start_rad, 1.5 * PI, rgb(210, 206, 195));
@@ -1807,5 +2294,112 @@ mod tests {
         assert_eq!(editorial_bar_label_stride(bounds, 0), 1);
         assert_eq!(editorial_bar_label_stride(bounds, 10), 1);
         assert_eq!(editorial_bar_label_stride(bounds, 500), 40);
+    }
+
+    fn parse_pe_imported_dlls(bytes: &[u8]) -> std::result::Result<Vec<String>, &'static str> {
+        let read_u16 = |off: usize| -> std::result::Result<u16, &'static str> {
+            let s = bytes.get(off..off + 2).ok_or("truncated u16")?;
+            Ok(u16::from_le_bytes([s[0], s[1]]))
+        };
+        let read_u32 = |off: usize| -> std::result::Result<u32, &'static str> {
+            let s = bytes.get(off..off + 4).ok_or("truncated u32")?;
+            Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        };
+
+        if bytes.get(0..2) != Some(b"MZ") {
+            return Err("missing MZ header");
+        }
+        let pe_off = read_u32(0x3C)? as usize;
+        if bytes.get(pe_off..pe_off + 4) != Some(b"PE\0\0") {
+            return Err("missing PE signature");
+        }
+        let coff_off = pe_off + 4;
+        let num_sections = read_u16(coff_off + 2)? as usize;
+        let opt_hdr_size = read_u16(coff_off + 16)? as usize;
+        let opt_off = coff_off + 20;
+        let magic = read_u16(opt_off)?;
+        let dd_off = match magic {
+            0x20B => opt_off + 112, // PE32+
+            0x10B => opt_off + 96,  // PE32
+            _ => return Err("unknown PE optional header magic"),
+        };
+        let num_rva_and_sizes = read_u32(dd_off - 4)? as usize;
+        if num_rva_and_sizes < 2 {
+            return Ok(Vec::new());
+        }
+        let import_rva = read_u32(dd_off + 8)?;
+        if import_rva == 0 {
+            return Ok(Vec::new());
+        }
+
+        let sec_table_off = opt_off + opt_hdr_size;
+        let mut sections: Vec<(u32, u32, u32)> = Vec::with_capacity(num_sections);
+        for i in 0..num_sections {
+            let s_off = sec_table_off + i * 40;
+            let vsize = read_u32(s_off + 8)?;
+            let vaddr = read_u32(s_off + 12)?;
+            let rsize = read_u32(s_off + 16)?;
+            let rptr = read_u32(s_off + 20)?;
+            sections.push((vaddr, vsize.max(rsize), rptr));
+        }
+
+        let rva_to_off = |rva: u32| -> Option<usize> {
+            for &(vaddr, span, rptr) in &sections {
+                if rva >= vaddr && rva - vaddr < span {
+                    return Some((rptr + (rva - vaddr)) as usize);
+                }
+            }
+            None
+        };
+
+        let mut dlls = Vec::new();
+        let mut desc_off = rva_to_off(import_rva).ok_or("import RVA outside sections")?;
+        loop {
+            let orig_ft = read_u32(desc_off)?;
+            let ts = read_u32(desc_off + 4)?;
+            let fwd = read_u32(desc_off + 8)?;
+            let name_rva = read_u32(desc_off + 12)?;
+            let ft = read_u32(desc_off + 16)?;
+            if orig_ft == 0 && ts == 0 && fwd == 0 && name_rva == 0 && ft == 0 {
+                break;
+            }
+            let name_off = rva_to_off(name_rva).ok_or("DLL name RVA outside sections")?;
+            let tail = bytes.get(name_off..).ok_or("DLL name offset out of bounds")?;
+            let nul = tail.iter().position(|&b| b == 0).ok_or("unterminated DLL name")?;
+            dlls.push(String::from_utf8_lossy(&tail[..nul]).into_owned());
+            desc_off += 20;
+        }
+        Ok(dlls)
+    }
+
+    #[test]
+    fn test_binary_static_iat_excludes_d2d_and_dwrite() {
+        let exe_path = std::env::current_exe().expect("current_exe");
+        let bytes = std::fs::read(&exe_path).expect("read current_exe PE bytes");
+        let dlls = parse_pe_imported_dlls(&bytes).expect("parse PE import directory");
+        assert!(
+            dlls.iter().any(|d| d.eq_ignore_ascii_case("kernel32.dll")),
+            "sanity check failed: expected kernel32.dll in IAT, got {dlls:?}"
+        );
+        assert!(
+            !dlls.iter().any(|d| d.eq_ignore_ascii_case("d2d1.dll")),
+            "static IAT must NOT import d2d1.dll (found in {dlls:?})"
+        );
+        assert!(
+            !dlls.iter().any(|d| d.eq_ignore_ascii_case("dwrite.dll")),
+            "static IAT must NOT import dwrite.dll (found in {dlls:?})"
+        );
+    }
+
+    #[test]
+    fn test_dynamic_d2d_and_dwrite_factory_loading_succeeds() {
+        let fac = D2DFactories::new().expect("dynamic D2DFactories::new must succeed on Windows");
+        let (d2d1_loaded, dwrite_loaded) = loaded_graphics_dlls();
+        assert!(d2d1_loaded, "d2d1.dll should be loaded after D2DFactories::new()");
+        assert!(dwrite_loaded, "dwrite.dll should be loaded after D2DFactories::new()");
+        // Subsequent creation reuses cached procs without error
+        let fac2 = D2DFactories::new().expect("second D2DFactories::new must reuse cached procs");
+        drop(fac2);
+        drop(fac);
     }
 }

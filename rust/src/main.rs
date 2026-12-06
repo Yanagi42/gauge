@@ -612,8 +612,9 @@ fn run_app(opts: CliOpts) -> Result<()> {
             } else {
                 String::new()
             };
+            let (pill_d2d_loaded, pill_dwrite_loaded) = d2d::loaded_graphics_dlls();
             let summary = format!(
-                "RUST_SELF_TEST_OK theme={} sessions={} total_tokens={} total_usd={:.2} cold_scan_ms={:.1} cached_ms={:.2} open1_ms={:.1} reopen_ms={:.1} pill_idle_mb={:.1} dash_open_mb={:.1} hide_priv_mb={:.1} hide_ws_mb={:.1} pill_plus_dash_mb={:.1}{}",
+                "RUST_SELF_TEST_OK theme={} sessions={} total_tokens={} total_usd={:.2} cold_scan_ms={:.1} cached_ms={:.2} open1_ms={:.1} reopen_ms={:.1} pill_idle_mb={:.1} dash_open_mb={:.1} hide_priv_mb={:.1} hide_ws_mb={:.1} pill_plus_dash_mb={:.1} pill_d2d_loaded={} pill_dwrite_loaded={}{}",
                 if light_theme { "paper" } else { "obsidian" },
                 pill_sessions,
                 pill_tokens,
@@ -627,6 +628,8 @@ fn run_app(opts: CliOpts) -> Result<()> {
                 hide_priv_mb,
                 hide_ws_mb,
                 pill_plus_dash_mb,
+                pill_d2d_loaded,
+                pill_dwrite_loaded,
                 parity_note,
             );
             let _ = writeln!(std::io::stdout(), "{summary}");

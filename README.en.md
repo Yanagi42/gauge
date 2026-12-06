@@ -89,7 +89,7 @@ gauge.exe --mini --light --cost --redact     # Compact, Warm Paper, USD view, re
 agy-statusline.exe --install                 # Backs up settings.json; guards third-party configs
 agy-statusline.exe --status                  # Inspect bridge status & active style (pill/bar/compact)
 
-# Zero-dependency Python CLI (table, one-liner, JSON export, CI/script budget check)
+# Legacy Python CLI (deprecated / maintenance-frozen; retained for gauge-cli.cmd compatibility)
 python gauge_stats.py --today --human
 python gauge_stats.py --compact
 python gauge_stats.py --view sources --days 7 --human
@@ -110,12 +110,12 @@ copy target\release\agy-statusline.exe ..\agy-statusline.exe
 
 ## Why Gauge
 
-- **4.6 MB resident RAM with full graphics reclamation**: The floating capsule draws on a CPU-SDF + GDI surface (4 threads; Direct2D, DirectWrite, and WARP stay unloaded). Opening the dashboard spawns a short-lived `--dashboard-only` child process (26.9 MB); closing it terminates the process and returns 100% of graphics memory to Windows.
+- **4.6 MB resident RAM with zero static D2D/DWrite imports**: The floating capsule draws on a CPU-SDF + GDI surface (4 threads; `d2d1.dll` and `dwrite.dll` are absent from the binary's static PE import table and loaded lazily via `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` only inside `--dashboard-only`). Closing the dashboard exits the child process and returns 100% of graphics memory to Windows.
 - **Four coding agents aggregated in one place + one-key terminal resume**: Auto-discovers **Antigravity (CLI / App / IDE)**, **Claude Code**, **OpenAI Codex CLI**, and **Grok Build** (plus read-only Gemini CLI compatibility). Groups subagent trees automatically and resumes any CLI session via `Enter` (`agy --conversation`, `claude --resume`, `codex resume`, `grok --resume`), with automatic Windows Terminal profile discovery.
 - **Strict read-only plain-text access**: Opens only whitelisted JSONL/text logs and verifies canonical handle paths via `GetFinalPathNameByHandleW` against symlink escape. Never opens live SQLite databases (avoiding Windows lock contention on active agent sessions), reads credentials, makes network calls, or injects into host `app.asar` / CDP ports. `gauge_stats.py` enforces this via AST static tests.
 - **Side-channel-safe redaction (`P`)**: Press `P` before sharing screenshots or exports to replace titles, projects, session IDs, and username-bearing paths with stable aliases across the UI, live search box (matching only redacted text), clipboard, and CSV/JSON exports.
 - **Dual Token / USD cost view (`D`) + 1-click official `/statusline` bridge**: Splits uncached input, cache reads, and output into estimated API spend and cache savings, with live pricing overrides and daily/weekly budget alerts. Connect Antigravity CLI's official `/statusline` directly inside the UI (backs up `settings.json`, never overwrites third-party configs) for a compact single-line 3-column terminal bar with live TPS, cache-hit %, context, cross-session quota sync, and daily spend—complete with an in-panel WYSIWYG preview, metric toggles, and 3 distinct styles (`Pill` / `Bar` / `Compact`).
-- **Flexible top-bar / edge docking, tray-hover & durable local archive**: Right-click *Dock position* to snap to Top Center (island style), Top Right (clears window buttons), Top Left, Bottom Right, or Bottom Left, or drag near any edge for magnetic snapping. Turn on **Top-edge auto-hide** to collapse into a slim 4 px hover strip, or use `--tray-hover` to pop out from the taskbar tray. Tracks live CPU/RAM and keeps compact turn summaries in `archive.json` so wiped upstream folders remain searchable without double-counting.
+- **Flexible top-bar / edge docking, tray-hover & monthly sharded local archive**: Right-click *Dock position* to snap to Top Center (island style), Top Right (clears window buttons), Top Left, Bottom Right, or Bottom Left, or drag near any edge for magnetic snapping. Turn on **Top-edge auto-hide** to collapse into a slim 4 px hover strip, or use `--tray-hover` to pop out from the taskbar tray. Tracks live CPU/RAM and keeps compact turn summaries in monthly shards (`archive/YYYY-MM.json`, dirty-month-only writes with zero idle disk I/O; legacy monolithic `archive.json` migrates automatically with verification and backup to `archive.json.bak`) so wiped upstream folders remain searchable without double-counting.
 
 ## Preview
 
@@ -160,7 +160,7 @@ Three local tools share the exact same read-only parsing rules and run completel
 |---|---|---|---|
 | `gauge.exe` | `2.49 MiB` single binary (Rust) | `4.6 MB` idle · `26.9 MB` panel · `117 ms` cold / `9.5 ms` warm scan | Floating capsule, tray-hover flyout, 6-view dashboard & system load |
 | `agy-statusline.exe` | `597.5 KiB` single binary (Rust) | `33–38 ms` end-to-end · `5.3 MB` peak RSS | Official Antigravity CLI `/statusline` 3-column bar & quota bridge |
-| `gauge_stats.py` | Python stdlib only | `374 ms` `--compact` · `1.70 s` full history · `38–40 MB` RSS | Terminal tables, JSON/CSV exports & budget exit-code checks |
+| `gauge_stats.py` *(deprecated / frozen)* | Python stdlib only (legacy compat) | `374 ms` `--compact` · `1.70 s` full history · `38–40 MB` RSS | Retained for `gauge-cli.cmd` terminal tables/exports & budget exit-code checks; feature-frozen |
 
 <details>
 <summary><b>Full benchmark breakdown &amp; architecture diagram</b></summary>
@@ -193,9 +193,9 @@ flowchart LR
 ```
 
 Key engineering choices:
-1. **Zero-GPU-stack resident pill + out-of-process dashboard**: The capsule renders via CPU-SDF rounded corners and 2× supersampled GDI text (33 loaded system DLLs, 4 threads). Opening the dashboard starts `--dashboard-only` (about 239 ms first open) and exits completely on close so WARP worker threads never linger in the background.
+1. **Zero-GPU-stack resident pill + out-of-process dashboard**: The capsule renders via CPU-SDF rounded corners and 2× supersampled GDI text (4 threads; zero static PE imports of `d2d1.dll` or `dwrite.dll`). Opening the dashboard starts `--dashboard-only` (about 239 ms first open), which dynamically loads Direct2D/DirectWrite via `LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32)` and exits completely on close so WARP worker threads never linger in the background.
 2. **Software `ID2D1HwndRenderTarget` for the dashboard**: Keeps WARP threads down to 17 (versus 38–62 on `ID2D1DCRenderTarget`) and avoids the +26.9 MB iGPU memory mapping overhead measured on the same machine.
-3. **Streaming summary pass & compact turns**: The pill never retains 20K+ historical turns in memory; the dashboard packs `TurnRecord` into `72 B` (`Copy`), interns tool names into per-session `StrId(u16)` pools, compresses `CallRow` to `12 B`, and flushes `archive.json` via byte-range pass-through.
+3. **Streaming summary pass & monthly sharded archive**: The pill never retains 20K+ historical turns in memory; the dashboard packs `TurnRecord` into `72 B` (`Copy`), interns tool names into per-session `StrId(u16)` pools, compresses `CallRow` to `12 B`, and persists dirty months only into `archive/YYYY-MM.json` shards (zero idle writes; automatic verified migration from legacy `archive.json` with backup to `archive.json.bak`).
 4. **Event-driven watching & lock-screen sleep**: Uses `ReadDirectoryChangesW` with a 16 KiB buffer and pauses token polling while the workstation is locked or the display is off.
 
 </details>
@@ -233,7 +233,7 @@ Gauge makes zero network requests, keeps routine scanning strictly read-only on 
 
 All state and user configs stay next to `gauge.exe` (never written into `~/.gemini`, `~/.claude`, `~/.codex`, or `~/.grok`):
 
-- `archive.json` — lightweight per-agent historical turn archive (disable with `--no-archive`).
+- `archive/YYYY-MM.json` — lightweight monthly sharded historical turn archive (dirty-month-only writes, zero idle disk writes; auto-migrates legacy `archive.json` to `archive.json.bak`; disable with `--no-archive`).
 - `budget.json` — daily/weekly USD caps and warn/critical alert percentages (editable in-app under `B`).
 - `statusline_state.json` — PII-stripped Antigravity quota snapshot written atomically by `agy-statusline.exe` with cross-session anti-rollback merging.
 - `statusline_config.json` — terminal statusline style (`pill` / `bar` / `compact`) and metric toggles (`show_tps`, `show_cache_hit`, `show_today`), synced directly from the UI without touching `~/.gemini`.
