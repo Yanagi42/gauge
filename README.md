@@ -89,10 +89,9 @@ gauge.exe --mini --light --cost --redact     # 极简角标 / 浅色纸感 / 费
 agy-statusline.exe --install                 # 写入前自动备份，检测到第三方配置默认不覆盖
 agy-statusline.exe --status                  # 查看当前接入状态与底栏风格（pill/bar/compact）
 
-# 原生 Rust 终端 CLI（严格只读；支持表格 / JSON / CSV / 活跃会话防雪崩雷达与预算退出码）
+# 原生 Rust 终端 CLI（严格只读；支持表格 / JSON / CSV 导出与预算退出码）
 gauge-cli --today --human
 gauge-cli --compact
-gauge-cli --view health                         # 活跃会话防雪崩护航雷达与 /compact / 开新会话省钱估算
 gauge-cli --view sources --days 7 --human
 gauge-cli --budget-daily 30 --budget-weekly 150 --check-budget  # 退出码：0 正常 / 10 预警 / 20 临界
 ```
@@ -114,7 +113,6 @@ copy target\release\agy-statusline.exe ..\agy-statusline.exe
 
 - **4.6 MB 桌面常驻，关掉面板即归还 100% 内存**：常驻悬浮胶囊用纯 CPU-SDF + GDI 渲染（恒定 4 线程；二进制静态导入表不含 `d2d1.dll` / `dwrite.dll`，仅在展开详情面板的独立 `--dashboard-only` 子进程中通过 `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` 按需动态加载），关窗即退出并由系统完全回收图形栈内存。
 - **四端 AI 编程 Agent 自动聚合 + 跨端一键续聊**：启动自动发现 **Antigravity（CLI / App / IDE）**、**Claude Code**、**OpenAI Codex CLI** 与 **Grok Build** 日志（兼顾 Gemini CLI 只读兼容），自动归组子代理，选中历史会话按 `Enter` 按来源唤起终端继续（`agy --conversation` / `claude --resume` / `codex resume` / `grok --resume`），并自动识别本机 Windows Terminal Profiles。
-- **活跃会话防雪崩护航雷达（低内存流式诊断）**：严守 `summary_only` 低内存红线（仅对近 6 小时活跃会话保留固定 12 轮环形摘要，历史会话零堆开销），实时诊断当前活跃会话的 **5m 缓存过期跌崖（自动豁免 1h 缓存）**、**连续高输入低产出打转（Burn Loop）** 与 **逼近上下文压缩 / 阶梯涨价线**，并基于当前模型单价透明估算未来 10 轮执行 `/compact` 或「开新会话」可节省的费用与 Token。正常时零打扰，触发预警时在桌面胶囊显示克制徽标与悬停详情卡片（纯 CPU-SDF + GDI，零 D2D/DWrite）、同步写入托盘提示、详情面板概览/会话剖析条与 `gauge-cli --view health` / `--compact` / `--format json`。
 - **严格只读纯文本，不锁库、不碰凭证、不注入宿主**：仅打开白名单文本日志，打开句柄后校验 `GetFinalPathNameByHandleW` 拒绝符号链接越界；不访问活跃 SQLite（避免 Windows 锁库影响宿主会话）、不读账号凭证、无网络请求、不改 `app.asar` 也不开 CDP 调试端口。`gauge-cli.exe` 对归档同样采用严格只读模式，与常驻桌面 `gauge.exe` 并发运行零冲突。
 - **按 `P` 一键脱敏，截图与导出无侧信道**：一键把会话标题、项目名、会话 ID 与含本机用户名的路径替换成稳定代号，同步覆盖面板、搜索框（仅匹配脱敏后文本，不泄露原关键词）、剪贴板与 CSV/JSON 导出。
 - **美元费用双视图（`D`）+ 图形化一键接入 `/statusline`**：实时按新输入、缓存读、输出拆解估算成本与缓存省下的金额，支持在线改单价与全源日/周预算预警；在面板或托盘右键可直接一键接入 Antigravity CLI 官方 `/statusline`（写入前自动备份，默认绝不覆盖第三方配置），单行三栏紧凑展示实时速度 (`t/s`)、缓存命中率、上下文、跨会话防回退官方配额与日费用（`日$`），并在面板内提供所见即所得实时预览、指标开关与 `胶囊` / `进度条` / `极简` 三种高区分度风格切换，免手改 JSON。
@@ -161,8 +159,8 @@ copy target\release\agy-statusline.exe ..\agy-statusline.exe
 
 | 组件 | 体积 / 运行环境 | 实测开销 | 用途 |
 |---|---|---|---|
-| `gauge.exe` | `2.94 MiB` 单文件（Rust） | 零静态 D2D/DWrite IAT · 关窗即 100% 回收面板内存（234 会话常驻 `4.6 MB` / 806 会话 10.5B Tok 常驻 `8.1 MB`） | 桌面胶囊、活跃会话防雪崩雷达、托盘悬停浮出、六视图详情面板与系统监控 |
-| `gauge-cli.exe` | `1.77 MiB` 单文件（Rust） | `--compact` / `--view health` 约 `270–310 ms`（806 会话全量只读）· 零 Python 依赖 | 原生控制台 CLI（兼容 `gauge-cli.cmd`）：表格 / JSON / CSV 导出、防雪崩雷达与预算退出码脚本 |
+| `gauge.exe` | 单文件（Rust） | 零静态 D2D/DWrite IAT · 关窗即 100% 回收面板内存（234 会话常驻 `4.6 MB` / 806 会话 10.5B Tok 常驻 `8.1 MB`） | 桌面胶囊、托盘悬停浮出、六视图详情面板与系统监控 |
+| `gauge-cli.exe` | 单文件（Rust） | `--compact` 约 `270–310 ms`（806 会话全量只读）· 零 Python 依赖 | 原生控制台 CLI（兼容 `gauge-cli.cmd`）：表格 / JSON / CSV 导出与预算退出码脚本 |
 | `agy-statusline.exe` | `670 KiB` 单文件（Rust） | 端到端 `33–38 ms` · 峰值 RSS `5.3 MB` | 对接 Antigravity CLI 官方 `/statusline` 协议，渲染三栏底栏与配额同步 |
 
 <details>
@@ -181,7 +179,7 @@ copy target\release\agy-statusline.exe ..\agy-statusline.exe
 | 冷扫描 190 MiB 日志 (`cold_scan_ms`) | 259.0 ms | **117.1 ms** | **2.21× 更快** |
 | 增量扫描 (`cached_ms`) | 22.82 ms | **9.51 ms** | **2.40× 更快** |
 | `agy-statusline.exe` 端到端耗时 | 49.71 ms | **33–38 ms**（含实时 TPS & 缓存率扫描） | **1.4× 更快** |
-| 原生 Rust CLI (`gauge-cli.exe`) `--compact` / `--view health` | 594.7 ms / — (旧 Python) | **~270–310 ms**（806 会话全量，零 Python 依赖） | **原生同步退出码** |
+| 原生 Rust CLI (`gauge-cli.exe`) `--compact` | 594.7 ms (旧 Python) | **~270–310 ms**（806 会话全量，零 Python 依赖） | **原生同步退出码** |
 
 ```mermaid
 flowchart LR

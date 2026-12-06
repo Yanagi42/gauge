@@ -1,6 +1,6 @@
 //! Tab 5: Session Explorer, Live Search, Subagent Grouping, Turn Bar Chart & Resume Controls.
 
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local};
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -12,13 +12,11 @@ use crate::d2d::{
     draw_editorial_bars, draw_line, draw_text, editorial_bar_label_stride, fill_round_rect,
     hit_rect, rect_f, stroke_round_rect, with_alpha, BarItem, D2DFactories, DashFonts, Theme,
 };
-use crate::health::ActiveSessionHealth;
 use crate::launcher::{
     classify_resume_capability, find_resumable_parent, normalize_workspace_path_str,
     validate_conversation_id, BlockedReason,
 };
-use crate::pricing::{fmt_cost, fmt_cost_compact, fmt_usd_compact, fmt_usd_precise, PricingCatalog};
-use crate::quota::AlertSeverity;
+use crate::pricing::{fmt_cost, fmt_cost_compact, fmt_usd_compact, fmt_usd_precise};
 use crate::stats::{
     fmt_commas, fmt_compact, fmt_duration_short, fmt_gap, turn_tool_ids_from_pool, ScanSnapshot,
     SessionInfo, SessionSort, StrId, TurnRecord,
@@ -549,21 +547,6 @@ impl DashboardView {
                 } else {
                     String::new()
                 };
-                let health_model = snapshot
-                    .active_health
-                    .as_ref()
-                    .filter(|h| {
-                        h.conversation_id == eff.conversation_id
-                            && h.source.agent_family() == eff.source.agent_family()
-                            && sliced_override.is_none()
-                    })
-                    .cloned()
-                    .or_else(|| {
-                        // Load custom pricing overrides BEFORE evaluating cache-cliff/burn-loop USD
-                        // so custom-priced models show accurate wasted & streak USD, not $0.00.
-                        let cat = PricingCatalog::new(snapshot.pricing_path.clone());
-                        ActiveSessionHealth::from_session(eff, &cat)
-                    });
                 *self.session_detail_cache.borrow_mut() = Some(SessionDetailCache {
                     key: detail_key,
                     sliced_override,
@@ -578,7 +561,6 @@ impl DashboardView {
                     active_duration_secs,
                     thinking_turns,
                     top_tools_str,
-                    health_model,
                 });
             }
 
@@ -693,12 +675,6 @@ impl DashboardView {
                 Some(SessionFilter::Parent(pid, _))
                     if *pid == cid || s.parent_id.as_deref() == Some(pid.as_str())
             );
-            let health_banner: Option<(AlertSeverity, &'static str, String)> =
-                det.health_model.as_ref().and_then(|hm| {
-                    let eval = hm.evaluate_for_inspection(Utc::now());
-                    let summary = eval.session_strip_summary()?;
-                    Some((eval.severity, eval.primary_reason_label_cn(), summary))
-                });
             // Cheap O(1) Arc refcount clones of turns + tool pool so we can drop `detail_cache` borrow before `&mut self` draws!
             let turns_arc: Arc<[TurnRecord]> = Arc::clone(&s.turns);
             let tool_pool_arc: Arc<[StrId]> = Arc::clone(&s.tool_pool);
@@ -901,30 +877,9 @@ impl DashboardView {
                 theme.sub,
             );
 
-            let mut plot_top = bot_c.top + 56.0;
-            if let Some((hsev, reason_lbl, ref hsummary)) = health_banner {
-                let hbar = rect_f(bot_c.left + 14.0, bot_c.top + 54.0, bw - 28.0, 21.0);
-                let col = if hsev == AlertSeverity::Critical {
-                    theme.danger
-                } else {
-                    theme.warn
-                };
-                fill_round_rect(rt, hbar, 5.0, with_alpha(col, 0.11));
-                stroke_round_rect(rt, hbar, 5.0, with_alpha(col, 0.42), 0.85);
-                let pill_txt = format!("护航 · {reason_lbl}");
-                let pw = (factories.measure_text_width_uncached(&pill_txt, &fonts.ui_small_center) + 12.0).clamp(64.0, 128.0);
-                let pr = rect_f(hbar.left + 4.0, hbar.top + 2.0, pw, 17.0);
-                fill_round_rect(rt, pr, 4.0, with_alpha(col, 0.20));
-                draw_text(rt, &pill_txt, &fonts.ui_small_center, pr, col);
-                let sx = pr.right + 8.0;
-                let sw = (hbar.right - 8.0 - sx).max(40.0);
-                draw_text(rt, hsummary, &fonts.ui_small, rect_f(sx, hbar.top + 2.0, sw, 17.0), theme.text);
-                plot_top = bot_c.top + 79.0;
-            }
-
             // Lightweight bars: ZERO tooltip allocations unless hovered, and only format X-axis
             // labels on indices actually rendered by `draw_editorial_bars` (500 allocs -> ~15).
-            let plot = rect_f(bot_c.left + 12.0, plot_top, bw - 24.0, (bot_c.bottom - plot_top - 8.0).max(52.0));
+            let plot = rect_f(bot_c.left + 12.0, bot_c.top + 56.0, bw - 24.0, (bot_c.bottom - bot_c.top - 64.0).max(60.0));
             let n_turns = turns_arc.len();
             let stride = editorial_bar_label_stride(plot, n_turns);
             let bars: Vec<BarItem> = turns_arc

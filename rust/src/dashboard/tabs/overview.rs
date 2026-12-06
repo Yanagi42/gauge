@@ -233,7 +233,7 @@ impl DashboardView {
                 n: bars.len(),
             });
         }
-        for (rect, maybe_day) in tl_slots.into_iter().zip(bar_days) {
+        for (rect, maybe_day) in tl_slots.into_iter().zip(bar_days.into_iter()) {
             if let Some(day) = maybe_day {
                 self.hit_boxes.push(HitBox {
                     rect,
@@ -803,44 +803,9 @@ impl DashboardView {
 
         let (_, sub_total) = self.session_split_counts(Some(snapshot));
         let show_multi = self.has_non_antigravity;
-        let now_utc = Utc::now();
-        let active_radar: Option<(AlertSeverity, String, String, String)> = snapshot
-            .active_health
-            .as_ref()
-            .and_then(|h| {
-                let eval = h.evaluate_live(now_utc);
-                if !eval.is_live_active {
-                    return None;
-                }
-                let disp_title = if self.privacy_mode {
-                    "当前活跃会话".to_string()
-                } else if h.title.trim().is_empty() {
-                    "活跃会话".to_string()
-                } else {
-                    h.title.trim().to_string()
-                };
-                if eval.severity == AlertSeverity::Normal {
-                    let ctx_pct = ((h.latest_context as f64 / h.limits.window.max(1) as f64) * 100.0).min(100.0);
-                    Some((
-                        AlertSeverity::Normal,
-                        h.conversation_id.clone(),
-                        String::new(),
-                        format!("· 护航正常 ({} / {:.0}%)", fmt_compact(h.latest_context), ctx_pct),
-                    ))
-                } else {
-                    let tag = format!("防雪崩护航 · {}", eval.primary_reason_label_cn());
-                    let summary = eval.dashboard_banner_summary(h, &disp_title);
-                    Some((eval.severity, h.conversation_id.clone(), tag, summary))
-                }
-            });
-        let show_radar_banner = active_radar
-            .as_ref()
-            .is_some_and(|(sev, _, _, _)| *sev != AlertSeverity::Normal);
-        let radar_y_off = if show_radar_banner { 28.0_f32 } else { 0.0_f32 };
-
         let (new_row_rects, new_hits) = self.with_overview_recent_sessions(Some(snapshot), |recent_rows| {
             let mut row_rects_out = Vec::with_capacity(6);
-            let mut hits_out = Vec::with_capacity(8);
+            let mut hits_out = Vec::with_capacity(6);
 
             draw_text(rt, "最近活跃会话", &fonts.ui_section, rect_f(bot.left + 16.0, bot.top + 9.0, 96.0, 20.0), theme.text);
             let mut cnt_buf = FmtBuf::new();
@@ -849,27 +814,13 @@ impl DashboardView {
             } else {
                 let _ = write!(cnt_buf, "共 {} 个", recent_rows.len());
             }
-            let cnt_w = (factories.measure_text_width_uncached(cnt_buf.as_str(), &fonts.ui_micro) + 8.0).clamp(52.0, 190.0);
             draw_text(
                 rt,
                 cnt_buf.as_str(),
                 &fonts.ui_micro,
-                rect_f(bot.left + 108.0, bot.top + 11.0, cnt_w, 16.0),
+                rect_f(bot.left + 108.0, bot.top + 11.0, 200.0, 16.0),
                 theme.muted,
             );
-            if let Some((AlertSeverity::Normal, _, _, ref ok_note)) = active_radar {
-                let ok_x = bot.left + 112.0 + cnt_w;
-                let ok_w = (bot.right - 178.0 - ok_x).max(0.0);
-                if ok_w >= 88.0 {
-                    draw_text(
-                        rt,
-                        ok_note,
-                        &fonts.ui_micro,
-                        rect_f(ok_x, bot.top + 11.0, ok_w, 16.0),
-                        theme.sage,
-                    );
-                }
-            }
             draw_text(
                 rt,
                 "左键剖析 · 右键管理 →",
@@ -878,58 +829,10 @@ impl DashboardView {
                 theme.muted,
             );
 
-            if let Some((sev, ref radar_cid, ref radar_tag, ref radar_summary)) = active_radar {
-                if sev != AlertSeverity::Normal {
-                    let br = rect_f(bot.left + 14.0, bot.top + 31.0, bw - 28.0, 24.0);
-                    let col = if sev == AlertSeverity::Critical {
-                        theme.danger
-                    } else {
-                        theme.warn
-                    };
-                    fill_round_rect(rt, br, 6.0, with_alpha(col, 0.11));
-                    stroke_round_rect(rt, br, 6.0, with_alpha(col, 0.45), 0.9);
-                    let tag_w = (factories.measure_text_width_uncached(radar_tag, &fonts.ui_small_center) + 14.0).clamp(96.0, 168.0);
-                    let tag_r = rect_f(br.left + 5.0, br.top + 3.0, tag_w, 18.0);
-                    fill_round_rect(rt, tag_r, 4.0, with_alpha(col, 0.20));
-                    draw_text(rt, radar_tag, &fonts.ui_small_center, tag_r, col);
-
-                    let btn_w = 68.0_f32;
-                    let btn_r = rect_f(br.right - btn_w - 5.0, br.top + 3.0, btn_w, 18.0);
-                    let btn_hov = self.mouse_dip.map(|(mx, my)| hit_rect(&btn_r, mx, my)).unwrap_or(false);
-                    fill_round_rect(
-                        rt,
-                        btn_r,
-                        4.0,
-                        if btn_hov { col } else { with_alpha(col, 0.18) },
-                    );
-                    draw_text(
-                        rt,
-                        "剖析会话 ›",
-                        &fonts.ui_small_center,
-                        btn_r,
-                        if btn_hov { theme.bg } else { col },
-                    );
-                    hits_out.push(HitBox {
-                        rect: btn_r,
-                        action: ClickAction::InspectSession(radar_cid.clone()),
-                    });
-
-                    let sum_x = tag_r.right + 8.0;
-                    let sum_w = (btn_r.left - 8.0 - sum_x).max(40.0);
-                    draw_text(
-                        rt,
-                        radar_summary,
-                        &fonts.ui_small,
-                        rect_f(sum_x, br.top + 3.0, sum_w, 18.0),
-                        theme.text,
-                    );
-                }
-            }
-
             let rr_l = bot.left + 10.0;
             let rr_w = bw - 20.0;
             let rx = rr_l + rr_w - 10.0;
-            let list_y = bot.top + 54.0 + radar_y_off;
+            let list_y = bot.top + 54.0;
             let avail_h = (bot.bottom - 8.0 - list_y).max(28.0);
             let max_vis = ((avail_h / 28.0).floor() as usize).clamp(1, 6);
             let show_n = recent_rows.len().min(max_vis);
@@ -950,7 +853,7 @@ impl DashboardView {
             let title_w = (model_x - 10.0 - title_x).max(80.0);
 
             // Subtle column header row
-            let hdr_y = bot.top + 31.0 + radar_y_off;
+            let hdr_y = bot.top + 31.0;
             let hdr_h = 20.0;
             draw_text(rt, "时间", &fonts.ui_micro, rect_f(time_x, hdr_y, 56.0, hdr_h), theme.muted);
             draw_text(rt, "会话", &fonts.ui_micro, rect_f(title_x, hdr_y, title_w, hdr_h), theme.muted);
@@ -958,7 +861,7 @@ impl DashboardView {
             for (i, lbl) in SESSION_METRIC_LABELS.iter().enumerate() {
                 draw_text(rt, lbl, &fonts.ui_small_right, sm_rect(i, hdr_y, hdr_h), theme.muted);
             }
-            draw_line(rt, bot.left + 14.0, bot.top + 51.0 + radar_y_off, bot.right - 14.0, bot.top + 51.0 + radar_y_off, theme.border, 1.0);
+            draw_line(rt, bot.left + 14.0, bot.top + 51.0, bot.right - 14.0, bot.top + 51.0, theme.border, 1.0);
 
             if recent_rows.is_empty() {
                 draw_text(
@@ -1286,7 +1189,7 @@ impl DashboardView {
                     .then_with(|| b.2.total_tokens().cmp(&a.2.total_tokens()))
             });
         } else {
-            refs.sort_by_key(|a| std::cmp::Reverse(a.2.total_tokens()));
+            refs.sort_by(|a, b| b.2.total_tokens().cmp(&a.2.total_tokens()));
         }
         if refs.is_empty() {
             draw_text(rt, "当前范围暂无项目数据", &fonts.ui_small, bounds, theme.muted);

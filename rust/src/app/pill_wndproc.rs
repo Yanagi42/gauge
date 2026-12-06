@@ -85,7 +85,6 @@ pub(crate) unsafe extern "system" fn pill_wndproc(hwnd: HWND, msg: u32, wparam: 
                 app.dragging = false;
                 app.drag_start_cursor = (pt.x, pt.y);
                 app.drag_start_win = app.pill_pos;
-                app.hide_pill_tooltip();
                 true
             })
             .unwrap_or(false);
@@ -162,7 +161,6 @@ pub(crate) unsafe extern "system" fn pill_wndproc(hwnd: HWND, msg: u32, wparam: 
                 app.pill_tracking = false;
                 if app.pill_hovered && !app.dragging {
                     app.pill_hovered = false;
-                    app.hide_pill_tooltip();
                     app.redraw_pill();
                 }
             });
@@ -520,7 +518,6 @@ pub(crate) unsafe extern "system" fn pill_wndproc(hwnd: HWND, msg: u32, wparam: 
         }
         WM_DESTROY => {
             with_app(|app| {
-                app.destroy_pill_tooltip();
                 app.scanner.flush_archive();
                 app.dir_watcher.take();
                 app.power_guard.take();

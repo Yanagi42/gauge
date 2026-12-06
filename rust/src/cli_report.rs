@@ -1,6 +1,6 @@
 //! Native Rust strictly read-only terminal CLI (`gauge-cli.exe` / `gauge.exe cli`)
-//! replacing the legacy Python `gauge_stats.py` with full query, export, budget exit-code,
-//! and Active Session Avalanche Guard Radar (`--view health`) capabilities.
+//! replacing the legacy Python `gauge_stats.py` with full query, export, and budget exit-code
+//! capabilities.
 //!
 //! Safety guarantees:
 //!   - Strictly read-only on ALL agent directories AND companion state files (`archive.json`,
@@ -17,16 +17,12 @@ use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Timelike, Utc};
 use serde_json::{json, Map, Value};
 
 use crate::archive::UsageArchive;
-use crate::health::{
-    select_active_session_health, ActiveSessionHealth, CacheCliffStatus, CompactionStatus,
-    HealthAction,
-};
 use crate::pricing::{
-    fmt_cost, fmt_rate_plain, fmt_usd, fmt_usd_compact, PricingCatalog, PricingTableRow,
+    fmt_cost, fmt_rate_plain, fmt_usd, PricingCatalog, PricingTableRow,
 };
 use crate::quota::{
-    fmt_countdown, select_primary_provider_bucket, AlertSeverity, BudgetStore,
-    ProviderQuotaSnapshot, QuotaProvenance, StatuslineReader, StatuslineSnapshot,
+    fmt_countdown, select_primary_provider_bucket, BudgetStore, ProviderQuotaSnapshot,
+    QuotaProvenance, StatuslineReader, StatuslineSnapshot,
 };
 use crate::sources::SourceDiscoveryFilter;
 use crate::stats::{
@@ -50,7 +46,6 @@ pub enum CliView {
     Tools,
     Sources,
     Pricing,
-    Health,
 }
 
 impl CliView {
@@ -68,7 +63,6 @@ impl CliView {
             "tools" | "tool" => Some(Self::Tools),
             "sources" | "source" => Some(Self::Sources),
             "pricing" | "price" => Some(Self::Pricing),
-            "health" | "radar" => Some(Self::Health),
             _ => None,
         }
     }
@@ -346,7 +340,7 @@ where
             "--view" => {
                 args.view = CliView::parse(val).ok_or_else(|| {
                     format!(
-                        "Invalid --view '{val}'. Expected one of: summary, all, daily, weekly, monthly, hourly, model, session, workspace, tools, sources, pricing, health."
+                        "Invalid --view '{val}'. Expected one of: summary, all, daily, weekly, monthly, hourly, model, session, workspace, tools, sources, pricing."
                     )
                 })?;
             }
@@ -450,7 +444,7 @@ where
 
 pub fn format_cli_report_help() -> String {
     format!(
-        "Gauge CLI v{} — 严格只读多 Agent Token / 费用 / 预算 / 活跃会话防雪崩护航终端工具\n\
+        "Gauge CLI v{} — 严格只读多 Agent Token / 费用 / 预算终端工具\n\
 \n\
 用法:\n\
   gauge-cli [选项]\n\
@@ -459,15 +453,14 @@ pub fn format_cli_report_help() -> String {
 常用示例:\n\
   gauge-cli --today --human\n\
   gauge-cli --compact\n\
-  gauge-cli --view health                         # 活跃会话防雪崩雷达诊断与省钱估算\n\
   gauge-cli --view sources --days 7 --human\n\
   gauge-cli --format json --today --redact\n\
   gauge-cli --budget-daily 30 --budget-weekly 150 --check-budget\n\
 \n\
 核心选项:\n\
-  --view <视图>          summary|all|daily|weekly|monthly|hourly|model|session|workspace|tools|sources|pricing|health\n\
+  --view <视图>          summary|all|daily|weekly|monthly|hourly|model|session|workspace|tools|sources|pricing\n\
   --format <格式>        table|json|csv（默认 table）\n\
-  --compact              单行摘要（今日用量 + 官方配额 + 活跃会话护航提醒）\n\
+  --compact              单行摘要（今日用量 + 官方配额）\n\
   --today / --days <N>   仅今天 / 近 N 天（含今天）\n\
   --since / --until      起止日期 YYYY-MM-DD（闭区间）\n\
   --utc                  按 UTC 时区分组与显示\n\
@@ -657,7 +650,7 @@ where
     .with_archive_read_only(true);
 
     // For `--compact` without per-session/model/workspace/explicit-date drill-down, `summary_only`
-    // avoids retaining historical turn vectors and keeps peak RSS tiny while still computing active_health!
+    // avoids retaining historical turn vectors and keeps peak RSS tiny.
     let has_explicit_date_filter =
         args.today || args.days.is_some() || args.since.is_some() || args.until.is_some();
     let has_entity_filter =
@@ -701,37 +694,10 @@ where
         )
     };
 
-    // Resolve active-session health respecting any CLI filters (and supporting `--view health --session <prefix>`
-    // post-mortem inspection even if the targeted session is older than 30 minutes).
-    let effective_health: Option<(ActiveSessionHealth, bool)> =
-        if !has_entity_filter && !has_explicit_date_filter {
-            snap.active_health.clone().map(|h| (h, true))
-        } else if let Some(h) = select_active_session_health(
-            filtered_sessions.iter().map(|s| (s, None)),
-            scanner.pricing_catalog(),
-            now_utc,
-        ) {
-            Some((h, true))
-        } else if args.view == CliView::Health
-            && args.session.is_some()
-            && filtered_sessions.len() == 1
-        {
-            ActiveSessionHealth::from_session(&filtered_sessions[0], scanner.pricing_catalog())
-                .map(|h| (h, false))
-        } else {
-            None
-        };
-
     let redactor = args.redact.then(|| CliRedactor::new(&filtered_sessions, &agg));
 
     if args.compact {
-        let line = render_compact(
-            &snap,
-            &agg,
-            effective_health.as_ref().map(|(h, _)| h),
-            today_date,
-            now_utc,
-        );
+        let line = render_compact(&snap, &agg, today_date, now_utc);
         let _ = writeln!(out, "{line}");
     } else {
         match args.format {
@@ -742,13 +708,11 @@ where
                     &snap,
                     &filtered_sessions,
                     &agg,
-                    effective_health.as_ref(),
                     args.sort,
                     &tz_label,
                     include_turns,
                     include_pricing,
                     redactor.as_ref(),
-                    now_utc,
                 );
                 let _ = writeln!(out, "{js}");
             }
@@ -757,12 +721,10 @@ where
                     &snap,
                     &filtered_sessions,
                     &agg,
-                    effective_health.as_ref(),
                     args.view,
                     args.sort,
                     args.utc,
                     redactor.as_ref(),
-                    now_utc,
                 );
                 let _ = writeln!(out, "{csv}");
             }
@@ -771,7 +733,6 @@ where
                     &snap,
                     &filtered_sessions,
                     &agg,
-                    effective_health.as_ref(),
                     &args,
                     &tz_label,
                     since,
@@ -779,7 +740,6 @@ where
                     use_color,
                     redactor.as_ref(),
                     &discovery_filter,
-                    scanner.pricing_catalog(),
                     now_utc,
                 );
                 let _ = writeln!(out, "{txt}");
@@ -1400,7 +1360,6 @@ fn sort_sessions_refs(sessions: &[SessionInfo], sort_by: CliSort) -> Vec<&Sessio
 pub fn render_compact(
     snap: &ScanSnapshot,
     agg: &AggregatedStats,
-    active_health: Option<&ActiveSessionHealth>,
     today_date: NaiveDate,
     now_utc: DateTime<Utc>,
 ) -> String {
@@ -1431,9 +1390,6 @@ pub fn render_compact(
             let tilde = if b.is_projected() { "~" } else { "" };
             parts.push(format!("quota={}:{}{:.0}%", b.id, tilde, rp));
         }
-    }
-    if let Some(hint) = active_health.and_then(|h| h.evaluate_live(now_utc).compact_cli_hint()) {
-        parts.push(hint);
     }
     parts.join(" · ")
 }
@@ -1601,203 +1557,11 @@ fn fmt_dt_sec(dt: Option<DateTime<Utc>>, use_utc: bool) -> String {
     }
 }
 
-fn format_health_section(
-    health: &ActiveSessionHealth,
-    live_mode: bool,
-    redactor: Option<&CliRedactor>,
-    color: bool,
-    now_utc: DateTime<Utc>,
-) -> Vec<String> {
-    let eval = if live_mode {
-        health.evaluate_live(now_utc)
-    } else {
-        health.evaluate_for_inspection(now_utc)
-    };
-    let mut out = Vec::new();
-    let sev_tag = match eval.severity {
-        AlertSeverity::Critical => style("CRITICAL", "1;31", color),
-        AlertSeverity::Warn => style("WARN", "1;33", color),
-        AlertSeverity::Normal => style("HEALTHY", "1;32", color),
-    };
-    let cid_disp = redactor
-        .map(|r| r.session_id(&health.conversation_id))
-        .unwrap_or_else(|| health.conversation_id.chars().take(12).collect());
-    let title_disp = if redactor.is_some() {
-        "Active Session".to_string()
-    } else if health.title.trim().is_empty() {
-        "(untitled)".to_string()
-    } else {
-        health.title.clone()
-    };
-    let ctx_pct =
-        ((health.latest_context as f64 / health.limits.window.max(1) as f64) * 100.0).min(100.0);
-
-    out.push(format!(
-        "  Status           : {sev_tag} ({}) | Action: {}",
-        eval.primary_reason_label_cn(),
-        eval.action.label_cn()
-    ));
-    let sub_tag = if health.is_subagent { " [subagent]" } else { "" };
-    out.push(format!(
-        "  Active Session   : [{cid_disp}] {title_disp}{sub_tag} ({}, {}, running={})",
-        health.source.label_short(),
-        health.model,
-        if health.is_running { "yes" } else { "no" }
-    ));
-    out.push(format!(
-        "  Context Window   : {} / {} ({:.1}%) | Cache Hit: {:.1}% | Compactions: {}",
-        fmt_compact(health.latest_context),
-        fmt_compact(health.limits.window),
-        ctx_pct,
-        health.latest_cache_hit_pct,
-        health.compaction_count
-    ));
-    match eval.cache_cliff {
-        CacheCliffStatus::Healthy => {
-            if let Some(idle) = eval.idle_secs {
-                out.push(format!(
-                    "  Cache TTL ({}m)   : Warm / healthy (idle {}s)",
-                    health.cache_ttl_secs / 60,
-                    idle
-                ));
-            }
-        }
-        CacheCliffStatus::ExpiringSoon {
-            ttl_secs,
-            remaining_secs,
-            cold_reheat_usd,
-        } => {
-            out.push(format!(
-                "  Cache TTL ({}m)   : EXPIRING in {}s (cold reheat est: {})",
-                ttl_secs / 60,
-                remaining_secs,
-                if eval.savings.has_price {
-                    fmt_usd_compact(cold_reheat_usd)
-                } else {
-                    "-".to_string()
-                }
-            ));
-        }
-        CacheCliffStatus::ExpiredIdle {
-            ttl_secs,
-            idle_secs,
-            cold_reheat_usd,
-        } => {
-            out.push(format!(
-                "  Cache TTL ({}m)   : EXPIRED (idle {}m, next turn cold reheat est: {})",
-                ttl_secs / 60,
-                idle_secs / 60,
-                if eval.savings.has_price {
-                    fmt_usd_compact(cold_reheat_usd)
-                } else {
-                    "-".to_string()
-                }
-            ));
-        }
-        CacheCliffStatus::JustHit(ev) => {
-            out.push(format!(
-                "  Cache Cliff      : HIT ({:.1}% -> {:.1}%, gap {}s, reheated {}, extra {})",
-                ev.prev_hit_pct,
-                ev.cur_hit_pct,
-                ev.gap_secs,
-                fmt_compact(ev.reheated_tokens),
-                if eval.savings.has_price {
-                    fmt_usd_compact(ev.wasted_usd)
-                } else {
-                    "-".to_string()
-                }
-            ));
-        }
-    }
-    if let Some(bl) = eval.burn_loop {
-        out.push(format!(
-            "  Burn Loop        : {} consecutive spin turns (avg {} in / {} out, total {} in, est {})",
-            bl.streak_turns,
-            fmt_compact(bl.avg_context),
-            fmt_compact(bl.avg_output),
-            fmt_compact(bl.total_input_tokens),
-            if eval.savings.has_price {
-                fmt_usd_compact(bl.estimated_streak_usd)
-            } else {
-                "-".to_string()
-            }
-        ));
-    }
-    match eval.compaction {
-        CompactionStatus::Normal => {}
-        CompactionStatus::ApproachingTierCliff {
-            current_ctx,
-            tier_cliff,
-            pct,
-        } => {
-            out.push(format!(
-                "  Pricing Tier     : Approaching {} cliff ({} / {:.0}%)",
-                fmt_compact(tier_cliff),
-                fmt_compact(current_ctx),
-                pct
-            ));
-        }
-        CompactionStatus::ExceededTierCliff {
-            current_ctx,
-            tier_cliff,
-            pct,
-        } => {
-            out.push(format!(
-                "  Pricing Tier     : EXCEEDED {} cliff ({} / {:.0}% — paying higher long-context tier)",
-                fmt_compact(tier_cliff),
-                fmt_compact(current_ctx),
-                pct
-            ));
-        }
-        CompactionStatus::NearCompaction {
-            current_ctx,
-            limit_ctx,
-            pct,
-            compactions,
-            ..
-        } => {
-            out.push(format!(
-                "  Compaction Risk  : {} / {} ({:.0}%, prior compactions={})",
-                fmt_compact(current_ctx),
-                fmt_compact(limit_ctx),
-                pct,
-                compactions
-            ));
-        }
-    }
-    let s = eval.savings;
-    if s.compact_save_tokens > 0 || s.new_session_save_tokens > 0 {
-        let cmp_usd = if s.has_price {
-            fmt_usd_compact(s.compact_save_usd)
-        } else {
-            "-".to_string()
-        };
-        let new_usd = if s.has_price {
-            fmt_usd_compact(s.new_session_save_usd)
-        } else {
-            "-".to_string()
-        };
-        out.push(format!(
-            "  Est. Savings ({}t): /compact saves {} ({} tok) | New Session saves {} ({} tok)",
-            s.horizon_turns,
-            cmp_usd,
-            fmt_compact(s.compact_save_tokens),
-            new_usd,
-            fmt_compact(s.new_session_save_tokens),
-        ));
-    }
-    if eval.action != HealthAction::None {
-        out.push(format!("  Recommendation   : {}", eval.recommendation_detail_cn()));
-    }
-    out
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_text(
     snap: &ScanSnapshot,
     sessions: &[SessionInfo],
     agg: &AggregatedStats,
-    effective_health: Option<&(ActiveSessionHealth, bool)>,
     args: &CliReportArgs,
     tz_label: &str,
     since: Option<NaiveDate>,
@@ -1805,7 +1569,6 @@ fn render_text(
     color: bool,
     redactor: Option<&CliRedactor>,
     discovery_filter: &SourceDiscoveryFilter,
-    pricing: &PricingCatalog,
     now_utc: DateTime<Utc>,
 ) -> String {
     let total = &agg.total;
@@ -1880,25 +1643,6 @@ fn render_text(
     out.push(format!("Scope    : {}", scope_parts.join(", ")));
     out.push(String::new());
 
-    if args.view == CliView::Health {
-        out.push(style("Active Session Avalanche Guard Radar", "1;33", color));
-        if let Some((h, live_mode)) = effective_health {
-            let eval = if *live_mode {
-                h.evaluate_live(now_utc)
-            } else {
-                h.evaluate_for_inspection(now_utc)
-            };
-            if eval.is_live_active || !*live_mode {
-                out.extend(format_health_section(h, *live_mode, redactor, color, now_utc));
-            } else {
-                out.push("  No live active session detected in the last 30 minutes.".to_string());
-            }
-        } else {
-            out.push("  No live active session detected in the last 30 minutes.".to_string());
-        }
-        return out.join("\n");
-    }
-
     if sessions.is_empty() {
         out.push("No matching token usage records found.".to_string());
         return out.join("\n");
@@ -1971,18 +1715,6 @@ fn render_text(
         out.push(format!("  Official Quota   : {qline}"));
     }
 
-    // Active Session Guard block when an active session is alerted (or in `--view all`)
-    if let Some((h, true)) = effective_health {
-        let eval = h.evaluate_live(now_utc);
-        if eval.is_live_active
-            && (eval.severity != AlertSeverity::Normal || args.view == CliView::All)
-        {
-            out.push(String::new());
-            out.push(style("Active Session Guard", "1;33", color));
-            out.extend(format_health_section(h, true, redactor, color, now_utc));
-        }
-    }
-
     // Single-session turn-by-turn detail when `--session` matches 1 session
     if args.session.is_some() && sessions.len() == 1 {
         let s = &sessions[0];
@@ -2042,11 +1774,6 @@ fn render_text(
                 ));
             }
             out.push(format!("  Events    : {}", evs.join(", ")));
-        }
-        if let Some(hm) = ActiveSessionHealth::from_session(s, pricing) {
-            if let Some(strip) = hm.evaluate_for_inspection(now_utc).session_strip_summary() {
-                out.push(format!("  Health    : {strip}"));
-            }
         }
         out.push(String::new());
 
@@ -2524,13 +2251,11 @@ fn render_json(
     snap: &ScanSnapshot,
     sessions: &[SessionInfo],
     agg: &AggregatedStats,
-    effective_health: Option<&(ActiveSessionHealth, bool)>,
     sort_by: CliSort,
     tz_label: &str,
     include_turns: bool,
     include_pricing: bool,
     redactor: Option<&CliRedactor>,
-    now_utc: DateTime<Utc>,
 ) -> String {
     let ordered = sort_sessions_refs(sessions, sort_by);
     let sessions_json: Vec<Value> = ordered
@@ -2673,26 +2398,6 @@ fn render_json(
         .map(|(h, c)| (format!("{h:02}"), counts_to_json(c)))
         .collect();
 
-    let active_health_json = effective_health.and_then(|(h, live_mode)| {
-        let eval = if *live_mode {
-            h.evaluate_live(now_utc)
-        } else {
-            h.evaluate_for_inspection(now_utc)
-        };
-        if *live_mode && !eval.is_live_active {
-            return None;
-        }
-        let cid = redactor
-            .map(|r| r.session_id(&h.conversation_id))
-            .unwrap_or_else(|| h.conversation_id.clone());
-        let title = if redactor.is_some() {
-            "Active Session".to_string()
-        } else {
-            h.title.clone()
-        };
-        Some(eval.to_json(h, &cid, &title))
-    });
-
     let warnings: Vec<String> = snap
         .warning
         .iter()
@@ -2737,7 +2442,6 @@ fn render_json(
             "active_duration_secs": agg.total_active_secs,
             "thinking_turns": agg.total_thinking_turns,
         },
-        "active_health": active_health_json,
         "by_tool": agg.by_tool,
         "by_source": Value::Object(by_src),
         "by_agent": Value::Object(by_agent),
@@ -2822,60 +2526,13 @@ fn render_csv(
     snap: &ScanSnapshot,
     sessions: &[SessionInfo],
     agg: &AggregatedStats,
-    effective_health: Option<&(ActiveSessionHealth, bool)>,
     view: CliView,
     sort_by: CliSort,
     use_utc: bool,
     redactor: Option<&CliRedactor>,
-    now_utc: DateTime<Utc>,
 ) -> String {
     let mut lines = Vec::new();
     match view {
-        CliView::Health => {
-            lines.push(csv_row([
-                "conversation_id",
-                "model",
-                "severity",
-                "reason",
-                "recommended_action",
-                "latest_context",
-                "context_window",
-                "compact_save_tokens",
-                "compact_save_usd",
-                "new_session_save_tokens",
-                "new_session_save_usd",
-            ]));
-            if let Some((h, live_mode)) = effective_health {
-                let eval = if *live_mode {
-                    h.evaluate_live(now_utc)
-                } else {
-                    h.evaluate_for_inspection(now_utc)
-                };
-                if eval.is_live_active || !*live_mode {
-                    let cid = redactor
-                        .map(|r| r.session_id(&h.conversation_id))
-                        .unwrap_or_else(|| h.conversation_id.clone());
-                    let sev = match eval.severity {
-                        AlertSeverity::Normal => "normal",
-                        AlertSeverity::Warn => "warn",
-                        AlertSeverity::Critical => "critical",
-                    };
-                    lines.push(csv_row([
-                        cid,
-                        h.model.clone(),
-                        sev.to_string(),
-                        eval.primary_reason_label_cn().to_string(),
-                        eval.action.as_str().to_string(),
-                        h.latest_context.to_string(),
-                        h.limits.window.to_string(),
-                        eval.savings.compact_save_tokens.to_string(),
-                        format!("{:.4}", eval.savings.compact_save_usd),
-                        eval.savings.new_session_save_tokens.to_string(),
-                        format!("{:.4}", eval.savings.new_session_save_usd),
-                    ]));
-                }
-            }
-        }
         CliView::Tools => {
             lines.push(csv_row(["tool", "calls", "share_pct"]));
             let mut items: Vec<(&String, u64)> = agg.by_tool.iter().map(|(k, &v)| (k, v)).collect();
@@ -3186,7 +2843,7 @@ mod tests {
             "cli",
             "--today",
             "--human",
-            "--view=health",
+            "--view=model",
             "--format",
             "json",
             "--agents",
@@ -3197,7 +2854,7 @@ mod tests {
         ])
         .expect("valid args");
         assert!(a.today && a.human && a.check_budget);
-        assert_eq!(a.view, CliView::Health);
+        assert_eq!(a.view, CliView::Model);
         assert_eq!(a.format, CliFormat::Json);
         assert_eq!(a.budget_daily, Some(25.5));
         assert_eq!(a.agents, vec!["agy,claude"]);
@@ -3206,6 +2863,7 @@ mod tests {
         assert!(parse_cli_report_args(["--days", "999999999999999"]).is_err());
         assert!(parse_cli_report_args(["--since", "2026-12-10", "--until", "2026-12-01"]).is_err());
         assert!(parse_cli_report_args(["--view", "bogus"]).is_err());
+        assert!(parse_cli_report_args(["--view", "health"]).is_err());
         let unk = parse_cli_report_args(["--unknown-flag"]).expect_err("unknown bare flag");
         assert!(unk.contains("Unknown option '--unknown-flag'"), "got: {unk}");
         let miss = parse_cli_report_args(["--view"]).expect_err("missing value");
@@ -3217,7 +2875,7 @@ mod tests {
         let dir = create_temp_agy_fixture(true);
         let dir_s = dir.to_string_lossy().into_owned();
 
-        // 1) Compact output includes today total + active health radar alert
+        // 1) Compact output includes today total without radar noise
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = run_cli_with_args(
             ["--data-dir", &dir_s, "--compact", "--no-color"],
@@ -3228,23 +2886,9 @@ mod tests {
         assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
         let compact_s = String::from_utf8_lossy(&out);
         assert!(compact_s.contains("Gauge today="), "got: {compact_s}");
-        assert!(compact_s.contains("radar="), "expected radar alert in compact output, got: {compact_s}");
+        assert!(!compact_s.contains("radar="), "unexpected radar output: {compact_s}");
 
-        // 2) Health view prints Burn Loop & savings recommendation
-        out.clear();
-        err.clear();
-        let code = run_cli_with_args(
-            ["--data-dir", &dir_s, "--view", "health", "--no-color"],
-            false,
-            &mut out,
-            &mut err,
-        );
-        assert_eq!(code, 0);
-        let health_s = String::from_utf8_lossy(&out);
-        assert!(health_s.contains("Burn Loop"), "got: {health_s}");
-        assert!(health_s.contains("Est. Savings"), "got: {health_s}");
-
-        // 3) JSON output is valid JSON with active_health & redaction honored
+        // 2) JSON output is valid JSON with redaction honored
         out.clear();
         err.clear();
         let code = run_cli_with_args(
@@ -3257,11 +2901,10 @@ mod tests {
         let v: Value = serde_json::from_slice(&out).expect("valid json");
         assert_eq!(v["redacted"], true);
         assert_eq!(v["session_count"], 1);
-        assert!(v["active_health"].is_object());
-        assert_eq!(v["active_health"]["recommended_action"], "new_session");
+        assert!(v.get("active_health").is_none());
         assert_eq!(v["sessions"][0]["conversation_id"], "S-001");
 
-        // 4) CSV output for model & health views
+        // 3) CSV output for model view
         out.clear();
         err.clear();
         let code = run_cli_with_args(
@@ -3413,12 +3056,12 @@ mod tests {
         let p_json: Value = serde_json::from_slice(&out).expect("pricing json");
         assert!(p_json["pricing"].as_array().is_some_and(|a| !a.is_empty()));
 
-        // 3) --view health respects --workspace / --model filters (does not leak unrelated active sessions)
+        // 3) --workspace filter shows in Scope without matching unrelated sessions
         out.clear();
         err.clear();
         assert_eq!(
             run_cli_with_args(
-                ["--data-dir", &dir_s, "--view", "health", "--workspace", "__no_such_ws__", "--no-color"],
+                ["--data-dir", &dir_s, "--workspace", "__no_such_ws__", "--no-color"],
                 false,
                 &mut out,
                 &mut err,
@@ -3427,7 +3070,7 @@ mod tests {
         );
         let h_filt = String::from_utf8_lossy(&out);
         assert!(h_filt.contains("Workspace~=__no_such_ws__"), "got: {h_filt}");
-        assert!(h_filt.contains("No live active session"), "got: {h_filt}");
+        assert!(h_filt.contains("No matching token usage records found."), "got: {h_filt}");
 
         // 4) --check-budget evaluates real today/week spend even when display date range is sliced elsewhere
         out.clear();

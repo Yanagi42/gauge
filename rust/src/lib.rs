@@ -1,6 +1,5 @@
 pub mod archive;
 pub mod cli_report;
-pub mod health;
 pub mod launcher;
 pub mod pricing;
 pub mod quota;

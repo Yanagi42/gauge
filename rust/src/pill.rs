@@ -30,7 +30,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::d2d::{load_color, rgba, theme_for, with_alpha, Theme};
-use crate::health::{ActiveSessionHealth, HealthAssessment};
 use crate::launcher::{
     TerminalAvailability, TerminalConfig, TerminalPreset, WtProfileEntry, WtProfileKind,
 };
@@ -166,7 +165,6 @@ struct PillSegCacheKey {
     light_theme: bool,
     dpi_i: i32,
     quota_minute_bucket: i64,
-    health_bucket: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,7 +176,7 @@ struct PillRenderKey {
     hovered: bool,
     dash_open: bool,
     recent_activity: bool,
-    health_sev: u8,
+    ctx_warn: bool,
     top_peek_collapsed: bool,
     alert_severity: u8,
     pill_items: u32,
@@ -281,56 +279,6 @@ unsafe fn pick_gdi_mono_family(dc: HDC) -> PCWSTR {
     w!("Consolas")
 }
 
-/// Picks the best installed UI sans-serif font (CJK-capable) via pure GDI for hover tooltips.
-/// Prioritizes `Microsoft YaHei UI` first because it natively contains both crisp CJK and Latin
-/// glyphs under raw GDI `ExtTextOutW` without relying on variable-font GDI font-linking fallback.
-///
-/// # Safety
-/// `dc` must be a valid GDI device context handle owned by the calling thread.
-unsafe fn pick_gdi_ui_family(dc: HDC) -> PCWSTR {
-    let candidates: &[(&str, PCWSTR)] = &[
-        ("Microsoft YaHei UI", w!("Microsoft YaHei UI")),
-        ("Segoe UI Variable Text", w!("Segoe UI Variable Text")),
-        ("Segoe UI", w!("Segoe UI")),
-    ];
-    let mut face_buf = [0u16; 64];
-    for &(expected, wide) in candidates {
-        // SAFETY: `wide` is a static NUL-terminated UTF-16 literal (`w!(...)`); all GDI flags are valid constants.
-        let hf = CreateFontW(
-            -16,
-            0,
-            0,
-            0,
-            FW_MEDIUM.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            ANTIALIASED_QUALITY.0 as u32,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            wide,
-        );
-        if !hf.0.is_null() {
-            // SAFETY: Caller guarantees `dc` is a valid thread-owned HDC; `hf` is non-null from `CreateFontW`,
-            // `prev` is restored into `dc` before deleting `hf`, and `face_buf` is valid stack storage.
-            let prev = SelectObject(dc, hf);
-            let n = GetTextFaceW(dc, Some(&mut face_buf));
-            let _ = SelectObject(dc, prev);
-            let _ = DeleteObject(hf);
-            if n > 0 {
-                let len = (n as usize).min(face_buf.len()).saturating_sub(1);
-                let actual = String::from_utf16_lossy(&face_buf[..len]);
-                if actual.eq_ignore_ascii_case(expected) {
-                    return wide;
-                }
-            }
-        }
-    }
-    w!("Microsoft YaHei UI")
-}
-
 /// Zero-Direct2D / zero-DirectWrite / zero-WARP premultiplied-BGRA CPU-SDF surface +
 /// 2×-supersampled GDI grayscale-AA text rasterizer for the floating corner capsule.
 /// Keeps the resident pill process free of `d3d10warp.dll`, `d3d11.dll`, `dxgi.dll`,
@@ -358,10 +306,6 @@ struct CpuPillSurface {
 
 impl CpuPillSurface {
     fn new(width_px: i32, height_px: i32, dpi: f32) -> Result<Self> {
-        Self::new_with_family(width_px, height_px, dpi, false)
-    }
-
-    fn new_with_family(width_px: i32, height_px: i32, dpi: f32, use_ui_font: bool) -> Result<Self> {
         let w = width_px.max(1);
         let h = height_px.max(1);
         let tw = (w * 2).max(2);
@@ -402,11 +346,7 @@ impl CpuPillSurface {
             SetBkColor(text_dc, COLORREF(0x0000_0000));
             SetTextColor(text_dc, COLORREF(0x00FF_FFFF));
 
-            let mono_family = if use_ui_font {
-                pick_gdi_ui_family(text_dc)
-            } else {
-                pick_gdi_mono_family(text_dc)
-            };
+            let mono_family = pick_gdi_mono_family(text_dc);
             let mut surf = Self {
                 dc,
                 bmp,
@@ -1041,7 +981,7 @@ pub struct PillRenderer {
     cached_seg_key: Option<PillSegCacheKey>,
     cached_today_key: String,
     cached_segs: Vec<PillTokenSeg>,
-    cached_health_sev: AlertSeverity,
+    cached_ctx_warn: bool,
     cached_segs_w: f32,
     cached_segs_gen: u64,
     last_render_key: Option<PillRenderKey>,
@@ -1058,7 +998,7 @@ impl PillRenderer {
             cached_seg_key: None,
             cached_today_key: String::new(),
             cached_segs: Vec::new(),
-            cached_health_sev: AlertSeverity::Normal,
+            cached_ctx_warn: false,
             cached_segs_w: 0.0,
             cached_segs_gen: 0,
             last_render_key: None,
@@ -1085,7 +1025,7 @@ impl PillRenderer {
         self.cached_today_key.shrink_to_fit();
         self.cached_segs.clear();
         self.cached_segs.shrink_to_fit();
-        self.cached_health_sev = AlertSeverity::Normal;
+        self.cached_ctx_warn = false;
         self.cached_segs_w = 0.0;
         self.seg_width_cache.clear();
         self.seg_width_cache.shrink_to_fit();
@@ -1138,28 +1078,20 @@ impl PillRenderer {
         mut measure_fn: impl FnMut(&str) -> f32,
     ) -> bool {
         let show_quota = (items & PILL_ITEM_QUOTA) != 0;
-        let need_clock = snapshot.active_health.is_some()
-            || (show_quota
-                && (snapshot.statusline.is_some() || !snapshot.quota_providers.is_empty()));
-        let now_utc = need_clock.then(Utc::now);
-        let quota_minute_bucket = if show_quota
+        let now_utc = if show_quota
             && (snapshot.statusline.is_some() || !snapshot.quota_providers.is_empty())
         {
-            now_utc.map(|t| t.timestamp() / 60).unwrap_or(0)
+            Some(Utc::now())
         } else {
-            0
+            None
         };
-        let health_bucket = match (snapshot.active_health.as_ref(), now_utc) {
-            (Some(h), Some(now_t)) => h.active_ttl_bucket(now_t),
-            _ => 0,
-        };
+        let quota_minute_bucket = now_utc.map(|t| t.timestamp() / 60).unwrap_or(0);
         let seg_key = PillSegCacheKey {
             snapshot_gen,
             pill_items: items,
             light_theme,
             dpi_i,
             quota_minute_bucket,
-            health_bucket,
         };
         if self.cached_seg_key == Some(seg_key) && self.cached_today_key == today_key {
             return false;
@@ -1173,13 +1105,8 @@ impl PillRenderer {
             .copied()
             .unwrap_or_default();
 
-        let health_eval: Option<HealthAssessment> = match (snapshot.active_health.as_ref(), now_utc) {
-            (Some(h), Some(now_t)) => Some(h.evaluate_live(now_t)),
-            _ => None,
-        };
-
-        let mut segs: Vec<PillTokenSeg> = Vec::with_capacity(7);
-        let mut health_sev = health_eval.map_or(AlertSeverity::Normal, |e| e.severity);
+        let mut segs: Vec<PillTokenSeg> = Vec::with_capacity(6);
+        let mut ctx_warn = false;
 
         if (items & PILL_ITEM_TOTAL) != 0 {
             let text = fmt_compact(today_c.total_tokens());
@@ -1310,52 +1237,20 @@ impl PillRenderer {
             });
         }
         if (items & PILL_ITEM_ACTIVE_CTX) != 0 {
-            let ctx = snapshot
-                .active_health
-                .as_ref()
-                .map(|h| h.latest_context)
-                .or_else(|| snapshot.sessions.first().map(|s| s.latest_context()))
-                .unwrap_or(0);
-            if ctx >= 400_000 {
-                health_sev = health_sev.max(AlertSeverity::Warn);
-            }
+            let ctx = snapshot.sessions.first().map(|s| s.latest_context()).unwrap_or(0);
+            ctx_warn = ctx >= 400_000;
             let text = format!("C {}", fmt_compact(ctx));
             let width =
                 Self::measure_seg_width_with(&mut self.seg_width_cache, &text, dpi_i, 24.0, &mut measure_fn);
-            let (color, color_tag) = match health_sev {
-                AlertSeverity::Critical => (theme.danger, SEG_COL_DANGER),
-                AlertSeverity::Warn => (theme.warn, SEG_COL_WARN),
-                AlertSeverity::Normal => {
-                    if segs.is_empty() {
-                        (theme.text, SEG_COL_TEXT)
-                    } else {
-                        (theme.sub, SEG_COL_SUB)
-                    }
-                }
+            let (color, color_tag) = if ctx_warn {
+                (theme.warn, SEG_COL_WARN)
+            } else if segs.is_empty() {
+                (theme.text, SEG_COL_TEXT)
+            } else {
+                (theme.sub, SEG_COL_SUB)
             };
             segs.push(PillTokenSeg {
                 text,
-                width,
-                color,
-                color_tag,
-            });
-        }
-        // Restrained active-session avalanche guard badge (ONLY appears when Warn/Critical!)
-        if let Some(badge) = health_eval.as_ref().and_then(HealthAssessment::pill_badge_text) {
-            let width = Self::measure_seg_width_with(
-                &mut self.seg_width_cache,
-                &badge,
-                dpi_i,
-                34.0,
-                &mut measure_fn,
-            );
-            let (color, color_tag) = if health_sev == AlertSeverity::Critical {
-                (theme.danger, SEG_COL_DANGER)
-            } else {
-                (theme.warn, SEG_COL_WARN)
-            };
-            segs.push(PillTokenSeg {
-                text: badge,
                 width,
                 color,
                 color_tag,
@@ -1373,13 +1268,13 @@ impl PillRenderer {
         let prev_theme_dpi = self.cached_seg_key.map(|k| (k.light_theme, k.dpi_i));
         let visual_changed = self.cached_seg_key.is_none()
             || prev_theme_dpi != Some((light_theme, dpi_i))
-            || self.cached_health_sev != health_sev
+            || self.cached_ctx_warn != ctx_warn
             || !segs_visually_equal(&self.cached_segs, &segs);
         if visual_changed {
             self.cached_segs_gen = self.cached_segs_gen.wrapping_add(1);
         }
         self.cached_segs = segs;
-        self.cached_health_sev = health_sev;
+        self.cached_ctx_warn = ctx_warn;
         self.cached_segs_w = segs_w;
         self.cached_seg_key = Some(seg_key);
         if self.cached_today_key != today_key {
@@ -1447,7 +1342,7 @@ impl PillRenderer {
             hovered,
             dash_open,
             recent_activity,
-            health_sev: severity_to_u8(self.cached_health_sev),
+            ctx_warn: self.cached_ctx_warn,
             top_peek_collapsed,
             alert_severity: severity_to_u8(max_severity),
             pill_items: if top_peek_collapsed { 0 } else { items },
@@ -1624,7 +1519,7 @@ impl PillRenderer {
         }
 
         let segs = &self.cached_segs;
-        let health_sev = self.cached_health_sev;
+        let ctx_warn = self.cached_ctx_warn;
         if let Some(surface) = &mut self.surface {
             if peek_active {
                 draw_top_peek_strip_cpu(
@@ -1633,7 +1528,7 @@ impl PillRenderer {
                     final_dip_w,
                     final_dip_h,
                     recent_activity,
-                    health_sev,
+                    ctx_warn,
                     max_severity,
                 );
             } else {
@@ -1645,7 +1540,7 @@ impl PillRenderer {
                     hovered,
                     dash_open,
                     recent_activity,
-                    health_sev,
+                    ctx_warn,
                     max_severity,
                     segs,
                     show_cpu,
@@ -1735,7 +1630,7 @@ impl PillRenderer {
             s.resize(px_w, px_h, dpi)?;
         }
         let segs = &self.cached_segs;
-        let health_sev = self.cached_health_sev;
+        let ctx_warn = self.cached_ctx_warn;
         let surf = self.surface.as_mut().expect("surface");
         draw_pill_capsule_cpu(
             surf,
@@ -1745,7 +1640,7 @@ impl PillRenderer {
             hovered,
             dash_open,
             recent_activity,
-            health_sev,
+            ctx_warn,
             max_severity,
             segs,
             show_cpu,
@@ -1767,7 +1662,7 @@ fn draw_top_peek_strip_cpu(
     dip_w: f32,
     dip_h: f32,
     recent_activity: bool,
-    health_sev: AlertSeverity,
+    ctx_warn: bool,
     alert_severity: AlertSeverity,
 ) {
     surf.clear_transparent();
@@ -1790,10 +1685,9 @@ fn draw_top_peek_strip_cpu(
         0.75,
     );
 
-    let eff_sev = alert_severity.max(health_sev);
-    let accent_col = if eff_sev == AlertSeverity::Critical {
+    let accent_col = if alert_severity == AlertSeverity::Critical {
         theme.danger
-    } else if eff_sev == AlertSeverity::Warn {
+    } else if alert_severity == AlertSeverity::Warn || ctx_warn {
         theme.warn
     } else if recent_activity {
         theme.accent
@@ -1823,7 +1717,7 @@ fn draw_pill_capsule_cpu(
     hovered: bool,
     dash_open: bool,
     recent_activity: bool,
-    health_sev: AlertSeverity,
+    ctx_warn: bool,
     alert_severity: AlertSeverity,
     segs: &[PillTokenSeg],
     show_cpu: bool,
@@ -1876,17 +1770,16 @@ fn draw_pill_capsule_cpu(
 
     let cy = y + ph * 0.5;
     let dot_x = x + 13.0;
-    let eff_sev = alert_severity.max(health_sev);
-    let dot_col = if eff_sev == AlertSeverity::Critical {
+    let dot_col = if alert_severity == AlertSeverity::Critical {
         theme.danger
-    } else if eff_sev == AlertSeverity::Warn {
+    } else if alert_severity == AlertSeverity::Warn || ctx_warn {
         theme.warn
     } else if recent_activity {
         theme.accent
     } else {
         theme.sage
     };
-    if eff_sev != AlertSeverity::Normal || recent_activity || hovered || dash_open {
+    if alert_severity != AlertSeverity::Normal || recent_activity || ctx_warn || hovered || dash_open {
         surf.fill_circle(dot_x, cy, 5.0, with_alpha(dot_col, 0.24));
     }
     surf.fill_circle(dot_x, cy, 2.6, dot_col);
@@ -1973,314 +1866,6 @@ fn draw_pill_capsule_cpu(
             theme.is_dark,
         );
     }
-}
-
-type TooltipRenderSig = (i32, bool, u8, Vec<String>, (i32, i32));
-
-/// Computes the layered window `(win_x, win_y)` for the hover tooltip anchored above (or below when
-/// top-docked) `pill_pos` / `pill_size_px`, strictly clamped inside the pill's own monitor `work`
-/// area so the tooltip never clips off-screen or jumps to an adjacent monitor.
-#[allow(clippy::too_many_arguments)]
-pub fn compute_tooltip_pos_in_work_area(
-    work: RECT,
-    pill_pos: (i32, i32),
-    pill_size_px: (i32, i32),
-    pill_shadow_px: i32,
-    tip_px_w: i32,
-    tip_px_h: i32,
-    tip_shadow_px: i32,
-    scale: f32,
-) -> (i32, i32) {
-    let margin = (4.0 * scale).round().max(2.0) as i32;
-    let gap_px = (6.0 * scale).round().max(4.0) as i32;
-    let pill_cx = pill_pos.0 + pill_size_px.0 / 2;
-    let pill_vis_top = pill_pos.1 + pill_shadow_px;
-    let pill_vis_bot = pill_pos.1 + pill_size_px.1 - pill_shadow_px;
-    let tip_vis_h = (tip_px_h - tip_shadow_px * 2).max(1);
-
-    let cand_x = pill_cx - tip_px_w / 2;
-    let above_y = pill_vis_top - gap_px - tip_vis_h - tip_shadow_px;
-    let below_y = pill_vis_bot + gap_px - tip_shadow_px;
-    let fits_above = above_y + tip_shadow_px >= work.top + margin;
-    let fits_below = below_y + tip_px_h - tip_shadow_px <= work.bottom - margin;
-    let cand_y = if fits_above {
-        above_y
-    } else if fits_below {
-        below_y
-    } else {
-        // Pick whichever side has more room inside `work`.
-        let space_above = pill_vis_top - work.top;
-        let space_below = work.bottom - pill_vis_bot;
-        if space_above >= space_below {
-            above_y
-        } else {
-            below_y
-        }
-    };
-
-    let min_x = work.left - tip_shadow_px + margin;
-    let max_x = (work.right - tip_px_w + tip_shadow_px - margin).max(min_x);
-    let min_y = work.top - tip_shadow_px + margin;
-    let max_y = (work.bottom - tip_px_h + tip_shadow_px - margin).max(min_y);
-    (cand_x.clamp(min_x, max_x), cand_y.clamp(min_y, max_y))
-}
-
-fn ellipsize_tooltip_line(
-    surf: &CpuPillSurface,
-    text: &str,
-    is_num: bool,
-    dpi: f32,
-    max_dip: f32,
-) -> String {
-    if surf.measure_text_dip(text, is_num, dpi) <= max_dip {
-        return text.to_string();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
-        return String::new();
-    }
-    let mut lo = 0usize;
-    let mut hi = chars.len();
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        let mut cand: String = chars[..mid].iter().collect();
-        cand.push('…');
-        if surf.measure_text_dip(&cand, is_num, dpi) <= max_dip {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    let mut out: String = chars[..lo].iter().collect();
-    out.push('…');
-    out
-}
-
-/// Zero-D2D / zero-idle-RAM floating tooltip renderer for the active-session avalanche guard radar.
-/// Lazily allocates its GDI DIB only while the user hovers an alerted pill, and releases it on hide.
-pub struct PillTooltipRenderer {
-    surface: Option<CpuPillSurface>,
-    last_sig: Option<TooltipRenderSig>,
-}
-
-impl PillTooltipRenderer {
-    pub fn new() -> Self {
-        Self {
-            surface: None,
-            last_sig: None,
-        }
-    }
-
-    pub fn release_surface(&mut self) -> bool {
-        self.last_sig = None;
-        self.surface.take().is_some()
-    }
-
-    /// Renders `lines` to `hwnd` anchored neatly above (or below, if top-docked) `pill_pos` / `pill_size_px`,
-    /// clamped inside the pill's own monitor work area.
-    #[allow(clippy::too_many_arguments)]
-    pub fn render(
-        &mut self,
-        hwnd: HWND,
-        dpi: f32,
-        light_theme: bool,
-        severity: AlertSeverity,
-        lines: &[String],
-        pill_pos: (i32, i32),
-        pill_size_px: (i32, i32),
-        pill_shadow_px: i32,
-        monitor_index: usize,
-    ) -> Result<()> {
-        if lines.is_empty() {
-            return Ok(());
-        }
-        let scale = (dpi / 96.0).max(0.5);
-        let dpi_i = dpi.round() as i32;
-        if self.surface.is_none() {
-            self.surface = Some(CpuPillSurface::new_with_family(32, 32, dpi, true)?);
-        } else if let Some(s) = &mut self.surface {
-            s.ensure_fonts(dpi);
-        }
-
-        let pill_cx = pill_pos.0 + pill_size_px.0 / 2;
-        let mon_idx = monitor_index_for_point(pill_cx, pill_pos.1 + pill_size_px.1 / 2)
-            .unwrap_or(monitor_index);
-        let work = get_work_area(mon_idx);
-        let work_w_dip = ((work.right - work.left).max(260) as f32 / scale - 24.0).max(220.0);
-        let max_box_w = 480.0_f32.min(work_w_dip);
-
-        let max_line_dip = self
-            .surface
-            .as_ref()
-            .map(|s| {
-                lines
-                    .iter()
-                    .enumerate()
-                    .map(|(i, line)| s.measure_text_dip(line, i > 0, dpi))
-                    .fold(180.0_f32, f32::max)
-            })
-            .unwrap_or(280.0);
-
-        let pad_x = 12.0_f32;
-        let pad_y = 9.0_f32;
-        let line_h = 17.0_f32;
-        let box_w = (max_line_dip + pad_x * 2.0 + 8.0).clamp(210.0, max_box_w);
-        let box_h = pad_y * 2.0 + (lines.len() as f32) * line_h;
-        let dip_w = box_w + SHADOW_PAD * 2.0;
-        let dip_h = box_h + SHADOW_PAD * 2.0;
-        let px_w = (dip_w * scale).round().max(32.0) as i32;
-        let px_h = (dip_h * scale).round().max(32.0) as i32;
-        let sh_px = (SHADOW_PAD * scale).round() as i32;
-
-        let (win_x, win_y) = compute_tooltip_pos_in_work_area(
-            work,
-            pill_pos,
-            pill_size_px,
-            pill_shadow_px,
-            px_w,
-            px_h,
-            sh_px,
-            scale,
-        );
-
-        let sig = (dpi_i, light_theme, severity_to_u8(severity), lines.to_vec(), (win_x, win_y));
-        if self.surface.as_ref().is_some_and(|s| s.size_px() == (px_w, px_h))
-            && self.last_sig.as_ref() == Some(&sig)
-        {
-            return Ok(());
-        }
-
-        if let Some(surf) = &mut self.surface {
-            surf.resize(px_w, px_h, dpi)?;
-            draw_pill_tooltip_cpu(surf, theme_for(light_theme), dip_w, dip_h, dpi, severity, lines);
-            surf.present_to_layered(hwnd, win_x, win_y);
-            self.last_sig = Some(sig);
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub fn render_to_bgra_for_test(
-        &mut self,
-        dpi: f32,
-        light_theme: bool,
-        severity: AlertSeverity,
-        lines: &[String],
-    ) -> Result<(i32, i32, Vec<u8>)> {
-        let scale = (dpi / 96.0).max(0.5);
-        if self.surface.is_none() {
-            self.surface = Some(CpuPillSurface::new_with_family(32, 32, dpi, true)?);
-        } else if let Some(s) = &mut self.surface {
-            s.ensure_fonts(dpi);
-        }
-        let max_line_dip = self
-            .surface
-            .as_ref()
-            .map(|s| {
-                lines
-                    .iter()
-                    .enumerate()
-                    .map(|(i, line)| s.measure_text_dip(line, i > 0, dpi))
-                    .fold(180.0_f32, f32::max)
-            })
-            .unwrap_or(280.0);
-        let box_w = (max_line_dip + 32.0).clamp(210.0, 480.0);
-        let box_h = 18.0 + (lines.len() as f32) * 17.0;
-        let dip_w = box_w + SHADOW_PAD * 2.0;
-        let dip_h = box_h + SHADOW_PAD * 2.0;
-        let px_w = (dip_w * scale).round().max(32.0) as i32;
-        let px_h = (dip_h * scale).round().max(32.0) as i32;
-        let surf = self.surface.as_mut().expect("tooltip surface");
-        surf.resize(px_w, px_h, dpi)?;
-        draw_pill_tooltip_cpu(surf, theme_for(light_theme), dip_w, dip_h, dpi, severity, lines);
-        let byte_len = (px_w as usize) * (px_h as usize) * 4;
-        // SAFETY: `surf.resize(px_w, px_h, dpi)?` succeeded, so `surf.bits` is non-null, byte-aligned,
-        // points to an initialized `CreateDIBSection` buffer of `px_w * px_h` u32 BGRA pixels (`byte_len`
-        // bytes, well below `isize::MAX`), and `GdiFlush()` completed in `draw_text_2x` with no concurrent
-        // writers during the lifetime of `slice`.
-        let slice = unsafe { std::slice::from_raw_parts(surf.bits as *const u8, byte_len) };
-        Ok((px_w, px_h, slice.to_vec()))
-    }
-}
-
-fn draw_pill_tooltip_cpu(
-    surf: &mut CpuPillSurface,
-    theme: &Theme,
-    dip_w: f32,
-    dip_h: f32,
-    dpi: f32,
-    severity: AlertSeverity,
-    lines: &[String],
-) {
-    surf.clear_transparent();
-    let x = SHADOW_PAD;
-    let y = SHADOW_PAD;
-    let bw = dip_w - SHADOW_PAD * 2.0;
-    let bh = dip_h - SHADOW_PAD * 2.0;
-    let radius = 9.0_f32;
-
-    surf.fill_soft_shadow_round_rect(
-        x,
-        y + 2.5,
-        bw,
-        bh,
-        radius,
-        6.5,
-        rgba(0, 0, 0, 0.28 * theme.shadow_alpha),
-    );
-    surf.fill_round_rect_vgrad(x, y, bw, bh, radius, theme.pill_bg_hover_top, theme.pill_bg_hover_bot);
-    let accent = if severity == AlertSeverity::Critical {
-        theme.danger
-    } else {
-        theme.warn
-    };
-    surf.stroke_round_rect(
-        x + 0.5,
-        y + 0.5,
-        bw - 1.0,
-        bh - 1.0,
-        radius - 0.5,
-        with_alpha(accent, 0.55),
-        1.0,
-    );
-    // Subtle left status bar accent inside the tooltip card
-    surf.fill_round_rect_vgrad(x + 6.0, y + 9.0, 2.5, (bh - 18.0).max(8.0), 1.25, accent, accent);
-
-    let tx = x + 14.0;
-    let tw = (bw - 22.0).max(60.0);
-    let mut ty = y + 9.0;
-    for (idx, line) in lines.iter().enumerate() {
-        let col = if idx == 0 {
-            accent
-        } else if idx + 1 == lines.len() {
-            theme.text
-        } else {
-            theme.sub
-        };
-        let fitted = ellipsize_tooltip_line(surf, line, idx > 0, dpi, tw);
-        surf.draw_text_2x(&fitted, idx > 0, tx, ty, tw, 17.0, col, theme.is_dark);
-        ty += 17.0;
-    }
-}
-
-/// Formats active-session tooltip lines (privacy-aware) when the active session radar has a live alert.
-pub fn active_health_tooltip_lines(
-    snapshot: &ScanSnapshot,
-    privacy_mode: bool,
-) -> Option<(AlertSeverity, Vec<String>)> {
-    let h: &ActiveSessionHealth = snapshot.active_health.as_ref()?;
-    let eval = h.evaluate_live(Utc::now());
-    if eval.severity == AlertSeverity::Normal {
-        return None;
-    }
-    let display_title = if privacy_mode {
-        "当前活跃会话"
-    } else if h.title.trim().is_empty() {
-        "活跃会话"
-    } else {
-        h.title.trim()
-    };
-    Some((eval.severity, eval.tooltip_lines(h, display_title)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2687,7 +2272,6 @@ mod tests {
             data_dirs: Vec::new(),
             sessions: Vec::new(),
             agg: crate::stats::aggregate_sessions(&[]),
-            active_health: None,
             statusline: None,
             statusline_changed: false,
             quota_providers: Vec::new(),
@@ -2869,7 +2453,7 @@ mod tests {
     fn test_top_peek_strip_premultiplied_and_hit_band() {
         let mut surf = CpuPillSurface::new(100, 12, 96.0).expect("peek surface");
         let theme = theme_for(false);
-        draw_top_peek_strip_cpu(&mut surf, theme, 100.0, 9.0, true, AlertSeverity::Normal, AlertSeverity::Normal);
+        draw_top_peek_strip_cpu(&mut surf, theme, 100.0, 9.0, true, false, AlertSeverity::Normal);
         let slice = unsafe {
             std::slice::from_raw_parts(surf.bits as *const u8, (100 * 12 * 4) as usize)
         };
@@ -2899,7 +2483,6 @@ mod tests {
             data_dirs: Vec::new(),
             sessions: Vec::new(),
             agg: crate::stats::aggregate_sessions(&[]),
-            active_health: None,
             statusline: None,
             statusline_changed: false,
             quota_providers: Vec::new(),
@@ -2985,181 +2568,5 @@ mod tests {
         }
         assert!(renderer.release_surface());
         assert!(!renderer.release_surface());
-    }
-
-    #[test]
-    fn test_pill_radar_badge_and_tooltip_premultiplied_invariants() {
-        use crate::health::ActiveSessionHealth;
-        use crate::pricing::{CostBreakdown, PricingCatalog};
-        use crate::stats::{intern_str, intern_str_id, SessionInfo, SourceKind, TurnRecord};
-        use chrono::Duration;
-        use std::collections::{BTreeSet, HashMap};
-        use std::path::PathBuf;
-        use std::sync::Arc;
-
-        let pricing = PricingCatalog::new(None);
-        let now = Utc::now();
-        let mut turns = Vec::new();
-        for i in 0..7i64 {
-            turns.push(TurnRecord::new(
-                i + 1,
-                Some(now - Duration::seconds((7 - i) * 15)),
-                intern_str_id("claude-sonnet-4"),
-                false,
-                4_000,
-                136_000,
-                0,
-                0,
-                240,
-                0,
-                0,
-                0,
-                0,
-                None,
-                CostBreakdown::default(),
-            ));
-        }
-        let mut counts = TokenCounts::default();
-        for t in &turns {
-            counts.add_call(
-                t.input_tokens(),
-                t.cache_read_tokens(),
-                t.cache_write_tokens(),
-                t.output_tokens(),
-            );
-        }
-        let sess = SessionInfo {
-            conversation_id: "radar-pill-test".to_string(),
-            title: "Secret Project Auth Fix".to_string(),
-            workspace: r"C:\secret\proj".to_string(),
-            source: SourceKind::ClaudeCode,
-            is_archived: false,
-            is_subagent: false,
-            parent_id: None,
-            parent_title: String::new(),
-            turns: Arc::from(turns),
-            tool_pool: Arc::from([]),
-            counts,
-            models: BTreeSet::from(["claude-sonnet-4".to_string()]),
-            first_time: Some((now - Duration::seconds(120)).with_timezone(&chrono::Local)),
-            last_time: Some((now - Duration::seconds(15)).with_timezone(&chrono::Local)),
-            last_file_mtime_utc: Some(now - Duration::seconds(15)),
-            is_running_hint: true,
-            primary_model: intern_str("claude-sonnet-4"),
-            active_duration_secs: 105,
-            compaction_count: 0,
-            thinking_turns: 0,
-        };
-        let health = ActiveSessionHealth::from_session(&sess, &pricing).expect("active health");
-        let snap = ScanSnapshot {
-            data_dir: PathBuf::from("."),
-            data_dirs: Vec::new(),
-            sessions: vec![sess],
-            agg: crate::stats::aggregate_sessions(&[]),
-            active_health: Some(health),
-            statusline: None,
-            statusline_changed: false,
-            quota_providers: Vec::new(),
-            budget: crate::quota::BudgetConfig::default(),
-            budget_changed: false,
-            budget_path: None,
-            session_meta: HashMap::new(),
-            session_meta_changed: false,
-            session_meta_path: None,
-            archived_sessions_count: 0,
-            archive_enabled: false,
-            archive_path: None,
-            model_rate_labels: HashMap::new(),
-            pricing_rows: Vec::new(),
-            pricing_path: None,
-            custom_pricing_count: 0,
-            pricing_changed: false,
-            skipped_empty: 0,
-            skipped_lines: 0,
-            files_cached: 0,
-            files_reparsed: 0,
-            scan_ms: 0.0,
-            warning: None,
-        };
-
-        let mut renderer = PillRenderer::new();
-        renderer.ensure_token_segs_with(
-            1,
-            PILL_ITEMS_DEFAULT,
-            true,
-            false,
-            96,
-            "2026-12-06",
-            &snap,
-            |s| s.len() as f32 * 7.0,
-        );
-        assert!(
-            renderer.cached_segs.iter().any(|s| s.text.starts_with("LOOP -")),
-            "expected compact LOOP radar badge in pill segments, got {:?}",
-            renderer.cached_segs.iter().map(|s| &s.text).collect::<Vec<_>>()
-        );
-        assert_ne!(renderer.cached_health_sev, AlertSeverity::Normal);
-
-        // Privacy mode must redact session title in hover tooltip lines
-        let (sev, priv_lines) = active_health_tooltip_lines(&snap, true).expect("tooltip lines");
-        assert_ne!(sev, AlertSeverity::Normal);
-        assert!(priv_lines.iter().all(|l| !l.contains("Secret Project")));
-
-        let mut tip = PillTooltipRenderer::new();
-        let (tw, th, bgra) = tip
-            .render_to_bgra_for_test(144.0, false, sev, &priv_lines)
-            .expect("tooltip render at 150% DPI");
-        assert!(tw > 260 && th > 80);
-        let mut bright_text_px = 0usize;
-        for px in bgra.as_chunks::<4>().0 {
-            let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
-            assert!(b <= a && g <= a && r <= a, "tooltip premul violated ({r},{g},{b},{a})");
-            if a > 200 && (r > 180 || g > 140) {
-                bright_text_px += 1;
-            }
-        }
-        assert!(bright_text_px > 200, "CJK tooltip must render visible glyph ink, got {bright_text_px}px");
-        assert!(tip.release_surface());
-
-        // Verify tooltip placement across all 5 dock anchors, dual monitor, and 150% DPI:
-        // must never clip outside `work` and must never overlap the pill visible rect!
-        let dual_right_work = RECT {
-            left: 1920,
-            top: 0,
-            right: 3840,
-            bottom: 1032,
-        };
-        let pill_sz = (240, 44);
-        let pill_sh = 12;
-        let tip_sz = (480, 118);
-        let tip_sh = 12;
-        let anchors = [
-            (1920 + 840, 0),            // top-center
-            (1920 + 8, 0),              // top-left
-            (3840 - 248, 0),            // top-right
-            (1920 + 8, 1032 - 44),      // bottom-left
-            (3840 - 248, 1032 - 44),    // bottom-right (and tray-hover zone)
-        ];
-        for (px, py) in anchors {
-            let (tx, ty) = compute_tooltip_pos_in_work_area(
-                dual_right_work,
-                (px, py),
-                pill_sz,
-                pill_sh,
-                tip_sz.0,
-                tip_sz.1,
-                tip_sh,
-                1.5,
-            );
-            let vis_l = tx + tip_sh;
-            let vis_r = tx + tip_sz.0 - tip_sh;
-            let vis_t = ty + tip_sh;
-            let vis_b = ty + tip_sz.1 - tip_sh;
-            assert!(vis_l >= dual_right_work.left && vis_r <= dual_right_work.right, "clipped X at ({px},{py}): [{vis_l},{vis_r}]");
-            assert!(vis_t >= dual_right_work.top && vis_b <= dual_right_work.bottom, "clipped Y at ({px},{py}): [{vis_t},{vis_b}]");
-            let p_top = py + pill_sh;
-            let p_bot = py + pill_sz.1 - pill_sh;
-            assert!(vis_b <= p_top || vis_t >= p_bot, "tooltip overlapped pill vertically at ({px},{py})");
-        }
     }
 }

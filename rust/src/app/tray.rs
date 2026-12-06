@@ -327,7 +327,6 @@ pub(crate) struct TrayAlertSig {
     pub(crate) quota_warn_bits: u64,
     pub(crate) quota_crit_bits: u64,
     pub(crate) statusline_sig: Option<(i64, i64, usize, u64)>,
-    pub(crate) health_sig: u64,
 }
 
 impl AppState {
@@ -372,7 +371,6 @@ impl AppState {
         self.tray_hover_shown = false;
         self.tray_hover_leave_since = None;
         self.pill_hovered = false;
-        self.hide_pill_tooltip();
         if !self.pill_hwnd.0.is_null() {
             unsafe {
                 let _ = KillTimer(self.pill_hwnd, TIMER_TRAY_HOVER);
@@ -505,15 +503,7 @@ impl AppState {
                 }
             }
         }
-        if let Some(hint) = snapshot
-            .active_health
-            .as_ref()
-            .and_then(|h| h.evaluate_live(now_utc).tray_hint())
-        {
-            tip.push_str(" · ");
-            tip.push_str(&hint);
-        }
-        truncate_chars(&tip, 126)
+        tip
     }
 
     pub(crate) fn compute_alert_events(
@@ -647,27 +637,6 @@ impl AppState {
                 )
             })
         };
-        let health_sig = snapshot
-            .active_health
-            .as_ref()
-            .map_or(0u64, |h| {
-                let now_t = Utc::now();
-                let eval = h.evaluate_live(now_t);
-                let mut x = 0xcbf2_9ce4_8422_2325u64;
-                x ^= match eval.severity {
-                    quota::AlertSeverity::Normal => 0,
-                    quota::AlertSeverity::Warn => 1,
-                    quota::AlertSeverity::Critical => 2,
-                };
-                x = x.wrapping_mul(0x0100_0000_01b3);
-                if let Some(hint) = eval.tray_hint() {
-                    for &byte in hint.as_bytes() {
-                        x ^= byte as u64;
-                        x = x.wrapping_mul(0x0100_0000_01b3);
-                    }
-                }
-                x ^ (h.active_ttl_bucket(now_t) as u64)
-            });
         let b = &snapshot.budget;
         TrayAlertSig {
             tray_hover_mode,
@@ -685,7 +654,6 @@ impl AppState {
             quota_warn_bits: b.quota_warn_rem_pct.to_bits(),
             quota_crit_bits: b.quota_crit_rem_pct.to_bits(),
             statusline_sig,
-            health_sig,
         }
     }
 

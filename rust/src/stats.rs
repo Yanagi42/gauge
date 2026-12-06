@@ -15,7 +15,6 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::archive::{ArchivedSession, UsageArchive};
-use crate::health::{select_active_session_health, ActiveSessionHealth};
 use crate::pricing::{CostBreakdown, ModelRate, PricingCatalog, PricingTableRow};
 use crate::quota::{
     BudgetConfig, BudgetStore, ProviderQuotaSnapshot, QuotaFamily, QuotaProvenance,
@@ -1380,7 +1379,6 @@ pub struct ScanSnapshot {
     pub data_dirs: Vec<(SourceKind, PathBuf)>,
     pub sessions: Vec<SessionInfo>,
     pub agg: AggregatedStats,
-    pub active_health: Option<ActiveSessionHealth>,
     pub statusline: Option<StatuslineSnapshot>,
     pub statusline_changed: bool,
     pub quota_providers: Vec<ProviderQuotaSnapshot>,
@@ -1615,7 +1613,6 @@ pub struct IncrementalScanner {
     last_full_sessions: Vec<Arc<SessionInfo>>,
     last_full_summaries: Vec<Option<Arc<SessionSummaryData>>>,
     last_agg: AggregatedStats,
-    last_active_health: Option<ActiveSessionHealth>,
     active_running: Vec<ActiveRunningEntry>,
     last_archived_count: usize,
     last_skipped_empty: usize,
@@ -1693,7 +1690,6 @@ impl IncrementalScanner {
             last_full_sessions: Vec::new(),
             last_full_summaries: Vec::new(),
             last_agg: AggregatedStats::default(),
-            last_active_health: None,
             active_running: Vec::new(),
             last_archived_count: 0,
             last_skipped_empty: 0,
@@ -1773,11 +1769,6 @@ impl IncrementalScanner {
         self
     }
 
-    /// Exposes the scanner's active `PricingCatalog` (read-only) for CLI pricing & health views.
-    pub fn pricing_catalog(&self) -> &PricingCatalog {
-        &self.pricing
-    }
-
     pub fn toggle_session_pin(&mut self, cid: &str) -> Result<bool, String> {
         self.session_meta.toggle_pin(cid)
     }
@@ -1812,7 +1803,6 @@ impl IncrementalScanner {
             self.last_full_sessions.clear();
             self.last_full_summaries.clear();
             self.last_agg = AggregatedStats::default();
-            self.last_active_health = None;
             self.active_running.clear();
             self.has_scanned = false;
             self.has_persisted_archive = false;
@@ -2797,29 +2787,9 @@ impl IncrementalScanner {
             None
         };
 
-        let active_health = if self.summary_only {
-            select_active_session_health(
-                sessions.iter().zip(summaries.iter()).map(|(s, sum)| {
-                    (
-                        s.as_ref(),
-                        sum.as_deref().and_then(|d| d.health_tail.as_deref()),
-                    )
-                }),
-                &self.pricing,
-                scan_now_utc,
-            )
-        } else {
-            select_active_session_health(
-                sessions.iter().map(|s| (s.as_ref(), None)),
-                &self.pricing,
-                scan_now_utc,
-            )
-        };
-
         self.last_full_sessions = sessions;
         self.last_full_summaries = summaries;
         self.last_agg = agg;
-        self.last_active_health = active_health;
         self.active_running = active_running;
         self.last_archived_count = archived_sessions_count;
         self.last_skipped_empty = skipped_empty;
@@ -2917,14 +2887,6 @@ impl IncrementalScanner {
                     Arc::make_mut(s).is_running_hint = false;
                 }
             }
-            if let Some(h) = self.last_active_health.as_mut() {
-                if h.is_running
-                    && h.source.agent_family() == *family
-                    && h.conversation_id == *cid
-                {
-                    h.is_running = false;
-                }
-            }
             if let Some(snap) = current.as_deref_mut() {
                 for s in &mut snap.sessions {
                     if s.is_running_hint
@@ -2932,14 +2894,6 @@ impl IncrementalScanner {
                         && s.conversation_id == *cid
                     {
                         s.is_running_hint = false;
-                    }
-                }
-                if let Some(h) = snap.active_health.as_mut() {
-                    if h.is_running
-                        && h.source.agent_family() == *family
-                        && h.conversation_id == *cid
-                    {
-                        h.is_running = false;
                     }
                 }
             }
@@ -3073,7 +3027,6 @@ impl IncrementalScanner {
             data_dirs: self.sources.clone(),
             sessions: self.last_full_sessions.iter().map(|s| (**s).clone()).collect(),
             agg: self.last_agg.clone(),
-            active_health: self.last_active_health.clone(),
             statusline,
             statusline_changed,
             quota_providers,

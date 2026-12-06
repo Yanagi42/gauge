@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::HCURSOR;
 use crate::d2d::{D2DFactories, Fonts};
 use crate::dashboard::DashboardView;
 use crate::launcher;
-use crate::pill::{PillRenderer, PillTooltipRenderer};
+use crate::pill::PillRenderer;
 use crate::quota;
 use crate::stats::{DateScope, IncrementalScanner, ScanSnapshot};
 use crate::telemetry::{
@@ -64,9 +64,6 @@ pub(crate) struct AppState {
 
     pub(crate) pill_hwnd: HWND,
     pub(crate) pill_renderer: PillRenderer,
-    pub(crate) pill_tip_hwnd: HWND,
-    pub(crate) pill_tip_renderer: PillTooltipRenderer,
-    pub(crate) pill_tip_visible: bool,
     pub(crate) pill_dpi: f32,
     pub(crate) tray_hover_dpi: f32,
     pub(crate) pill_pos: (i32, i32),
@@ -125,7 +122,6 @@ pub(crate) struct AppState {
     pub(crate) last_running_expire_check: Instant,
     pub(crate) last_tray_alert_sig: Option<TrayAlertSig>,
     pub(crate) last_quota_minute: i64,
-    pub(crate) last_health_bucket: i64,
     pub(crate) fullscreen_probe: FullscreenProbe,
     pub(crate) last_topmost_check: Instant,
     pub(crate) tray_hover_last_rect_refresh: Instant,

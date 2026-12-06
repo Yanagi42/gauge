@@ -20,7 +20,7 @@ mod pill;
 mod self_test;
 mod telemetry;
 
-pub use gauge::{archive, health, launcher, pricing, quota, session_meta, stats};
+pub use gauge::{archive, launcher, pricing, quota, session_meta, stats};
 
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -61,7 +61,7 @@ use cli::{
 use commands::WM_APP_FILES_CHANGED;
 use d2d::{theme_for, D2DFactories, Fonts};
 use dashboard::DashboardView;
-use pill::{PillRenderer, PillTooltipRenderer};
+use pill::PillRenderer;
 use self_test::{exercise_all_dashboard_views, run_self_test_dash_child};
 use stats::{DateScope, IncrementalScanner};
 use telemetry::{
@@ -427,9 +427,6 @@ fn run_app(opts: CliOpts) -> Result<()> {
             last_dash_spawn: None,
             pill_hwnd,
             pill_renderer: PillRenderer::new(),
-            pill_tip_hwnd: HWND::default(),
-            pill_tip_renderer: PillTooltipRenderer::new(),
-            pill_tip_visible: false,
             pill_dpi,
             tray_hover_dpi: pill_dpi,
             pill_pos: (0, 0),
@@ -487,7 +484,6 @@ fn run_app(opts: CliOpts) -> Result<()> {
             last_running_expire_check: now_init,
             last_tray_alert_sig: Some(init_sig),
             last_quota_minute: Utc::now().timestamp() / 60,
-            last_health_bucket: 0,
             fullscreen_probe: FullscreenProbe::new(),
             last_topmost_check: now_init,
             tray_hover_last_rect_refresh: now_init,
@@ -798,7 +794,6 @@ fn run_app(opts: CliOpts) -> Result<()> {
         }
 
         with_app(|app| {
-            app.destroy_pill_tooltip();
             app.scanner.flush_archive();
             app.dir_watcher.take();
             app.power_guard.take();
@@ -837,7 +832,6 @@ mod tests {
             data_dirs,
             sessions,
             agg,
-            active_health: None,
             statusline: None,
             statusline_changed: false,
             quota_providers: Vec::new(),

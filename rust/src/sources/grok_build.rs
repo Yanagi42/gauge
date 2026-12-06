@@ -366,13 +366,9 @@ impl GrokBuildAdapter {
                 );
                 if self.summary_only {
                     let mut tz = LocalTzCache::new();
-                    let keep_tail = usage_sig
-                        .mtime_utc()
-                        .is_none_or(|m| (Utc::now() - m).num_seconds() <= crate::health::HEALTH_TAIL_RETAIN_SECS);
-                    fresh.summary_data = Some(Arc::new(SessionSummaryData::from_turns_with_tail(
+                    fresh.summary_data = Some(Arc::new(SessionSummaryData::from_turns(
                         &fresh.turns,
                         &mut tz,
-                        keep_tail,
                     )));
                     fresh.turns = retain_latest_turn_for_summary(&fresh.turns);
                     fresh.tool_pool = Arc::from([]);
