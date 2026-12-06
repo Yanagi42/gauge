@@ -12,7 +12,7 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{json, Value};
 
-use crate::pricing::{fmt_usd_compact, ModelRate, PricingCatalog};
+use crate::pricing::{fmt_usd_compact, normalize_model_key, ModelRate, PricingCatalog};
 use crate::quota::AlertSeverity;
 use crate::stats::{fmt_compact, SessionInfo, SourceKind, TurnRecord};
 
@@ -247,7 +247,7 @@ pub struct ContextLimits {
 /// Automatically scales up `window` when `observed_ctx` exceeds standard 200K/272K tiers (e.g. 1M beta)
 /// so utilization percentages remain physically meaningful.
 pub fn context_limits_for_model(model: &str, observed_ctx: u64) -> ContextLimits {
-    let m = model.trim().to_ascii_lowercase().replace(['.', '_'], "-");
+    let m = normalize_model_key(model);
 
     // Gemini 4 / 3 / 2.5 / 2.0 (1M context; Pro tiers double price above 200K)
     if m.starts_with("gemini-") {
@@ -341,18 +341,23 @@ pub fn context_limits_for_model(model: &str, observed_ctx: u64) -> ContextLimits
         };
     }
 
-    // xAI Grok 4.7 (1.5x pricing cliff above 200K)
+    // xAI Grok family (only Grok 4.7 tiers have a >200K 1.5x/2x pricing cliff in pricing.rs)
     if m.starts_with("grok-") {
         let (window, warn_ctx, crit_ctx) = if observed_ctx > 270_000 {
             (1_000_000, 400_000, 700_000)
         } else {
             (256_000, 175_000, 220_000)
         };
+        let tier_cliff = if m.starts_with("grok-4-7") {
+            Some(200_000)
+        } else {
+            None
+        };
         return ContextLimits {
             window,
             warn_ctx,
             crit_ctx,
-            tier_cliff: Some(200_000),
+            tier_cliff,
         };
     }
 
@@ -423,6 +428,12 @@ pub struct BurnLoopInfo {
 pub enum CompactionStatus {
     Normal,
     ApproachingTierCliff {
+        current_ctx: u64,
+        tier_cliff: u64,
+        pct: f64,
+    },
+    /// Context has crossed the model's long-context pricing cliff (paying higher tier rates on every turn).
+    ExceededTierCliff {
         current_ctx: u64,
         tier_cliff: u64,
         pct: f64,
@@ -570,24 +581,29 @@ fn detect_recent_cache_cliff(
     if samples.len() < 2 {
         return None;
     }
-    // Inspect the latest 2 non-checkpoint turns so an immediate follow-up turn doesn't erase a fresh cliff.
-    let mut non_cp: Vec<HealthTurnSample> = samples
+    // Compaction checkpoints intentionally reset the prompt prefix; never compare across a checkpoint
+    // or a fresh post-`/compact` turn will false-positive as a cache cliff.
+    let post_cp = match samples.iter().rposition(|s| s.is_checkpoint()) {
+        Some(cp_idx) => &samples[cp_idx + 1..],
+        None => samples,
+    };
+    let mut recent: Vec<HealthTurnSample> = post_cp
         .iter()
         .copied()
-        .filter(|s| !s.is_checkpoint() && s.total_input() > 0)
+        .filter(|s| s.total_input() > 0)
         .collect();
-    if non_cp.len() < 2 {
+    if recent.len() < 2 {
         return None;
     }
-    if non_cp.len() > 4 {
-        let cut = non_cp.len() - 4;
-        non_cp.drain(..cut);
+    if recent.len() > 4 {
+        let cut = recent.len() - 4;
+        recent.drain(..cut);
     }
 
-    let check_start = non_cp.len().saturating_sub(2).max(1);
-    for idx in (check_start..non_cp.len()).rev() {
-        let cur = non_cp[idx];
-        let prev = non_cp[idx - 1];
+    let check_start = recent.len().saturating_sub(2).max(1);
+    for idx in (check_start..recent.len()).rev() {
+        let cur = recent[idx];
+        let prev = recent[idx - 1];
         let cur_ctx = cur.total_input();
         if cur_ctx < 40_000 || prev.total_input() < 30_000 {
             continue;
@@ -802,21 +818,39 @@ impl ActiveSessionHealth {
         Self::from_parts(session, &tail, pricing)
     }
 
-    /// Time-quantized 15-second bucket ONLY when this session is inside the active cache-TTL
-    /// countdown/expiry window. Returns `0` otherwise so idle pills trigger zero repaints.
+    /// Time-quantized state bucket for desktop pill & tray cache invalidation.
+    ///
+    /// - Returns `0` once the session has left the 30m active window (`!is_live_active`), ensuring
+    ///   any stale radar badge clears immediately instead of staying frozen on the pill.
+    /// - Returns a 15-second bucket during the active TTL expiry countdown (`ExpiringSoon`).
+    /// - Returns a 60-second bucket during post-expiry idle (`ExpiredIdle`) so hover tooltips
+    ///   refresh minute counts cleanly with zero 15s repaint churn.
+    /// - Returns constant `1` otherwise while active so healthy/running pills trigger zero repaints.
     pub fn active_ttl_bucket(&self, now_utc: DateTime<Utc>) -> i64 {
-        if self.is_running || !self.uses_prompt_cache || self.latest_context < 40_000 {
+        let idle_i64 = self
+            .last_turn_utc
+            .or(self.last_activity_utc)
+            .map(|t| (now_utc - t).num_seconds().max(0));
+        let is_live_active = self.is_running
+            || idle_i64.is_some_and(|s| s <= ACTIVE_HEALTH_WINDOW_SECS);
+        if !is_live_active {
             return 0;
         }
-        let Some(last) = self.last_turn_utc else {
-            return 0;
+        if self.is_running || !self.uses_prompt_cache || self.latest_context < 40_000 {
+            return 1;
+        }
+        let Some(idle) = idle_i64 else {
+            return 1;
         };
-        let idle = (now_utc - last).num_seconds();
         let ttl = self.cache_ttl_secs as i64;
-        if idle >= (ttl - 120).max(0) && idle <= ttl + ACTIVE_HEALTH_WINDOW_SECS {
-            now_utc.timestamp().div_euclid(15)
+        let warn_lead = if self.cache_ttl_secs >= 3_600 { 300 } else { 90 };
+        if idle < ttl && ttl - idle <= warn_lead {
+            // Distinct high range so countdown buckets never collide with `0`, `1`, or minute buckets.
+            1_000_000 + now_utc.timestamp().div_euclid(15)
+        } else if idle >= ttl && idle <= ACTIVE_HEALTH_WINDOW_SECS && self.latest_context >= 60_000 {
+            100 + (idle / 60)
         } else {
-            0
+            1
         }
     }
 
@@ -880,11 +914,12 @@ impl ActiveSessionHealth {
             }
         }
 
-        // Live TTL countdown / post-expiry idle check overrides Healthy (and reflects current idle risk)
+        // Live TTL countdown / post-expiry idle check (never clobbers an already-recorded JustHit cliff)
         if is_live_active
             && !self.is_running
             && self.uses_prompt_cache
             && self.latest_context >= 40_000
+            && !matches!(cache_cliff, CacheCliffStatus::JustHit(_))
         {
             if let Some(idle) = idle_secs {
                 let ttl = self.cache_ttl_secs as u64;
@@ -897,16 +932,16 @@ impl ActiveSessionHealth {
                         cold_reheat_usd,
                     };
                     cache_sev = cache_sev.max(AlertSeverity::Warn);
-                } else if idle >= ttl && idle <= ACTIVE_HEALTH_WINDOW_SECS as u64 && self.latest_context >= 60_000 {
-                    // Only surface ExpiredIdle if we don't already have a more severe JustHit cliff.
-                    if !matches!(cache_cliff, CacheCliffStatus::JustHit(_)) {
-                        cache_cliff = CacheCliffStatus::ExpiredIdle {
-                            ttl_secs: self.cache_ttl_secs,
-                            idle_secs: idle,
-                            cold_reheat_usd,
-                        };
-                        cache_sev = cache_sev.max(AlertSeverity::Warn);
-                    }
+                } else if idle >= ttl
+                    && idle <= ACTIVE_HEALTH_WINDOW_SECS as u64
+                    && self.latest_context >= 60_000
+                {
+                    cache_cliff = CacheCliffStatus::ExpiredIdle {
+                        ttl_secs: self.cache_ttl_secs,
+                        idle_secs: idle,
+                        cold_reheat_usd,
+                    };
+                    cache_sev = cache_sev.max(AlertSeverity::Warn);
                 }
             }
         }
@@ -939,7 +974,15 @@ impl ActiveSessionHealth {
             }
         } else if let Some(cliff) = self.limits.tier_cliff {
             let warn_start = (cliff as f64 * 0.85) as u64;
-            if self.latest_context >= warn_start && self.latest_context <= cliff {
+            if self.latest_context > cliff {
+                comp_sev = AlertSeverity::Warn;
+                let pct = (self.latest_context as f64 / cliff as f64) * 100.0;
+                CompactionStatus::ExceededTierCliff {
+                    current_ctx: self.latest_context,
+                    tier_cliff: cliff,
+                    pct,
+                }
+            } else if self.latest_context >= warn_start {
                 comp_sev = AlertSeverity::Warn;
                 let pct = (self.latest_context as f64 / cliff as f64) * 100.0;
                 CompactionStatus::ApproachingTierCliff {
@@ -1026,23 +1069,41 @@ impl ActiveSessionHealth {
         let fresh_r = self.fresh_rate.unwrap_or(cur_r);
 
         // Conservative stay-put baseline: N warm cache-read turns of context `c` (plus 1 cold penalty if cache expired).
-        let stay_warm_per_turn = (c as f64 / 1_000_000.0) * cur_r.cache_read;
-        let stay_next_usd = stay_warm_per_turn * (n as f64)
-            + if cache_already_cold { cold_reheat_usd } else { 0.0 };
+        // When prompt caching is inactive (or model has zero cache_read pricing), fall back to uncached input pricing.
+        let use_cache_pricing = self.uses_prompt_cache && cur_r.cache_read > 0.0;
+        let cur_read_unit = if use_cache_pricing { cur_r.cache_read } else { cur_r.input };
+        let cmp_read_unit = if use_cache_pricing && cmp_r.cache_read > 0.0 {
+            cmp_r.cache_read
+        } else {
+            cmp_r.input
+        };
+        let fresh_read_unit = if use_cache_pricing && fresh_r.cache_read > 0.0 {
+            fresh_r.cache_read
+        } else {
+            fresh_r.input
+        };
+        let cold_pen = if use_cache_pricing && cache_already_cold {
+            cold_reheat_usd
+        } else {
+            0.0
+        };
+
+        let stay_warm_per_turn = (c as f64 / 1_000_000.0) * cur_read_unit;
+        let stay_next_usd = stay_warm_per_turn * (n as f64) + cold_pen;
 
         // `/compact`: 1 compaction pass (~reading `c` + 2.5K summary output) + 1 warm write of compact_target + (N-1) warm reads.
-        let compact_op_usd = (c as f64 / 1_000_000.0) * cur_r.cache_read
-            + if cache_already_cold { cold_reheat_usd } else { 0.0 }
+        let compact_op_usd = (c as f64 / 1_000_000.0) * cur_read_unit
+            + cold_pen
             + (2_500.0 / 1_000_000.0) * cur_r.output;
         let compact_cold_first = (compact_target as f64 / 1_000_000.0) * cmp_r.input.max(cmp_r.cache_write);
         let compact_warm_rest =
-            (compact_target as f64 / 1_000_000.0) * cmp_r.cache_read * ((n.saturating_sub(1)) as f64);
+            (compact_target as f64 / 1_000_000.0) * cmp_read_unit * ((n.saturating_sub(1)) as f64);
         let compact_next_usd = compact_op_usd + compact_cold_first + compact_warm_rest;
 
         // New Session: 1 fresh cold primer of `fresh_target` + (N-1) warm reads of `fresh_target`.
         let new_cold_first = (fresh_target as f64 / 1_000_000.0) * fresh_r.input.max(fresh_r.cache_write);
         let new_warm_rest =
-            (fresh_target as f64 / 1_000_000.0) * fresh_r.cache_read * ((n.saturating_sub(1)) as f64);
+            (fresh_target as f64 / 1_000_000.0) * fresh_read_unit * ((n.saturating_sub(1)) as f64);
         let new_next_usd = new_cold_first + new_warm_rest;
 
         SavingsEstimate {
@@ -1060,6 +1121,15 @@ impl ActiveSessionHealth {
     }
 }
 
+#[inline]
+fn ttl_window_label(ttl_secs: u32) -> &'static str {
+    if ttl_secs >= 3_600 {
+        "1h"
+    } else {
+        "5m"
+    }
+}
+
 impl HealthAssessment {
     pub fn primary_reason_label_cn(&self) -> &'static str {
         if self.burn_loop.is_some() {
@@ -1070,11 +1140,21 @@ impl HealthAssessment {
         ) {
             "上下文逼近上限"
         } else if matches!(self.cache_cliff, CacheCliffStatus::JustHit(_)) {
-            "5m缓存跌崖"
-        } else if matches!(self.cache_cliff, CacheCliffStatus::ExpiringSoon { .. }) {
-            "5m缓存将过期"
-        } else if matches!(self.cache_cliff, CacheCliffStatus::ExpiredIdle { .. }) {
-            "5m缓存已过期"
+            "缓存跌崖"
+        } else if let CacheCliffStatus::ExpiringSoon { ttl_secs, .. } = self.cache_cliff {
+            if ttl_secs >= 3_600 {
+                "1h缓存将过期"
+            } else {
+                "5m缓存将过期"
+            }
+        } else if let CacheCliffStatus::ExpiredIdle { ttl_secs, .. } = self.cache_cliff {
+            if ttl_secs >= 3_600 {
+                "1h缓存已过期"
+            } else {
+                "5m缓存已过期"
+            }
+        } else if matches!(self.compaction, CompactionStatus::ExceededTierCliff { .. }) {
+            "已越阶梯涨价线"
         } else if matches!(self.compaction, CompactionStatus::ApproachingTierCliff { .. }) {
             "逼近阶梯涨价线"
         } else if matches!(self.compaction, CompactionStatus::NearCompaction { .. }) {
@@ -1134,10 +1214,9 @@ impl HealthAssessment {
             HealthAction::NewSession => {
                 let tag = if self.burn_loop.is_some() {
                     "LOOP"
-                } else if matches!(
-                    self.cache_cliff,
-                    CacheCliffStatus::ExpiredIdle { .. } | CacheCliffStatus::JustHit(_)
-                ) {
+                } else if let CacheCliffStatus::ExpiredIdle { ttl_secs, .. } = self.cache_cliff {
+                    if ttl_secs >= 3_600 { "1h!" } else { "5m!" }
+                } else if matches!(self.cache_cliff, CacheCliffStatus::JustHit(_)) {
                     "5m!"
                 } else {
                     "NEW"
@@ -1219,27 +1298,37 @@ impl HealthAssessment {
             ));
         }
         match self.cache_cliff {
-            CacheCliffStatus::ExpiringSoon { remaining_secs, cold_reheat_usd, .. } => {
+            CacheCliffStatus::ExpiringSoon {
+                ttl_secs,
+                remaining_secs,
+                cold_reheat_usd,
+            } => {
+                let wl = ttl_window_label(ttl_secs);
                 if self.savings.has_price && cold_reheat_usd >= 0.01 {
                     reasons.push(format!(
-                        "5m缓存剩{}s过期(重热约{})",
+                        "{wl}缓存剩{}s过期(重热约{})",
                         remaining_secs,
                         fmt_usd_compact(cold_reheat_usd)
                     ));
                 } else {
-                    reasons.push(format!("5m缓存剩{}s过期", remaining_secs));
+                    reasons.push(format!("{wl}缓存剩{}s过期", remaining_secs));
                 }
             }
-            CacheCliffStatus::ExpiredIdle { idle_secs, cold_reheat_usd, .. } => {
+            CacheCliffStatus::ExpiredIdle {
+                ttl_secs,
+                idle_secs,
+                cold_reheat_usd,
+            } => {
+                let wl = ttl_window_label(ttl_secs);
                 let mins = idle_secs / 60;
                 if self.savings.has_price && cold_reheat_usd >= 0.01 {
                     reasons.push(format!(
-                        "空闲{}m已过缓存窗(下轮重热约{})",
+                        "空闲{}m已过{wl}缓存窗(下轮重热约{})",
                         mins,
                         fmt_usd_compact(cold_reheat_usd)
                     ));
                 } else {
-                    reasons.push(format!("空闲{}m已过5m缓存窗", mins));
+                    reasons.push(format!("空闲{}m已过{wl}缓存窗", mins));
                 }
             }
             CacheCliffStatus::JustHit(ev) => {
@@ -1266,6 +1355,13 @@ impl HealthAssessment {
                 } else {
                     reasons.push(format!("逼近上下文压缩({:.0}%)", pct));
                 }
+            }
+            CompactionStatus::ExceededTierCliff { tier_cliff, pct, .. } => {
+                reasons.push(format!(
+                    "已越过{}阶梯涨价线({:.0}%)",
+                    fmt_compact(tier_cliff),
+                    pct
+                ));
             }
             CompactionStatus::ApproachingTierCliff { tier_cliff, pct, .. } => {
                 reasons.push(format!(
@@ -1366,18 +1462,19 @@ impl HealthAssessment {
             ));
         }
         match self.cache_cliff {
-            CacheCliffStatus::ExpiringSoon { remaining_secs, .. } => {
-                parts.push(format!("5m缓存剩{}s", remaining_secs));
+            CacheCliffStatus::ExpiringSoon { ttl_secs, remaining_secs, .. } => {
+                parts.push(format!("{}缓存剩{}s", ttl_window_label(ttl_secs), remaining_secs));
             }
-            CacheCliffStatus::ExpiredIdle { idle_secs, cold_reheat_usd, .. } => {
+            CacheCliffStatus::ExpiredIdle { ttl_secs, idle_secs, cold_reheat_usd } => {
+                let wl = ttl_window_label(ttl_secs);
                 if self.savings.has_price && cold_reheat_usd >= 0.01 {
                     parts.push(format!(
-                        "缓存已过窗({}m·重热{})",
+                        "{wl}缓存已过窗({}m·重热{})",
                         idle_secs / 60,
                         fmt_usd_compact(cold_reheat_usd)
                     ));
                 } else {
-                    parts.push(format!("缓存已过窗({}m)", idle_secs / 60));
+                    parts.push(format!("{wl}缓存已过窗({}m)", idle_secs / 60));
                 }
             }
             CacheCliffStatus::JustHit(ev) => {
@@ -1388,6 +1485,9 @@ impl HealthAssessment {
         match self.compaction {
             CompactionStatus::NearCompaction { pct, .. } => {
                 parts.push(format!("上下文{:.0}%", pct));
+            }
+            CompactionStatus::ExceededTierCliff { tier_cliff, .. } => {
+                parts.push(format!("已越{}涨价线", fmt_compact(tier_cliff)));
             }
             CompactionStatus::ApproachingTierCliff { tier_cliff, .. } => {
                 parts.push(format!("逼近{}涨价线", fmt_compact(tier_cliff)));
@@ -1434,22 +1534,32 @@ impl HealthAssessment {
             ));
         }
         match self.cache_cliff {
-            CacheCliffStatus::ExpiringSoon { remaining_secs, cold_reheat_usd, .. } => {
+            CacheCliffStatus::ExpiringSoon {
+                ttl_secs,
+                remaining_secs,
+                cold_reheat_usd,
+            } => {
+                let wl = ttl_window_label(ttl_secs);
                 if self.savings.has_price && cold_reheat_usd >= 0.01 {
-                    parts.push(format!("5m缓存剩{}s(重热约{})", remaining_secs, fmt_usd_compact(cold_reheat_usd)));
+                    parts.push(format!("{wl}缓存剩{}s(重热约{})", remaining_secs, fmt_usd_compact(cold_reheat_usd)));
                 } else {
-                    parts.push(format!("5m缓存剩{}s", remaining_secs));
+                    parts.push(format!("{wl}缓存剩{}s", remaining_secs));
                 }
             }
-            CacheCliffStatus::ExpiredIdle { idle_secs, cold_reheat_usd, .. } => {
+            CacheCliffStatus::ExpiredIdle {
+                ttl_secs,
+                idle_secs,
+                cold_reheat_usd,
+            } => {
+                let wl = ttl_window_label(ttl_secs);
                 if self.savings.has_price && cold_reheat_usd >= 0.01 {
                     parts.push(format!(
-                        "已过5m缓存窗({}m·重热约{})",
+                        "已过{wl}缓存窗({}m·重热约{})",
                         idle_secs / 60,
                         fmt_usd_compact(cold_reheat_usd)
                     ));
                 } else {
-                    parts.push(format!("已过5m缓存窗({}m)", idle_secs / 60));
+                    parts.push(format!("已过{wl}缓存窗({}m)", idle_secs / 60));
                 }
             }
             CacheCliffStatus::JustHit(ev) => {
@@ -1479,6 +1589,14 @@ impl HealthAssessment {
                     fmt_compact(limit_ctx),
                     pct,
                     cp
+                ));
+            }
+            CompactionStatus::ExceededTierCliff { current_ctx, tier_cliff, pct } => {
+                parts.push(format!(
+                    "已越过{}阶梯价({} · {:.0}%)",
+                    fmt_compact(tier_cliff),
+                    fmt_compact(current_ctx),
+                    pct
                 ));
             }
             CompactionStatus::ApproachingTierCliff { current_ctx, tier_cliff, pct } => {
@@ -1575,6 +1693,16 @@ impl HealthAssessment {
                 "tier_cliff": tier_cliff,
                 "pct": round_pct(pct),
             }),
+            CompactionStatus::ExceededTierCliff {
+                current_ctx,
+                tier_cliff,
+                pct,
+            } => json!({
+                "status": "exceeded_tier_cliff",
+                "current_ctx": current_ctx,
+                "tier_cliff": tier_cliff,
+                "pct": round_pct(pct),
+            }),
             CompactionStatus::NearCompaction {
                 current_ctx,
                 limit_ctx,
@@ -1629,6 +1757,8 @@ impl HealthAssessment {
     }
 }
 
+type ActiveHealthPriorityKey = (bool, bool, u8, bool, i64);
+
 /// Selects the highest-priority active session to monitor from a slice of `(SessionInfo, Option<HealthTail>)`
 /// pairs, strictly ignoring archived sessions and sessions idle longer than `ACTIVE_HEALTH_WINDOW_SECS`.
 pub fn select_active_session_health<'a, I>(
@@ -1639,7 +1769,7 @@ pub fn select_active_session_health<'a, I>(
 where
     I: IntoIterator<Item = (&'a SessionInfo, Option<&'a HealthTail>)>,
 {
-    let mut best: Option<((bool, bool, u8, bool, i64), ActiveSessionHealth)> = None;
+    let mut best: Option<(ActiveHealthPriorityKey, ActiveSessionHealth)> = None;
 
     for (sess, tail_opt) in candidates {
         if sess.is_archived || sess.counts.calls == 0 {
@@ -1709,6 +1839,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
+    #[allow(clippy::too_many_arguments)]
     fn mk_turn(
         step: i64,
         ts: DateTime<Utc>,
@@ -2027,5 +2158,72 @@ mod tests {
         let picked_sub = select_active_session_health([(&sub, None)], &pricing, now).expect("sub");
         assert_eq!(picked_sub.conversation_id, "sub-1");
         assert!(picked_sub.is_subagent);
+    }
+
+    #[test]
+    fn test_exceeded_tier_cliff_bedrock_norm_post_compact_no_false_cliff_and_bucket_expiry() {
+        let pricing = PricingCatalog::new(None);
+        let now = Utc::now();
+
+        // 1) Crossing the 200K Gemini Pro pricing cliff (e.g. 240K) MUST remain warned (ExceededTierCliff), not vanish!
+        let g_over = vec![mk_turn(
+            1,
+            now - Duration::seconds(10),
+            "gemini-3.1-pro",
+            false,
+            5_000,
+            235_000,
+            0,
+            0,
+            2_500,
+        )];
+        let g_sess = mk_session("gemini-3.1-pro", g_over, false);
+        let g_h = ActiveSessionHealth::from_session(&g_sess, &pricing).expect("g_over health");
+        let g_eval = g_h.evaluate_live(now);
+        assert_eq!(g_eval.severity, AlertSeverity::Warn);
+        assert!(matches!(
+            g_eval.compaction,
+            CompactionStatus::ExceededTierCliff { tier_cliff: 200_000, .. }
+        ));
+        assert_eq!(g_eval.action, HealthAction::Compact);
+        assert!(g_eval.savings.compact_save_usd > 0.30);
+
+        // Bedrock/Vertex prefixed Claude models resolve to Claude 200K limits, and grok-4 has no false tier_cliff.
+        let br_limits = context_limits_for_model("us.anthropic.claude-sonnet-4-20250514-v1:0", 120_000);
+        assert_eq!(br_limits.window, 200_000);
+        assert_eq!(br_limits.warn_ctx, 150_000);
+        assert_eq!(context_limits_for_model("grok-4", 180_000).tier_cliff, None);
+        assert_eq!(context_limits_for_model("grok-4.7-build-fast", 180_000).tier_cliff, Some(200_000));
+
+        // 2) Post-`/compact` turn (0% cache hit on 50K compacted summary) MUST NOT false-positive as CacheCliffStatus::JustHit!
+        let post_compact = vec![
+            mk_turn(1, now - Duration::seconds(90), "claude-sonnet-4", false, 10_000, 190_000, 0, 0, 2_000),
+            mk_turn(2, now - Duration::seconds(40), "(上下文压缩)", true, 1_000, 190_000, 0, 0, 2_200),
+            mk_turn(3, now - Duration::seconds(10), "claude-sonnet-4", false, 50_000, 0, 0, 0, 1_800),
+        ];
+        let pc_sess = mk_session("claude-sonnet-4", post_compact, false);
+        let pc_h = ActiveSessionHealth::from_session(&pc_sess, &pricing).expect("post_compact");
+        assert!(pc_h.recent_cliff.is_none(), "checkpoint must act as cache-cliff barrier");
+        assert_eq!(pc_h.evaluate_live(now).severity, AlertSeverity::Normal);
+
+        // 3) active_ttl_bucket transitions cleanly to 0 after 30m even when prompt cache is unused (clears stale pill badge!)
+        let uncached_turns = vec![mk_turn(
+            1,
+            now - Duration::seconds(10),
+            "claude-sonnet-4",
+            false,
+            165_000,
+            0,
+            0,
+            0,
+            2_000,
+        )];
+        let uc_sess = mk_session("claude-sonnet-4", uncached_turns, false);
+        let uc_h = ActiveSessionHealth::from_session(&uc_sess, &pricing).expect("uncached");
+        assert!(!uc_h.uses_prompt_cache);
+        let uc_eval = uc_h.evaluate_live(now);
+        assert!(uc_eval.savings.compact_save_usd > 1.0, "uncached stay-put must use input rate, not $0");
+        assert_ne!(uc_h.active_ttl_bucket(now), 0);
+        assert_eq!(uc_h.active_ttl_bucket(now + Duration::minutes(35)), 0);
     }
 }

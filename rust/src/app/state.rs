@@ -11,8 +11,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GetCursorPos, IsWindowVisible,
-    KillTimer, RegisterClassExW, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    KillTimer, RegisterClassExW, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::commands::{
@@ -47,7 +48,7 @@ unsafe extern "system" fn pill_tip_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     // SAFETY: Caller (Windows message dispatch) provides valid `hwnd`, `msg`, `wparam`, `lparam`.
-    DefWindowProcW(hwnd, msg, wparam, lparam)
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 impl AppState {
@@ -263,9 +264,7 @@ impl AppState {
             return (0, 0);
         }
         let pill_needs_sys = pill_needs_cpu || pill_needs_ram;
-        let desired_tel_ms: u32 = if dash_visible {
-            1000
-        } else if pill_vis && pill_needs_cpu {
+        let desired_tel_ms: u32 = if dash_visible || (pill_vis && pill_needs_cpu) {
             1000
         } else if pill_vis && pill_needs_ram {
             2000
@@ -597,9 +596,9 @@ impl AppState {
 
         if self.pill_tip_hwnd.0.is_null() {
             // Lazily register & create the click-through layered tooltip HWND only on first alert hover.
-            // SAFETY: All strings are static NUL-terminated UTF-16 literals (`w!(...)`), `DefWindowProcW`
-            // has the exact `WNDPROC` ABI, and `CreateWindowExW` runs on the UI thread with no borrowed
-            // `lpParam`.
+            // SAFETY: All strings are static NUL-terminated UTF-16 literals (`w!(...)`), `pill_tip_wndproc`
+            // has the exact `WNDPROC` (`extern "system"`) ABI, and `CreateWindowExW` runs on the UI thread
+            // with `None` for `lpParam`.
             let created = unsafe {
                 let Ok(hinst) = GetModuleHandleW(None) else {
                     return;
@@ -660,12 +659,39 @@ impl AppState {
             .is_ok()
             && !self.pill_tip_visible
         {
-            // SAFETY: `self.pill_tip_hwnd` is non-null and owned by this UI thread; `SW_SHOWNOACTIVATE`
-            // shows the layered tooltip without stealing foreground focus.
+            // SAFETY: `self.pill_tip_hwnd` is non-null and owned by this UI thread; `SetWindowPos`
+            // with `HWND_TOPMOST | SWP_SHOWWINDOW | SWP_NOACTIVATE` shows the tooltip above the
+            // taskbar and pill without stealing foreground focus.
             unsafe {
-                let _ = ShowWindow(self.pill_tip_hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    self.pill_tip_hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
             }
             self.pill_tip_visible = true;
+        }
+    }
+
+    /// Synchronizes the time-quantized active-session radar bucket and returns `true` if the pill
+    /// and tray tooltip need to refresh (covering 15s TTL countdowns, 60s expired-idle updates,
+    /// and clean 30m active-window expiration even when `TIMER_TELEMETRY == 0`).
+    pub(crate) fn sync_health_bucket_tick(&mut self) -> bool {
+        let hb = self
+            .snapshot
+            .active_health
+            .as_ref()
+            .map_or(0, |h| h.active_ttl_bucket(Utc::now()));
+        if hb != self.last_health_bucket {
+            self.last_health_bucket = hb;
+            self.sync_tray_and_alerts();
+            true
+        } else {
+            false
         }
     }
 
@@ -791,16 +817,8 @@ impl AppState {
             }
         }
 
-        // Refresh active-session 5m cache TTL countdown only during the active TTL window (0 work when idle).
-        if let Some(h) = self.snapshot.active_health.as_ref() {
-            let hb = h.active_ttl_bucket(Utc::now());
-            if hb != self.last_health_bucket {
-                self.last_health_bucket = hb;
-                need_pill_redraw = true;
-                self.sync_tray_and_alerts();
-            }
-        } else if self.last_health_bucket != 0 {
-            self.last_health_bucket = 0;
+        // Refresh active-session radar state transitions (15s TTL countdown, 60s expired-idle, 30m expiry).
+        if self.sync_health_bucket_tick() {
             need_pill_redraw = true;
         }
 
@@ -893,9 +911,16 @@ impl AppState {
             if let Some(view) = &mut self.dash_view {
                 view.mark_data_dirty();
             }
+            self.last_health_bucket = self
+                .snapshot
+                .active_health
+                .as_ref()
+                .map_or(0, |h| h.active_ttl_bucket(Utc::now()));
             self.sync_tray_and_alerts();
             self.redraw_pill();
             self.invalidate_dashboard();
+        } else if self.sync_health_bucket_tick() && self.should_pill_be_visible() {
+            self.redraw_pill();
         }
         self.sync_timers();
     }

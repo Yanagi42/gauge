@@ -778,10 +778,7 @@ impl AntigravityAdapter {
                 for _ in 0..n_parse {
                     handles.push(scope.spawn(|| {
                         let mut local = Vec::new();
-                        loop {
-                            let Some((cid, t_path, _pre_sig)) = pop_task_locked(&queue) else {
-                                break;
-                            };
+                        while let Some((cid, t_path, _pre_sig)) = pop_task_locked(&queue) {
                             let parsed =
                                 open_and_verify_file_under_canon_root(&t_path, canon_root_ref)
                                     .and_then(|(sig, fh)| {
@@ -930,8 +927,7 @@ impl AntigravityAdapter {
                     for _ in 0..n_threads {
                         handles.push(scope.spawn(|| {
                             let mut local = Vec::new();
-                            loop {
-                                let Some(t) = pop_task_locked(&queue) else { break };
+                            while let Some(t) = pop_task_locked(&queue) {
                                 let parsed =
                                     parse_or_tail_transcript(t.fh, t.sig, t.prev, summary_only);
                                 local.push((t.t_path, parsed, t.had_prev));
@@ -3053,10 +3049,16 @@ fn tail_transcript_summary_from_offset(
     if !need_full_reparse && !new_turns.is_empty() {
         if let Some(prev_sum) = state.summary.as_ref() {
             // If an earlier checkpoint had no real model yet and new turns arrive, reparse cleanly.
-            if prev_sum
-                .buckets
-                .iter()
-                .any(|b| is_compaction_model(&b.price_model) || b.price_model.as_ref() == "unknown")
+            // Also, if a cold (>6h) session whose `health_tail` was dropped is resumed now,
+            // do a one-time full summary reparse so the 12-turn ring retains prior context turns.
+            let now_within_tail = sig
+                .mtime_utc()
+                .is_none_or(|m| (Utc::now() - m).num_seconds() <= crate::health::HEALTH_TAIL_RETAIN_SECS);
+            if (prev_sum.health_tail.is_none() && now_within_tail)
+                || prev_sum
+                    .buckets
+                    .iter()
+                    .any(|b| is_compaction_model(&b.price_model) || b.price_model.as_ref() == "unknown")
             {
                 need_full_reparse = true;
             }
@@ -4079,8 +4081,7 @@ pub(crate) fn scan_antigravity_date_metrics(
                 handles.push(scope.spawn(move || {
                     let tok_finder = memmem::Finder::new(b"_tokens");
                     let mut local = Vec::new();
-                    loop {
-                        let Some(t) = pop_task_locked(queue_ref) else { break };
+                    while let Some(t) = pop_task_locked(queue_ref) {
                         let (total_turns, last_ts, counts, today_burn, since_day_burn, window_burn, live) =
                             scan_single_transcript_for_window(
                                 t.fh,
@@ -5399,5 +5400,50 @@ mod tests {
         let pricing = PricingCatalog::new(None);
         let m = scan_antigravity_date_metrics(&[], &pricing, NaiveDate::MAX, None, true, None, None);
         assert_eq!(m.today.calls, 0);
+    }
+
+    #[test]
+    fn test_cold_to_active_resume_recovers_health_tail_in_summary_only() {
+        let base = std::env::temp_dir().join(format!("gauge_agy_cold_resume_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("transcript.jsonl");
+
+        let old_ts = Utc::now() - Duration::hours(8);
+        let l1 = format!(
+            r#"{{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{}","model":"claude-sonnet-4","input_tokens":5000,"cache_read_tokens":115000,"output_tokens":900}}"#,
+            old_ts.format("%Y-%m-%dT%H:%M:%SZ")
+        );
+        fs::write(&path, format!("{l1}\n")).unwrap();
+
+        // Simulate initial cold scan with an old mtime (> 6h ago) so summary_only drops `health_tail` (0 heap).
+        let fh1 = fs::File::open(&path).unwrap();
+        let mut sig1 = crate::sources::stat_regular_file_fast(&path).unwrap();
+        sig1.mtime_secs = old_ts.timestamp().max(0) as u64;
+        let cached1 = parse_or_tail_transcript(fh1, sig1, None, true).expect("cold summary parse");
+        assert!(
+            cached1.summary.as_ref().and_then(|s| s.health_tail.as_ref()).is_none(),
+            "cold >6h session must hold None health_tail"
+        );
+
+        // User resumes the session now and appends turn 2 (falling off cache cliff: 96% -> 4% hit!).
+        let now_ts = Utc::now();
+        let l2 = format!(
+            r#"{{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{}","model":"claude-sonnet-4","input_tokens":116000,"cache_read_tokens":4000,"output_tokens":700}}"#,
+            now_ts.format("%Y-%m-%dT%H:%M:%SZ")
+        );
+        fs::write(&path, format!("{l1}\n{l2}\n")).unwrap();
+
+        let fh2 = fs::File::open(&path).unwrap();
+        let sig2 = crate::sources::stat_regular_file_fast(&path).unwrap();
+        let cached2 = parse_or_tail_transcript(fh2, sig2, Some(cached1), true).expect("resumed parse");
+        let tail = cached2
+            .summary
+            .as_ref()
+            .and_then(|s| s.health_tail.as_deref())
+            .expect("resumed active session must recover health_tail");
+        assert_eq!(tail.len(), 2, "must recover prior turn + newly appended turn");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

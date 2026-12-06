@@ -552,21 +552,17 @@ impl DashboardView {
                 let health_model = snapshot
                     .active_health
                     .as_ref()
-                    .filter(|h| h.conversation_id == eff.conversation_id && sliced_override.is_none())
+                    .filter(|h| {
+                        h.conversation_id == eff.conversation_id
+                            && h.source.agent_family() == eff.source.agent_family()
+                            && sliced_override.is_none()
+                    })
                     .cloned()
                     .or_else(|| {
-                        let cat = PricingCatalog::new(None);
-                        let mut hm = ActiveSessionHealth::from_session(eff, &cat)?;
-                        if let Some(row) = snapshot.pricing_rows.iter().find(|r| {
-                            r.source.is_custom() && r.model.eq_ignore_ascii_case(&hm.model)
-                        }) {
-                            if let Some(custom_rate) = row.rate {
-                                hm.cur_rate = Some(custom_rate);
-                                hm.compact_rate = Some(custom_rate);
-                                hm.fresh_rate = Some(custom_rate);
-                            }
-                        }
-                        Some(hm)
+                        // Load custom pricing overrides BEFORE evaluating cache-cliff/burn-loop USD
+                        // so custom-priced models show accurate wasted & streak USD, not $0.00.
+                        let cat = PricingCatalog::new(snapshot.pricing_path.clone());
+                        ActiveSessionHealth::from_session(eff, &cat)
                     });
                 *self.session_detail_cache.borrow_mut() = Some(SessionDetailCache {
                     key: detail_key,

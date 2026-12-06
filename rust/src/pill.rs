@@ -282,13 +282,15 @@ unsafe fn pick_gdi_mono_family(dc: HDC) -> PCWSTR {
 }
 
 /// Picks the best installed UI sans-serif font (CJK-capable) via pure GDI for hover tooltips.
+/// Prioritizes `Microsoft YaHei UI` first because it natively contains both crisp CJK and Latin
+/// glyphs under raw GDI `ExtTextOutW` without relying on variable-font GDI font-linking fallback.
 ///
 /// # Safety
 /// `dc` must be a valid GDI device context handle owned by the calling thread.
 unsafe fn pick_gdi_ui_family(dc: HDC) -> PCWSTR {
     let candidates: &[(&str, PCWSTR)] = &[
-        ("Segoe UI Variable Text", w!("Segoe UI Variable Text")),
         ("Microsoft YaHei UI", w!("Microsoft YaHei UI")),
+        ("Segoe UI Variable Text", w!("Segoe UI Variable Text")),
         ("Segoe UI", w!("Segoe UI")),
     ];
     let mut face_buf = [0u16; 64];
@@ -318,7 +320,8 @@ unsafe fn pick_gdi_ui_family(dc: HDC) -> PCWSTR {
             let _ = SelectObject(dc, prev);
             let _ = DeleteObject(hf);
             if n > 0 {
-                let actual = String::from_utf16_lossy(&face_buf[..(n as usize).saturating_sub(1)]);
+                let len = (n as usize).min(face_buf.len()).saturating_sub(1);
+                let actual = String::from_utf16_lossy(&face_buf[..len]);
                 if actual.eq_ignore_ascii_case(expected) {
                     return wide;
                 }
@@ -1972,11 +1975,92 @@ fn draw_pill_capsule_cpu(
     }
 }
 
+type TooltipRenderSig = (i32, bool, u8, Vec<String>, (i32, i32));
+
+/// Computes the layered window `(win_x, win_y)` for the hover tooltip anchored above (or below when
+/// top-docked) `pill_pos` / `pill_size_px`, strictly clamped inside the pill's own monitor `work`
+/// area so the tooltip never clips off-screen or jumps to an adjacent monitor.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_tooltip_pos_in_work_area(
+    work: RECT,
+    pill_pos: (i32, i32),
+    pill_size_px: (i32, i32),
+    pill_shadow_px: i32,
+    tip_px_w: i32,
+    tip_px_h: i32,
+    tip_shadow_px: i32,
+    scale: f32,
+) -> (i32, i32) {
+    let margin = (4.0 * scale).round().max(2.0) as i32;
+    let gap_px = (6.0 * scale).round().max(4.0) as i32;
+    let pill_cx = pill_pos.0 + pill_size_px.0 / 2;
+    let pill_vis_top = pill_pos.1 + pill_shadow_px;
+    let pill_vis_bot = pill_pos.1 + pill_size_px.1 - pill_shadow_px;
+    let tip_vis_h = (tip_px_h - tip_shadow_px * 2).max(1);
+
+    let cand_x = pill_cx - tip_px_w / 2;
+    let above_y = pill_vis_top - gap_px - tip_vis_h - tip_shadow_px;
+    let below_y = pill_vis_bot + gap_px - tip_shadow_px;
+    let fits_above = above_y + tip_shadow_px >= work.top + margin;
+    let fits_below = below_y + tip_px_h - tip_shadow_px <= work.bottom - margin;
+    let cand_y = if fits_above {
+        above_y
+    } else if fits_below {
+        below_y
+    } else {
+        // Pick whichever side has more room inside `work`.
+        let space_above = pill_vis_top - work.top;
+        let space_below = work.bottom - pill_vis_bot;
+        if space_above >= space_below {
+            above_y
+        } else {
+            below_y
+        }
+    };
+
+    let min_x = work.left - tip_shadow_px + margin;
+    let max_x = (work.right - tip_px_w + tip_shadow_px - margin).max(min_x);
+    let min_y = work.top - tip_shadow_px + margin;
+    let max_y = (work.bottom - tip_px_h + tip_shadow_px - margin).max(min_y);
+    (cand_x.clamp(min_x, max_x), cand_y.clamp(min_y, max_y))
+}
+
+fn ellipsize_tooltip_line(
+    surf: &CpuPillSurface,
+    text: &str,
+    is_num: bool,
+    dpi: f32,
+    max_dip: f32,
+) -> String {
+    if surf.measure_text_dip(text, is_num, dpi) <= max_dip {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let mut cand: String = chars[..mid].iter().collect();
+        cand.push('…');
+        if surf.measure_text_dip(&cand, is_num, dpi) <= max_dip {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out: String = chars[..lo].iter().collect();
+    out.push('…');
+    out
+}
+
 /// Zero-D2D / zero-idle-RAM floating tooltip renderer for the active-session avalanche guard radar.
 /// Lazily allocates its GDI DIB only while the user hovers an alerted pill, and releases it on hide.
 pub struct PillTooltipRenderer {
     surface: Option<CpuPillSurface>,
-    last_sig: Option<(i32, bool, u8, Vec<String>, (i32, i32))>,
+    last_sig: Option<TooltipRenderSig>,
 }
 
 impl PillTooltipRenderer {
@@ -1993,7 +2077,7 @@ impl PillTooltipRenderer {
     }
 
     /// Renders `lines` to `hwnd` anchored neatly above (or below, if top-docked) `pill_pos` / `pill_size_px`,
-    /// clamped inside the current monitor's work area.
+    /// clamped inside the pill's own monitor work area.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -2018,6 +2102,13 @@ impl PillTooltipRenderer {
             s.ensure_fonts(dpi);
         }
 
+        let pill_cx = pill_pos.0 + pill_size_px.0 / 2;
+        let mon_idx = monitor_index_for_point(pill_cx, pill_pos.1 + pill_size_px.1 / 2)
+            .unwrap_or(monitor_index);
+        let work = get_work_area(mon_idx);
+        let work_w_dip = ((work.right - work.left).max(260) as f32 / scale - 24.0).max(220.0);
+        let max_box_w = 480.0_f32.min(work_w_dip);
+
         let max_line_dip = self
             .surface
             .as_ref()
@@ -2033,7 +2124,7 @@ impl PillTooltipRenderer {
         let pad_x = 12.0_f32;
         let pad_y = 9.0_f32;
         let line_h = 17.0_f32;
-        let box_w = (max_line_dip + pad_x * 2.0 + 6.0).clamp(210.0, 420.0);
+        let box_w = (max_line_dip + pad_x * 2.0 + 8.0).clamp(210.0, max_box_w);
         let box_h = pad_y * 2.0 + (lines.len() as f32) * line_h;
         let dip_w = box_w + SHADOW_PAD * 2.0;
         let dip_h = box_h + SHADOW_PAD * 2.0;
@@ -2041,22 +2132,16 @@ impl PillTooltipRenderer {
         let px_h = (dip_h * scale).round().max(32.0) as i32;
         let sh_px = (SHADOW_PAD * scale).round() as i32;
 
-        let pill_cx = pill_pos.0 + pill_size_px.0 / 2;
-        let pill_vis_top = pill_pos.1 + pill_shadow_px;
-        let pill_vis_bot = pill_pos.1 + pill_size_px.1 - pill_shadow_px;
-        let mon_idx = monitor_index_for_point(pill_cx, pill_pos.1 + pill_size_px.1 / 2)
-            .unwrap_or(monitor_index);
-        let work = get_work_area(mon_idx);
-        let gap_px = (6.0 * scale).round() as i32;
-        let cand_x = pill_cx - px_w / 2;
-        let above_y = pill_vis_top - gap_px - (px_h - sh_px);
-        let below_y = pill_vis_bot + gap_px - sh_px;
-        let cand_y = if above_y + sh_px >= work.top {
-            above_y
-        } else {
-            below_y
-        };
-        let (win_x, win_y) = clamp_pos_to_work_area(cand_x, cand_y, px_w, px_h, sh_px);
+        let (win_x, win_y) = compute_tooltip_pos_in_work_area(
+            work,
+            pill_pos,
+            pill_size_px,
+            pill_shadow_px,
+            px_w,
+            px_h,
+            sh_px,
+            scale,
+        );
 
         let sig = (dpi_i, light_theme, severity_to_u8(severity), lines.to_vec(), (win_x, win_y));
         if self.surface.as_ref().is_some_and(|s| s.size_px() == (px_w, px_h))
@@ -2067,7 +2152,7 @@ impl PillTooltipRenderer {
 
         if let Some(surf) = &mut self.surface {
             surf.resize(px_w, px_h, dpi)?;
-            draw_pill_tooltip_cpu(surf, theme_for(light_theme), dip_w, dip_h, severity, lines);
+            draw_pill_tooltip_cpu(surf, theme_for(light_theme), dip_w, dip_h, dpi, severity, lines);
             surf.present_to_layered(hwnd, win_x, win_y);
             self.last_sig = Some(sig);
         }
@@ -2099,7 +2184,7 @@ impl PillTooltipRenderer {
                     .fold(180.0_f32, f32::max)
             })
             .unwrap_or(280.0);
-        let box_w = (max_line_dip + 30.0).clamp(210.0, 420.0);
+        let box_w = (max_line_dip + 32.0).clamp(210.0, 480.0);
         let box_h = 18.0 + (lines.len() as f32) * 17.0;
         let dip_w = box_w + SHADOW_PAD * 2.0;
         let dip_h = box_h + SHADOW_PAD * 2.0;
@@ -2107,12 +2192,13 @@ impl PillTooltipRenderer {
         let px_h = (dip_h * scale).round().max(32.0) as i32;
         let surf = self.surface.as_mut().expect("tooltip surface");
         surf.resize(px_w, px_h, dpi)?;
-        draw_pill_tooltip_cpu(surf, theme_for(light_theme), dip_w, dip_h, severity, lines);
-        // SAFETY: `surf.bits` points to the DIB section backing buffer of `px_w * px_h` u32 BGRA pixels
-        // allocated by `CreateDIBSection` and kept alive for the lifetime of `surf`.
-        let slice = unsafe {
-            std::slice::from_raw_parts(surf.bits as *const u8, (px_w * px_h * 4) as usize)
-        };
+        draw_pill_tooltip_cpu(surf, theme_for(light_theme), dip_w, dip_h, dpi, severity, lines);
+        let byte_len = (px_w as usize) * (px_h as usize) * 4;
+        // SAFETY: `surf.resize(px_w, px_h, dpi)?` succeeded, so `surf.bits` is non-null, byte-aligned,
+        // points to an initialized `CreateDIBSection` buffer of `px_w * px_h` u32 BGRA pixels (`byte_len`
+        // bytes, well below `isize::MAX`), and `GdiFlush()` completed in `draw_text_2x` with no concurrent
+        // writers during the lifetime of `slice`.
+        let slice = unsafe { std::slice::from_raw_parts(surf.bits as *const u8, byte_len) };
         Ok((px_w, px_h, slice.to_vec()))
     }
 }
@@ -2122,6 +2208,7 @@ fn draw_pill_tooltip_cpu(
     theme: &Theme,
     dip_w: f32,
     dip_h: f32,
+    dpi: f32,
     severity: AlertSeverity,
     lines: &[String],
 ) {
@@ -2170,7 +2257,8 @@ fn draw_pill_tooltip_cpu(
         } else {
             theme.sub
         };
-        surf.draw_text_2x(line, idx > 0, tx, ty, tw, 17.0, col, theme.is_dark);
+        let fitted = ellipsize_tooltip_line(surf, line, idx > 0, dpi, tw);
+        surf.draw_text_2x(&fitted, idx > 0, tx, ty, tw, 17.0, col, theme.is_dark);
         ty += 17.0;
     }
 }
@@ -3019,13 +3107,59 @@ mod tests {
 
         let mut tip = PillTooltipRenderer::new();
         let (tw, th, bgra) = tip
-            .render_to_bgra_for_test(96.0, false, sev, &priv_lines)
-            .expect("tooltip render");
-        assert!(tw > 180 && th > 50);
-        for px in bgra.chunks_exact(4) {
+            .render_to_bgra_for_test(144.0, false, sev, &priv_lines)
+            .expect("tooltip render at 150% DPI");
+        assert!(tw > 260 && th > 80);
+        let mut bright_text_px = 0usize;
+        for px in bgra.as_chunks::<4>().0 {
             let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
             assert!(b <= a && g <= a && r <= a, "tooltip premul violated ({r},{g},{b},{a})");
+            if a > 200 && (r > 180 || g > 140) {
+                bright_text_px += 1;
+            }
         }
+        assert!(bright_text_px > 200, "CJK tooltip must render visible glyph ink, got {bright_text_px}px");
         assert!(tip.release_surface());
+
+        // Verify tooltip placement across all 5 dock anchors, dual monitor, and 150% DPI:
+        // must never clip outside `work` and must never overlap the pill visible rect!
+        let dual_right_work = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1032,
+        };
+        let pill_sz = (240, 44);
+        let pill_sh = 12;
+        let tip_sz = (480, 118);
+        let tip_sh = 12;
+        let anchors = [
+            (1920 + 840, 0),            // top-center
+            (1920 + 8, 0),              // top-left
+            (3840 - 248, 0),            // top-right
+            (1920 + 8, 1032 - 44),      // bottom-left
+            (3840 - 248, 1032 - 44),    // bottom-right (and tray-hover zone)
+        ];
+        for (px, py) in anchors {
+            let (tx, ty) = compute_tooltip_pos_in_work_area(
+                dual_right_work,
+                (px, py),
+                pill_sz,
+                pill_sh,
+                tip_sz.0,
+                tip_sz.1,
+                tip_sh,
+                1.5,
+            );
+            let vis_l = tx + tip_sh;
+            let vis_r = tx + tip_sz.0 - tip_sh;
+            let vis_t = ty + tip_sh;
+            let vis_b = ty + tip_sz.1 - tip_sh;
+            assert!(vis_l >= dual_right_work.left && vis_r <= dual_right_work.right, "clipped X at ({px},{py}): [{vis_l},{vis_r}]");
+            assert!(vis_t >= dual_right_work.top && vis_b <= dual_right_work.bottom, "clipped Y at ({px},{py}): [{vis_t},{vis_b}]");
+            let p_top = py + pill_sh;
+            let p_bot = py + pill_sz.1 - pill_sh;
+            assert!(vis_b <= p_top || vis_t >= p_bot, "tooltip overlapped pill vertically at ({px},{py})");
+        }
     }
 }

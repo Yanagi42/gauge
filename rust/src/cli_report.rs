@@ -17,7 +17,10 @@ use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Timelike, Utc};
 use serde_json::{json, Map, Value};
 
 use crate::archive::UsageArchive;
-use crate::health::{ActiveSessionHealth, CacheCliffStatus, CompactionStatus, HealthAction};
+use crate::health::{
+    select_active_session_health, ActiveSessionHealth, CacheCliffStatus, CompactionStatus,
+    HealthAction,
+};
 use crate::pricing::{
     fmt_cost, fmt_rate_plain, fmt_usd, fmt_usd_compact, PricingCatalog, PricingTableRow,
 };
@@ -29,8 +32,8 @@ use crate::sources::SourceDiscoveryFilter;
 use crate::stats::{
     aggregate_sessions, compute_active_duration_secs, compute_primary_model, fmt_commas,
     fmt_compact, fmt_duration_short, fmt_gap, fmt_num, is_compaction_model, iso_week_key,
-    iso_week_range_label, workspace_short_name, AgentFamily, AggregatedStats, IncrementalScanner,
-    ScanSnapshot, SessionInfo, SourceKind, TokenCounts, TurnRecord,
+    iso_week_range_label, AgentFamily, AggregatedStats, IncrementalScanner, ScanSnapshot,
+    SessionInfo, SourceKind, TokenCounts, TurnRecord,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,9 +298,42 @@ where
             _ => {}
         }
 
+        let is_value_opt = |k: &str| {
+            matches!(
+                k,
+                "--data-dir"
+                    | "--agent"
+                    | "--agents"
+                    | "--view"
+                    | "--format"
+                    | "--sort"
+                    | "--days"
+                    | "--limit"
+                    | "--since"
+                    | "--until"
+                    | "--archive"
+                    | "--statusline-state"
+                    | "--budget"
+                    | "--pricing"
+                    | "--model"
+                    | "--session"
+                    | "--workspace"
+                    | "--budget-daily"
+                    | "--budget-weekly"
+                    | "--warn-pct"
+                    | "--crit-pct"
+            )
+        };
+
         let (opt, val, step) = if let Some((k, v)) = tok.split_once('=') {
+            if !is_value_opt(k) {
+                return Err(format!("Unknown option '{tok}'. Run with --help for usage."));
+            }
             (k, v, 1usize)
         } else {
+            if !is_value_opt(tok) {
+                return Err(format!("Unknown option '{tok}'. Run with --help for usage."));
+            }
             let Some(next) = tokens.get(i + 1) else {
                 return Err(format!("Missing value for option '{tok}'."));
             };
@@ -330,8 +366,8 @@ where
                 let d: i64 = val
                     .parse()
                     .map_err(|_| format!("Invalid --days '{val}', expected a positive integer."))?;
-                if d <= 0 {
-                    return Err("--days must be a positive integer.".to_string());
+                if !(1..=365_000).contains(&d) {
+                    return Err("--days must be a positive integer between 1 and 365000.".to_string());
                 }
                 args.days = Some(d);
             }
@@ -527,7 +563,15 @@ where
         since = Some(today_date);
         until = Some(today_date);
     } else if let Some(days) = args.days {
-        since = today_date.checked_sub_signed(Duration::days(days - 1));
+        let Some(delta) = Duration::try_days(days - 1) else {
+            let _ = writeln!(err, "Error: --days ({days}) is out of supported date range.");
+            return 2;
+        };
+        since = today_date.checked_sub_signed(delta);
+        if since.is_none() {
+            let _ = writeln!(err, "Error: --days ({days}) exceeds representable calendar range.");
+            return 2;
+        }
         if until.is_none() {
             until = Some(today_date);
         }
@@ -612,12 +656,15 @@ where
     .with_archive_filter(discovery_filter.clone())
     .with_archive_read_only(true);
 
-    // For `--compact` without per-session/model/workspace drill-down, `summary_only` avoids
-    // retaining historical turn vectors and keeps peak RSS tiny while still computing active_health!
+    // For `--compact` without per-session/model/workspace/explicit-date drill-down, `summary_only`
+    // avoids retaining historical turn vectors and keeps peak RSS tiny while still computing active_health!
+    let has_explicit_date_filter =
+        args.today || args.days.is_some() || args.since.is_some() || args.until.is_some();
+    let has_entity_filter =
+        args.model.is_some() || args.session.is_some() || args.workspace.is_some();
     let can_summary_only = args.compact
-        && args.model.is_none()
-        && args.session.is_none()
-        && args.workspace.is_none()
+        && !has_entity_filter
+        && !has_explicit_date_filter
         && !args.utc;
     if can_summary_only {
         scanner.set_summary_only(true);
@@ -654,22 +701,52 @@ where
         )
     };
 
+    // Resolve active-session health respecting any CLI filters (and supporting `--view health --session <prefix>`
+    // post-mortem inspection even if the targeted session is older than 30 minutes).
+    let effective_health: Option<(ActiveSessionHealth, bool)> =
+        if !has_entity_filter && !has_explicit_date_filter {
+            snap.active_health.clone().map(|h| (h, true))
+        } else if let Some(h) = select_active_session_health(
+            filtered_sessions.iter().map(|s| (s, None)),
+            scanner.pricing_catalog(),
+            now_utc,
+        ) {
+            Some((h, true))
+        } else if args.view == CliView::Health
+            && args.session.is_some()
+            && filtered_sessions.len() == 1
+        {
+            ActiveSessionHealth::from_session(&filtered_sessions[0], scanner.pricing_catalog())
+                .map(|h| (h, false))
+        } else {
+            None
+        };
+
     let redactor = args.redact.then(|| CliRedactor::new(&filtered_sessions, &agg));
 
     if args.compact {
-        let line = render_compact(&snap, &agg, today_date, now_utc);
+        let line = render_compact(
+            &snap,
+            &agg,
+            effective_health.as_ref().map(|(h, _)| h),
+            today_date,
+            now_utc,
+        );
         let _ = writeln!(out, "{line}");
     } else {
         match args.format {
             CliFormat::Json => {
                 let include_turns = args.session.is_some();
+                let include_pricing = args.view == CliView::Pricing;
                 let js = render_json(
                     &snap,
                     &filtered_sessions,
                     &agg,
+                    effective_health.as_ref(),
                     args.sort,
                     &tz_label,
                     include_turns,
+                    include_pricing,
                     redactor.as_ref(),
                     now_utc,
                 );
@@ -680,6 +757,7 @@ where
                     &snap,
                     &filtered_sessions,
                     &agg,
+                    effective_health.as_ref(),
                     args.view,
                     args.sort,
                     args.utc,
@@ -693,6 +771,7 @@ where
                     &snap,
                     &filtered_sessions,
                     &agg,
+                    effective_health.as_ref(),
                     &args,
                     &tz_label,
                     since,
@@ -722,8 +801,36 @@ where
         let weekly_lim = args.budget_weekly.unwrap_or(bcfg.weekly_usd);
         let warn_p = args.warn_pct.unwrap_or(bcfg.warn_pct);
         let crit_p = args.crit_pct.unwrap_or(bcfg.critical_pct);
+        // Evaluate daily & weekly budgets against date-untruncated spend (while still honoring
+        // agent/model/session/workspace/UTC filters) so `--today --budget-weekly ... --check-budget`
+        // accurately counts Mon..today instead of silently truncating earlier days of the ISO week!
+        let budget_agg_owned: Option<AggregatedStats> = if !can_summary_only && (since.is_some() || until.is_some()) {
+            if !has_entity_filter && !args.utc {
+                None // can borrow `snap.agg` directly with zero extra work
+            } else {
+                let (_, ba) = filter_and_aggregate(
+                    &snap.sessions,
+                    None,
+                    None,
+                    args.utc,
+                    args.model.as_deref(),
+                    args.session.as_deref(),
+                    args.workspace.as_deref(),
+                );
+                Some(ba)
+            }
+        } else {
+            None
+        };
+        let budget_agg: &AggregatedStats = if let Some(ref ba) = budget_agg_owned {
+            ba
+        } else if !can_summary_only && (since.is_some() || until.is_some()) && !has_entity_filter && !args.utc {
+            &snap.agg
+        } else {
+            &agg
+        };
         let (code, notes) =
-            evaluate_budget_exit_code(&agg, today_date, daily_lim, weekly_lim, warn_p, crit_p);
+            evaluate_budget_exit_code(budget_agg, today_date, daily_lim, weekly_lim, warn_p, crit_p);
         for n in notes {
             let _ = writeln!(err, "Budget: {n}");
         }
@@ -1034,6 +1141,7 @@ impl CliRedactor {
         let mut ws_order: Vec<(&String, u64)> = agg
             .by_workspace
             .iter()
+            .filter(|(k, _)| !k.is_empty() && k.as_str() != "(unknown)" && k.as_str() != "(未知工作区)")
             .map(|(k, (_, c))| (k, c.total_tokens()))
             .collect();
         ws_order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
@@ -1052,7 +1160,11 @@ impl CliRedactor {
                 format!("Session #{n}")
             };
             session_titles.insert(s.conversation_id.clone(), lbl);
-            if !s.workspace.is_empty() && !workspaces.contains_key(&s.workspace) {
+            if !s.workspace.is_empty()
+                && s.workspace != "(unknown)"
+                && s.workspace != "(未知工作区)"
+                && !workspaces.contains_key(&s.workspace)
+            {
                 let wi = workspaces.len();
                 workspaces.insert(s.workspace.clone(), format!("Project {}", alpha_label(wi)));
             }
@@ -1253,7 +1365,7 @@ fn sort_grouped_sessions(rows: &mut [GroupedSession<'_>], sort_by: CliSort) {
     });
 }
 
-fn sort_sessions_refs<'a>(sessions: &'a [SessionInfo], sort_by: CliSort) -> Vec<&'a SessionInfo> {
+fn sort_sessions_refs(sessions: &[SessionInfo], sort_by: CliSort) -> Vec<&SessionInfo> {
     let mut v: Vec<&SessionInfo> = sessions.iter().collect();
     v.sort_by(|a, b| match sort_by {
         CliSort::Cost => b
@@ -1288,6 +1400,7 @@ fn sort_sessions_refs<'a>(sessions: &'a [SessionInfo], sort_by: CliSort) -> Vec<
 pub fn render_compact(
     snap: &ScanSnapshot,
     agg: &AggregatedStats,
+    active_health: Option<&ActiveSessionHealth>,
     today_date: NaiveDate,
     now_utc: DateTime<Utc>,
 ) -> String {
@@ -1319,11 +1432,7 @@ pub fn render_compact(
             parts.push(format!("quota={}:{}{:.0}%", b.id, tilde, rp));
         }
     }
-    if let Some(hint) = snap
-        .active_health
-        .as_ref()
-        .and_then(|h| h.evaluate_live(now_utc).compact_cli_hint())
-    {
+    if let Some(hint) = active_health.and_then(|h| h.evaluate_live(now_utc).compact_cli_hint()) {
         parts.push(hint);
     }
     parts.join(" · ")
@@ -1494,11 +1603,16 @@ fn fmt_dt_sec(dt: Option<DateTime<Utc>>, use_utc: bool) -> String {
 
 fn format_health_section(
     health: &ActiveSessionHealth,
+    live_mode: bool,
     redactor: Option<&CliRedactor>,
     color: bool,
     now_utc: DateTime<Utc>,
 ) -> Vec<String> {
-    let eval = health.evaluate_live(now_utc);
+    let eval = if live_mode {
+        health.evaluate_live(now_utc)
+    } else {
+        health.evaluate_for_inspection(now_utc)
+    };
     let mut out = Vec::new();
     let sev_tag = match eval.severity {
         AlertSeverity::Critical => style("CRITICAL", "1;31", color),
@@ -1623,6 +1737,18 @@ fn format_health_section(
                 pct
             ));
         }
+        CompactionStatus::ExceededTierCliff {
+            current_ctx,
+            tier_cliff,
+            pct,
+        } => {
+            out.push(format!(
+                "  Pricing Tier     : EXCEEDED {} cliff ({} / {:.0}% — paying higher long-context tier)",
+                fmt_compact(tier_cliff),
+                fmt_compact(current_ctx),
+                pct
+            ));
+        }
         CompactionStatus::NearCompaction {
             current_ctx,
             limit_ctx,
@@ -1671,6 +1797,7 @@ fn render_text(
     snap: &ScanSnapshot,
     sessions: &[SessionInfo],
     agg: &AggregatedStats,
+    effective_health: Option<&(ActiveSessionHealth, bool)>,
     args: &CliReportArgs,
     tz_label: &str,
     since: Option<NaiveDate>,
@@ -1740,6 +1867,13 @@ fn render_text(
             scope_parts.push(format!("Session={s}*"));
         }
     }
+    if let Some(ref w) = args.workspace {
+        if args.redact {
+            scope_parts.push("Workspace=<redacted>".to_string());
+        } else {
+            scope_parts.push(format!("Workspace~={w}"));
+        }
+    }
     if snap.archived_sessions_count > 0 {
         scope_parts.push(format!("Archived={}", snap.archived_sessions_count));
     }
@@ -1748,10 +1882,14 @@ fn render_text(
 
     if args.view == CliView::Health {
         out.push(style("Active Session Avalanche Guard Radar", "1;33", color));
-        if let Some(ref h) = snap.active_health {
-            let eval = h.evaluate_live(now_utc);
-            if eval.is_live_active {
-                out.extend(format_health_section(h, redactor, color, now_utc));
+        if let Some((h, live_mode)) = effective_health {
+            let eval = if *live_mode {
+                h.evaluate_live(now_utc)
+            } else {
+                h.evaluate_for_inspection(now_utc)
+            };
+            if eval.is_live_active || !*live_mode {
+                out.extend(format_health_section(h, *live_mode, redactor, color, now_utc));
             } else {
                 out.push("  No live active session detected in the last 30 minutes.".to_string());
             }
@@ -1834,14 +1972,14 @@ fn render_text(
     }
 
     // Active Session Guard block when an active session is alerted (or in `--view all`)
-    if let Some(ref h) = snap.active_health {
+    if let Some((h, true)) = effective_health {
         let eval = h.evaluate_live(now_utc);
         if eval.is_live_active
             && (eval.severity != AlertSeverity::Normal || args.view == CliView::All)
         {
             out.push(String::new());
             out.push(style("Active Session Guard", "1;33", color));
-            out.extend(format_health_section(h, redactor, color, now_utc));
+            out.extend(format_health_section(h, true, redactor, color, now_utc));
         }
     }
 
@@ -2045,7 +2183,7 @@ fn render_text(
             .iter()
             .filter(|(k, _)| !is_compaction_model(k))
             .collect();
-        primary.sort_by(|a, b| b.1.total_tokens().cmp(&a.1.total_tokens()));
+        primary.sort_by_key(|a| std::cmp::Reverse(a.1.total_tokens()));
         let mut rows: Vec<Vec<String>> = primary
             .into_iter()
             .map(|(k, v)| format_counts_row(k.clone(), v, human, include_cw))
@@ -2132,33 +2270,44 @@ fn render_text(
             .iter()
             .map(|(k, (cnt, c))| (k, *cnt, c))
             .collect();
-        items.sort_by(|a, b| b.2.total_tokens().cmp(&a.2.total_tokens()));
+        items.sort_by_key(|a| std::cmp::Reverse(a.2.total_tokens()));
+        let mut wh = vec!["Workspace", "Sessions", "Calls", "Input(new)", "CacheRead"];
+        let mut wa = vec![false, true, true, true, true];
+        let mut wmw = vec![Some(44), None, None, None, None];
+        if include_cw {
+            wh.push("CacheWrite");
+            wa.push(true);
+            wmw.push(None);
+        }
+        wh.extend(["Output", "Total", "Cost($)", "Hit%"]);
+        wa.extend([true, true, true, true]);
+        wmw.extend([None, None, None, None]);
         let rows: Vec<Vec<String>> = items
             .into_iter()
             .map(|(ws, cnt, c)| {
                 let ws_disp = redactor
                     .map(|r| r.workspace(ws))
                     .unwrap_or_else(|| ws.clone());
-                vec![
+                let mut r = vec![
                     ws_disp,
                     cnt.to_string(),
                     c.calls.to_string(),
                     fmt_num(c.input_tokens, human),
                     fmt_num(c.cache_read_tokens, human),
+                ];
+                if include_cw {
+                    r.push(fmt_num(c.cache_write_tokens, human));
+                }
+                r.extend([
                     fmt_num(c.output_tokens, human),
                     fmt_num(c.total_tokens(), human),
                     fmt_cost(&c.cost, c.calls, human),
                     format!("{:.1}%", c.cache_hit_rate()),
-                ]
+                ]);
+                r
             })
             .collect();
-        let mw = [Some(44), None, None, None, None, None, None, None, None];
-        out.push(render_table(
-            &["Workspace", "Sessions", "Calls", "Input(new)", "CacheRead", "Output", "Total", "Cost($)", "Hit%"],
-            &rows,
-            &[false, true, true, true, true, true, true, true, true],
-            Some(&mw),
-        ));
+        out.push(render_table(&wh, &rows, &wa, Some(&wmw)));
     }
 
     if show_sessions {
@@ -2182,19 +2331,25 @@ fn render_text(
             .iter()
             .any(|s| s.source.agent_family() != AgentFamily::Antigravity);
 
-        let (sh, sa, smw): (Vec<&str>, Vec<bool>, Vec<Option<usize>>) = if has_non_agy {
-            (
-                vec!["ID", "Src", "Last Active", "Calls", "Model", "Hit%", "Input(new)", "CacheRead", "Output", "Total", "Cost($)", "PeakCtx", "Title"],
-                vec![false, false, false, true, false, true, true, true, true, true, true, true, false],
-                vec![Some(8), Some(6), Some(16), None, None, None, None, None, None, None, None, None, Some(42)],
-            )
-        } else {
-            (
-                vec!["ID", "Last Active", "Calls", "Model", "Hit%", "Input(new)", "CacheRead", "Output", "Total", "Cost($)", "PeakCtx", "Title"],
-                vec![false, false, true, false, true, true, true, true, true, true, true, false],
-                vec![Some(8), Some(16), None, None, None, None, None, None, None, None, None, Some(42)],
-            )
-        };
+        let mut sh = vec!["ID"];
+        let mut sa = vec![false];
+        let mut smw = vec![Some(8)];
+        if has_non_agy {
+            sh.push("Src");
+            sa.push(false);
+            smw.push(Some(6));
+        }
+        sh.extend(["Last Active", "Calls", "Model", "Hit%", "Input(new)", "CacheRead"]);
+        sa.extend([false, true, false, true, true, true]);
+        smw.extend([Some(16), None, None, None, None, None]);
+        if include_cw {
+            sh.push("CacheWrite");
+            sa.push(true);
+            smw.push(None);
+        }
+        sh.extend(["Output", "Total", "Cost($)", "PeakCtx", "Title"]);
+        sa.extend([true, true, true, true, false]);
+        smw.extend([None, None, None, None, Some(42)]);
 
         let mut srows = Vec::with_capacity(take_n);
         for g in grouped.into_iter().take(take_n) {
@@ -2235,6 +2390,11 @@ fn render_text(
                 format!("{:.1}%", g.counts.cache_hit_rate()),
                 fmt_num(g.counts.input_tokens, human),
                 fmt_num(g.counts.cache_read_tokens, human),
+            ]);
+            if include_cw {
+                row.push(fmt_num(g.counts.cache_write_tokens, human));
+            }
+            row.extend([
                 fmt_num(g.counts.output_tokens, human),
                 fmt_num(g.counts.total_tokens(), human),
                 fmt_cost(&g.counts.cost, g.counts.calls, human),
@@ -2364,9 +2524,11 @@ fn render_json(
     snap: &ScanSnapshot,
     sessions: &[SessionInfo],
     agg: &AggregatedStats,
+    effective_health: Option<&(ActiveSessionHealth, bool)>,
     sort_by: CliSort,
     tz_label: &str,
     include_turns: bool,
+    include_pricing: bool,
     redactor: Option<&CliRedactor>,
     now_utc: DateTime<Utc>,
 ) -> String {
@@ -2511,9 +2673,13 @@ fn render_json(
         .map(|(h, c)| (format!("{h:02}"), counts_to_json(c)))
         .collect();
 
-    let active_health_json = snap.active_health.as_ref().and_then(|h| {
-        let eval = h.evaluate_live(now_utc);
-        if !eval.is_live_active {
+    let active_health_json = effective_health.and_then(|(h, live_mode)| {
+        let eval = if *live_mode {
+            h.evaluate_live(now_utc)
+        } else {
+            h.evaluate_for_inspection(now_utc)
+        };
+        if *live_mode && !eval.is_live_active {
             return None;
         }
         let cid = redactor
@@ -2559,7 +2725,7 @@ fn render_json(
             .collect()
     };
 
-    let payload = json!({
+    let mut payload_obj = match json!({
         "data_dir": data_dir_disp,
         "data_dirs": data_dirs_disp,
         "timezone": tz_label,
@@ -2583,7 +2749,31 @@ fn render_json(
         "by_workspace": Value::Object(by_ws),
         "sessions": Value::Array(sessions_json),
         "warnings": warnings,
-    });
+    }) {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    if include_pricing {
+        let pricing_v: Vec<Value> = snap
+            .pricing_rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "model": r.model,
+                    "source": r.source.label_cn(),
+                    "matched_rule": r.matched_rule,
+                    "is_reference": r.is_reference,
+                    "input_per_1m": r.rate.map(|rt| rt.input),
+                    "cache_read_per_1m": r.rate.map(|rt| rt.cache_read),
+                    "cache_write_per_1m": r.rate.map(|rt| rt.cache_write),
+                    "output_per_1m": r.rate.map(|rt| rt.output),
+                    "note": r.note,
+                })
+            })
+            .collect();
+        payload_obj.insert("pricing".into(), Value::Array(pricing_v));
+    }
+    let payload = Value::Object(payload_obj);
     serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
 }
 
@@ -2632,6 +2822,7 @@ fn render_csv(
     snap: &ScanSnapshot,
     sessions: &[SessionInfo],
     agg: &AggregatedStats,
+    effective_health: Option<&(ActiveSessionHealth, bool)>,
     view: CliView,
     sort_by: CliSort,
     use_utc: bool,
@@ -2654,9 +2845,13 @@ fn render_csv(
                 "new_session_save_tokens",
                 "new_session_save_usd",
             ]));
-            if let Some(ref h) = snap.active_health {
-                let eval = h.evaluate_live(now_utc);
-                if eval.is_live_active {
+            if let Some((h, live_mode)) = effective_health {
+                let eval = if *live_mode {
+                    h.evaluate_live(now_utc)
+                } else {
+                    h.evaluate_for_inspection(now_utc)
+                };
+                if eval.is_live_active || !*live_mode {
                     let cid = redactor
                         .map(|r| r.session_id(&h.conversation_id))
                         .unwrap_or_else(|| h.conversation_id.clone());
@@ -2681,6 +2876,52 @@ fn render_csv(
                 }
             }
         }
+        CliView::Tools => {
+            lines.push(csv_row(["tool", "calls", "share_pct"]));
+            let mut items: Vec<(&String, u64)> = agg.by_tool.iter().map(|(k, &v)| (k, v)).collect();
+            items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            let tot_tc: u64 = items.iter().map(|(_, v)| *v).sum::<u64>().max(1);
+            for (name, cnt) in items {
+                lines.push(csv_row([
+                    name.as_str(),
+                    &cnt.to_string(),
+                    &format!("{:.2}", (cnt as f64 / tot_tc as f64) * 100.0),
+                ]));
+            }
+        }
+        CliView::Pricing => {
+            lines.push(csv_row([
+                "model",
+                "source",
+                "matched_rule",
+                "input_per_1m",
+                "cache_read_per_1m",
+                "cache_write_per_1m",
+                "output_per_1m",
+                "note",
+            ]));
+            for r in &snap.pricing_rows {
+                let (inp, cr, cw, out_p) = match r.rate {
+                    Some(rt) => (
+                        fmt_rate_plain(rt.input),
+                        fmt_rate_plain(rt.cache_read),
+                        fmt_rate_plain(rt.cache_write),
+                        fmt_rate_plain(rt.output),
+                    ),
+                    None => (String::new(), String::new(), String::new(), String::new()),
+                };
+                lines.push(csv_row([
+                    r.model.as_str(),
+                    r.source.label_cn(),
+                    r.matched_rule.as_str(),
+                    inp.as_str(),
+                    cr.as_str(),
+                    cw.as_str(),
+                    out_p.as_str(),
+                    r.note.as_str(),
+                ]));
+            }
+        }
         CliView::Model => {
             lines.push(csv_row([
                 "model",
@@ -2698,7 +2939,7 @@ fn render_csv(
                 "cache_saved_usd",
             ]));
             let mut items: Vec<(&String, &TokenCounts)> = agg.by_model.iter().collect();
-            items.sort_by(|a, b| b.1.total_tokens().cmp(&a.1.total_tokens()));
+            items.sort_by_key(|a| std::cmp::Reverse(a.1.total_tokens()));
             for (k, c) in items {
                 lines.push(csv_row(csv_counts_cells(k, c)));
             }
@@ -2807,11 +3048,11 @@ fn render_csv(
                 .iter()
                 .map(|(ws, (cnt, c))| (ws, *cnt, c))
                 .collect();
-            items.sort_by(|a, b| b.2.total_tokens().cmp(&a.2.total_tokens()));
+            items.sort_by_key(|a| std::cmp::Reverse(a.2.total_tokens()));
             for (ws, cnt, c) in items {
                 let ws_cell = redactor
                     .map(|r| r.workspace(ws))
-                    .unwrap_or_else(|| workspace_short_name(ws));
+                    .unwrap_or_else(|| ws.clone());
                 let mut row = vec![ws_cell, cnt.to_string()];
                 row.extend(csv_counts_cells("", c).into_iter().skip(1));
                 lines.push(csv_row(row));
@@ -2962,9 +3203,13 @@ mod tests {
         assert_eq!(a.agents, vec!["agy,claude"]);
 
         assert!(parse_cli_report_args(["--days", "0"]).is_err());
+        assert!(parse_cli_report_args(["--days", "999999999999999"]).is_err());
         assert!(parse_cli_report_args(["--since", "2026-12-10", "--until", "2026-12-01"]).is_err());
         assert!(parse_cli_report_args(["--view", "bogus"]).is_err());
-        assert!(parse_cli_report_args(["--unknown-flag"]).is_err());
+        let unk = parse_cli_report_args(["--unknown-flag"]).expect_err("unknown bare flag");
+        assert!(unk.contains("Unknown option '--unknown-flag'"), "got: {unk}");
+        let miss = parse_cli_report_args(["--view"]).expect_err("missing value");
+        assert!(miss.contains("Missing value for option '--view'"), "got: {miss}");
     }
 
     #[test]
@@ -3101,6 +3346,113 @@ mod tests {
         assert_eq!(fs::read_to_string(&legacy_arch).unwrap(), legacy_json);
         assert!(!arch_dir.join("archive").exists(), "CLI must NEVER create shard directory");
         assert!(!arch_dir.join("archive.json.bak").exists(), "CLI must NEVER migrate legacy archive");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cli_edge_cases_days_bounds_filtered_health_tools_pricing_csv_and_untruncated_budget() {
+        let dir = create_temp_agy_fixture(true);
+        let dir_s = dir.to_string_lossy().into_owned();
+
+        // 1) Huge --days must return clean exit code 2 (never panic in chrono::Duration::days)
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_cli_with_args(
+            ["--data-dir", &dir_s, "--days", "999999999999999", "--no-archive"],
+            false,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 2);
+        assert!(String::from_utf8_lossy(&err).contains("--days"));
+
+        // 2) --view tools --format csv and --view pricing --format csv/json produce dedicated schemas
+        out.clear();
+        err.clear();
+        assert_eq!(
+            run_cli_with_args(
+                ["--data-dir", &dir_s, "--view", "tools", "--format", "csv"],
+                false,
+                &mut out,
+                &mut err,
+            ),
+            0
+        );
+        assert!(
+            String::from_utf8_lossy(&out).starts_with("tool,calls,share_pct"),
+            "got: {}",
+            String::from_utf8_lossy(&out)
+        );
+
+        out.clear();
+        err.clear();
+        assert_eq!(
+            run_cli_with_args(
+                ["--data-dir", &dir_s, "--view", "pricing", "--format", "csv"],
+                false,
+                &mut out,
+                &mut err,
+            ),
+            0
+        );
+        let p_csv = String::from_utf8_lossy(&out);
+        assert!(p_csv.starts_with("model,source,matched_rule,input_per_1m"), "got: {p_csv}");
+        assert!(p_csv.contains("claude-sonnet-4"));
+
+        out.clear();
+        err.clear();
+        assert_eq!(
+            run_cli_with_args(
+                ["--data-dir", &dir_s, "--view", "pricing", "--format", "json"],
+                false,
+                &mut out,
+                &mut err,
+            ),
+            0
+        );
+        let p_json: Value = serde_json::from_slice(&out).expect("pricing json");
+        assert!(p_json["pricing"].as_array().is_some_and(|a| !a.is_empty()));
+
+        // 3) --view health respects --workspace / --model filters (does not leak unrelated active sessions)
+        out.clear();
+        err.clear();
+        assert_eq!(
+            run_cli_with_args(
+                ["--data-dir", &dir_s, "--view", "health", "--workspace", "__no_such_ws__", "--no-color"],
+                false,
+                &mut out,
+                &mut err,
+            ),
+            0
+        );
+        let h_filt = String::from_utf8_lossy(&out);
+        assert!(h_filt.contains("Workspace~=__no_such_ws__"), "got: {h_filt}");
+        assert!(h_filt.contains("No live active session"), "got: {h_filt}");
+
+        // 4) --check-budget evaluates real today/week spend even when display date range is sliced elsewhere
+        out.clear();
+        err.clear();
+        let b_code = run_cli_with_args(
+            [
+                "--data-dir",
+                &dir_s,
+                "--since",
+                "2020-01-01",
+                "--until",
+                "2020-01-02",
+                "--budget-daily",
+                "0.10",
+                "--check-budget",
+            ],
+            false,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(
+            b_code, 20,
+            "date-filtered display must not mask today's budget breach; stderr={}",
+            String::from_utf8_lossy(&err)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

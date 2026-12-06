@@ -233,7 +233,7 @@ impl DashboardView {
                 n: bars.len(),
             });
         }
-        for (rect, maybe_day) in tl_slots.into_iter().zip(bar_days.into_iter()) {
+        for (rect, maybe_day) in tl_slots.into_iter().zip(bar_days) {
             if let Some(day) = maybe_day {
                 self.hit_boxes.push(HitBox {
                     rect,
@@ -1286,7 +1286,7 @@ impl DashboardView {
                     .then_with(|| b.2.total_tokens().cmp(&a.2.total_tokens()))
             });
         } else {
-            refs.sort_by(|a, b| b.2.total_tokens().cmp(&a.2.total_tokens()));
+            refs.sort_by_key(|a| std::cmp::Reverse(a.2.total_tokens()));
         }
         if refs.is_empty() {
             draw_text(rt, "当前范围暂无项目数据", &fonts.ui_small, bounds, theme.muted);

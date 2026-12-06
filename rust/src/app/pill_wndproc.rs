@@ -520,6 +520,7 @@ pub(crate) unsafe extern "system" fn pill_wndproc(hwnd: HWND, msg: u32, wparam: 
         }
         WM_DESTROY => {
             with_app(|app| {
+                app.destroy_pill_tooltip();
                 app.scanner.flush_archive();
                 app.dir_watcher.take();
                 app.power_guard.take();

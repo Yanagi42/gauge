@@ -194,10 +194,12 @@ try {
             Unblock-File -Path $dst -ErrorAction SilentlyContinue
         }
     }
-    foreach ($legacy in $LegacyCleanupFiles) {
-        $lp = Join-Path $InstallDir $legacy
-        if (Test-Path $lp) {
-            Remove-Item -Path $lp -Force -ErrorAction SilentlyContinue
+    if (Test-Path (Join-Path $InstallDir 'gauge-cli.exe')) {
+        foreach ($legacy in $LegacyCleanupFiles) {
+            $lp = Join-Path $InstallDir $legacy
+            if (Test-Path $lp) {
+                Remove-Item -Path $lp -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 

@@ -283,7 +283,7 @@ pub(crate) fn print_cli_help() {
         "Gauge v{} - Windows 本地多 Agent Token / 费用 / 配额 / 系统负载仪表盘\n\
 \n\
 用法:\n\
-  gauge.exe [选项]
+  gauge.exe [选项]\n\
   gauge.exe cli [CLI选项]    或直接运行 gauge-cli.exe（推荐，原生控制台同步退出码）\n\
 \n\
 常用选项:\n\
