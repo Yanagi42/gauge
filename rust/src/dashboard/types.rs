@@ -3,6 +3,7 @@
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 use crate::d2d::{hit_rect, HeatmapGridGeom};
+use crate::health::ActiveSessionHealth;
 use crate::quota::StatuslineStyle;
 use crate::stats::{DateScope, SessionInfo, SessionSort, TokenCounts};
 use crate::telemetry::SystemTelemetry;
@@ -334,6 +335,7 @@ pub(in crate::dashboard) struct SessionDetailCache {
     pub(in crate::dashboard) active_duration_secs: u64,
     pub(in crate::dashboard) thinking_turns: usize,
     pub(in crate::dashboard) top_tools_str: String,
+    pub(in crate::dashboard) health_model: Option<ActiveSessionHealth>,
 }
 
 pub(in crate::dashboard) struct HitBox {

@@ -4,7 +4,7 @@
 //!   - Receives official session/quota JSON directly from `agy` over `stdin`
 //!     (per https://antigravity.google/docs/cli/statusline).
 //!   - Atomically saves a PII-stripped snapshot (`statusline_state.json`) ONLY inside
-//!     this executable's own directory so `gauge.exe` and `gauge_stats.py`
+//!     this executable's own directory so `gauge.exe` and `gauge-cli.exe`
 //!     can display official remaining quotas & reset countdowns.
 //!   - Reads display preferences (`pill` / `bar` / `compact` and metric toggles) from companion
 //!     `statusline_config.json`, and extracts live TPS / cache-hit % strictly from plain-text

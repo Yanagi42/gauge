@@ -18,7 +18,7 @@
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1B1B20?style=flat-square" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/Rust%20%2B%20Direct2D-4.6%20MB%20Idle-4A8768?style=flat-square" alt="Rust + Direct2D, 4.6 MB Idle" />
   <img src="https://img.shields.io/badge/Access-Read--Only%20%C2%B7%20No%20SQLite-5C7992?style=flat-square" alt="Read-Only, No SQLite" />
-  <img src="https://img.shields.io/badge/CLI-Python%20Stdlib%20Only-1B1B20?style=flat-square" alt="Python Stdlib Only" />
+  <img src="https://img.shields.io/badge/CLI-Native%20Rust%20gauge--cli-1B1B20?style=flat-square" alt="Native Rust gauge-cli" />
   <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX%20DO-Community-D96B2C?style=flat-square" alt="LINUX DO Community" /></a>
 </p>
 
@@ -89,11 +89,12 @@ gauge.exe --mini --light --cost --redact     # Compact, Warm Paper, USD view, re
 agy-statusline.exe --install                 # Backs up settings.json; guards third-party configs
 agy-statusline.exe --status                  # Inspect bridge status & active style (pill/bar/compact)
 
-# Legacy Python CLI (deprecated / maintenance-frozen; retained for gauge-cli.cmd compatibility)
-python gauge_stats.py --today --human
-python gauge_stats.py --compact
-python gauge_stats.py --view sources --days 7 --human
-python gauge_stats.py --budget-daily 30 --budget-weekly 150 --check-budget  # exit: 0 ok / 10 warn / 20 crit
+# Native Rust CLI (strictly read-only; tables, JSON/CSV exports, avalanche radar & budget exit codes)
+gauge-cli --today --human
+gauge-cli --compact
+gauge-cli --view health                         # Active session avalanche guard & /compact / new-session savings
+gauge-cli --view sources --days 7 --human
+gauge-cli --budget-daily 30 --budget-weekly 150 --check-budget  # exit: 0 ok / 10 warn / 20 crit
 ```
 
 **Build from source** (Rust GNU toolchain + MinGW `windres`):
@@ -103,6 +104,7 @@ cd rust
 cargo test --all-targets
 cargo build --release
 copy target\release\gauge.exe ..\gauge.exe
+copy target\release\gauge-cli.exe ..\gauge-cli.exe
 copy target\release\agy-statusline.exe ..\agy-statusline.exe
 ```
 
@@ -112,7 +114,8 @@ copy target\release\agy-statusline.exe ..\agy-statusline.exe
 
 - **4.6 MB resident RAM with zero static D2D/DWrite imports**: The floating capsule draws on a CPU-SDF + GDI surface (4 threads; `d2d1.dll` and `dwrite.dll` are absent from the binary's static PE import table and loaded lazily via `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` only inside `--dashboard-only`). Closing the dashboard exits the child process and returns 100% of graphics memory to Windows.
 - **Four coding agents aggregated in one place + one-key terminal resume**: Auto-discovers **Antigravity (CLI / App / IDE)**, **Claude Code**, **OpenAI Codex CLI**, and **Grok Build** (plus read-only Gemini CLI compatibility). Groups subagent trees automatically and resumes any CLI session via `Enter` (`agy --conversation`, `claude --resume`, `codex resume`, `grok --resume`), with automatic Windows Terminal profile discovery.
-- **Strict read-only plain-text access**: Opens only whitelisted JSONL/text logs and verifies canonical handle paths via `GetFinalPathNameByHandleW` against symlink escape. Never opens live SQLite databases (avoiding Windows lock contention on active agent sessions), reads credentials, makes network calls, or injects into host `app.asar` / CDP ports. `gauge_stats.py` enforces this via AST static tests.
+- **Active Session Avalanche Guard Radar (O(1) streaming diagnostics)**: Strictly preserves the `summary_only` low-memory budget (keeps only a fixed 12-turn ring buffer for recent active sessions and 0 heap bytes for historical sessions). Continuously diagnoses **5m prompt-cache expiry cliffs** (exempting 1h ephemeral caches), **consecutive high-input / low-output Burn Loops**, and **context compaction / tiered-pricing thresholds**, estimating concrete next-10-turn USD & token savings for `/compact` vs opening a new session. Quiet when healthy; surfaces a restrained capsule indicator + pure CPU-SDF hover tooltip, tray hint, Overview/Sessions panel strips, and `gauge-cli --view health` / `--compact` / `--format json` when alerted.
+- **Strict read-only plain-text access**: Opens only whitelisted JSONL/text logs and verifies canonical handle paths via `GetFinalPathNameByHandleW` against symlink escape. Never opens live SQLite databases (avoiding Windows lock contention on active agent sessions), reads credentials, makes network calls, or injects into host `app.asar` / CDP ports. `gauge-cli.exe` also enforces strictly read-only archive access so it runs safely alongside desktop `gauge.exe`.
 - **Side-channel-safe redaction (`P`)**: Press `P` before sharing screenshots or exports to replace titles, projects, session IDs, and username-bearing paths with stable aliases across the UI, live search box (matching only redacted text), clipboard, and CSV/JSON exports.
 - **Dual Token / USD cost view (`D`) + 1-click official `/statusline` bridge**: Splits uncached input, cache reads, and output into estimated API spend and cache savings, with live pricing overrides and daily/weekly budget alerts. Connect Antigravity CLI's official `/statusline` directly inside the UI (backs up `settings.json`, never overwrites third-party configs) for a compact single-line 3-column terminal bar with live TPS, cache-hit %, context, cross-session quota sync, and daily spend—complete with an in-panel WYSIWYG preview, metric toggles, and 3 distinct styles (`Pill` / `Bar` / `Compact`).
 - **Flexible top-bar / edge docking, tray-hover & monthly sharded local archive**: Right-click *Dock position* to snap to Top Center (island style), Top Right (clears window buttons), Top Left, Bottom Right, or Bottom Left, or drag near any edge for magnetic snapping. Turn on **Top-edge auto-hide** to collapse into a slim 4 px hover strip, or use `--tray-hover` to pop out from the taskbar tray. Tracks live CPU/RAM and keeps compact turn summaries in monthly shards (`archive/YYYY-MM.json`, dirty-month-only writes with zero idle disk I/O; legacy monolithic `archive.json` migrates automatically with verification and backup to `archive.json.bak`) so wiped upstream folders remain searchable without double-counting.
@@ -156,18 +159,18 @@ Click any screenshot to inspect full resolution. The dashboard covers 6 views (`
 
 Three local tools share the exact same read-only parsing rules and run completely offline:
 
-| Binary / Script | Size / Runtime | Measured Footprint (190 MiB real logs) | Role |
+| Binary | Size / Runtime | Measured Footprint | Role |
 |---|---|---|---|
-| `gauge.exe` | `2.49 MiB` single binary (Rust) | `4.6 MB` idle · `26.9 MB` panel · `117 ms` cold / `9.5 ms` warm scan | Floating capsule, tray-hover flyout, 6-view dashboard & system load |
-| `agy-statusline.exe` | `597.5 KiB` single binary (Rust) | `33–38 ms` end-to-end · `5.3 MB` peak RSS | Official Antigravity CLI `/statusline` 3-column bar & quota bridge |
-| `gauge_stats.py` *(deprecated / frozen)* | Python stdlib only (legacy compat) | `374 ms` `--compact` · `1.70 s` full history · `38–40 MB` RSS | Retained for `gauge-cli.cmd` terminal tables/exports & budget exit-code checks; feature-frozen |
+| `gauge.exe` | `2.94 MiB` single binary (Rust) | Zero static D2D/DWrite IAT · 100% panel RAM reclaimed (`4.6 MB` idle on 234 sessions / `8.1 MB` on 806 sessions & 10.5B tokens) | Floating capsule, active session guard radar, tray-hover flyout, 6-view dashboard & system load |
+| `gauge-cli.exe` | `1.77 MiB` single binary (Rust) | ~`270–310 ms` `--compact` / `--view health` across 806 sessions · zero Python runtime | Native console CLI (via `gauge-cli.cmd`): tables, JSON/CSV exports, active health radar & budget exit codes |
+| `agy-statusline.exe` | `670 KiB` single binary (Rust) | `33–38 ms` end-to-end · `5.3 MB` peak RSS | Official Antigravity CLI `/statusline` 3-column bar & quota bridge |
 
 <details>
 <summary><b>Full benchmark breakdown &amp; architecture diagram</b></summary>
 
 <br />
 
-Measured on Windows 11 against real daily logs (234 sessions, about 22.8K turns, 5.59B tokens, 239 active transcripts totaling `190 MiB`, `archive.json` `3.66 MiB`, median of 5 runs). Rust unit tests `144/144` (0 warnings) and Python unit tests `29/29` (including AST read-only audit) pass.
+Measured on Windows 11 against real daily logs (baseline comparison on 234 sessions / 190 MiB logs; verified on 806 sessions / 10.49B tokens with `pill_idle_mb=8.1 MB`, `hide_priv_mb=8.2 MB`, `pill_d2d_loaded=false`, `pill_dwrite_loaded=false`). All Rust unit tests pass with zero compiler warnings.
 
 | Metric | Baseline | Current | Delta |
 |---|---:|---:|---|
@@ -178,14 +181,14 @@ Measured on Windows 11 against real daily logs (234 sessions, about 22.8K turns,
 | Cold scan 190 MiB logs (`cold_scan_ms`) | 259.0 ms | **117.1 ms** | **2.21× faster** |
 | Incremental scan (`cached_ms`) | 22.82 ms | **9.51 ms** | **2.40× faster** |
 | `agy-statusline.exe` end-to-end | 49.71 ms | **33–38 ms** (incl. live TPS & cache-hit scan) | **1.4× faster** |
-| Python CLI `--compact` / `--view all` | 594.7 ms / 2735.9 ms | **373.7 ms / 1701.8 ms** | **1.59× / 1.61× faster** |
+| Native Rust CLI (`gauge-cli.exe`) `--compact` / `--view health` | 594.7 ms / — (legacy Python) | **~270–310 ms** (806 sessions, zero Python runtime) | **Native console exit codes** |
 
 ```mermaid
 flowchart LR
   Logs["Read-only logs: Antigravity / Claude / Codex / Grok"] --> Pill["Resident capsule: gauge.exe (4.6 MB, CPU-SDF + GDI, 4 threads)"]
   Logs --> Dash["On-demand panel: --dashboard-only (26.9 MB, HwndRenderTarget)"]
   Logs --> SL["Statusline bridge: agy-statusline.exe (35 ms)"]
-  Logs --> CLI["Stdlib CLI: gauge_stats.py (AST read-only verified)"]
+  Logs --> CLI["Native console CLI: gauge-cli.exe (read-only, zero D2D)"]
   Pill <-->|"IPC sync; exits on close to reclaim 100% RAM"| Dash
   SL -->|"Sanitized atomic write & anti-rollback merge"| State["App-local state: archive / pricing / budget / statusline_state"]
   Pill <--> State
@@ -202,7 +205,7 @@ Key engineering choices:
 
 ## Read-Only Boundary
 
-Gauge makes zero network requests, keeps routine scanning strictly read-only on all agent folders, and validates every opened handle against its canonical root (`GetFinalPathNameByHandleW` / `nt._getfinalpathname`). `~/.gemini/antigravity-cli/settings.json` is never modified silently: only an explicit user-confirmed click on *1-Click Connect* (or `agy-statusline.exe --install`) updates its `statusLine` key after creating `settings.json.gauge.bak` and guarding third-party entries:
+Gauge makes zero network requests, keeps routine scanning strictly read-only on all agent folders, and validates every opened handle against its canonical root (`GetFinalPathNameByHandleW`). `~/.gemini/antigravity-cli/settings.json` is never modified silently: only an explicit user-confirmed click on *1-Click Connect* (or `agy-statusline.exe --install`) updates its `statusLine` key after creating `settings.json.gauge.bak` and guarding third-party entries:
 
 | Agent Family | Root Directory | Whitelisted Plain-Text Files | Never Touched |
 |---|---|---|---|

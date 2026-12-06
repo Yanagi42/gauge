@@ -55,7 +55,62 @@ pub(crate) struct CliOpts {
     pub(crate) self_test_quick: bool,
     pub(crate) show_help: bool,
     pub(crate) show_version: bool,
+    pub(crate) cli_report_args: Option<Vec<String>>,
     pub(crate) forward_args: Vec<String>,
+}
+
+fn is_cli_report_invocation(raw: &[String]) -> bool {
+    let Some(first) = raw.first() else {
+        return false;
+    };
+    if first.eq_ignore_ascii_case("cli") || first.eq_ignore_ascii_case("stats") {
+        return true;
+    }
+    raw.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--compact"
+                | "--check-budget"
+                | "--today"
+                | "--utc"
+                | "--show-subagents"
+                | "--single-source"
+                | "--no-color"
+                | "--view"
+                | "--format"
+                | "--sort"
+                | "--limit"
+                | "--days"
+                | "--since"
+                | "--until"
+                | "--model"
+                | "--session"
+                | "--workspace"
+                | "--budget-daily"
+                | "--budget-weekly"
+                | "--warn-pct"
+                | "--crit-pct"
+                | "--statusline-state"
+                | "--budget"
+                | "--archive"
+        ) || a.starts_with("--view=")
+            || a.starts_with("--format=")
+            || a.starts_with("--sort=")
+            || a.starts_with("--limit=")
+            || a.starts_with("--days=")
+            || a.starts_with("--since=")
+            || a.starts_with("--until=")
+            || a.starts_with("--model=")
+            || a.starts_with("--session=")
+            || a.starts_with("--workspace=")
+            || a.starts_with("--budget-daily=")
+            || a.starts_with("--budget-weekly=")
+            || a.starts_with("--warn-pct=")
+            || a.starts_with("--crit-pct=")
+            || a.starts_with("--statusline-state=")
+            || a.starts_with("--budget=")
+            || a.starts_with("--archive=")
+    })
 }
 
 pub(crate) fn parse_args_from<I, S>(iter: I, discover_if_empty: bool) -> CliOpts
@@ -87,11 +142,17 @@ where
         self_test_quick: false,
         show_help: false,
         show_version: false,
+        cli_report_args: None,
         forward_args: Vec::new(),
     };
+    let raw_args: Vec<String> = iter.into_iter().map(Into::into).collect();
+    if is_cli_report_invocation(&raw_args) {
+        opts.cli_report_args = Some(raw_args);
+        return opts;
+    }
     let mut agy_only = false;
     let mut agent_specs: Vec<String> = Vec::new();
-    let mut args = iter.into_iter().map(Into::into);
+    let mut args = raw_args.into_iter();
     while let Some(arg) = args.next() {
         if let Some(csv) = arg
             .strip_prefix("--agents=")
@@ -222,7 +283,8 @@ pub(crate) fn print_cli_help() {
         "Gauge v{} - Windows 本地多 Agent Token / 费用 / 配额 / 系统负载仪表盘\n\
 \n\
 用法:\n\
-  gauge.exe [选项]\n\
+  gauge.exe [选项]
+  gauge.exe cli [CLI选项]    或直接运行 gauge-cli.exe（推荐，原生控制台同步退出码）\n\
 \n\
 常用选项:\n\
   -h, --help                 显示此帮助并退出\n\

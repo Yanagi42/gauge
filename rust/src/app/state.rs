@@ -5,11 +5,14 @@ use chrono::{Local, NaiveDate, Timelike, Utc};
 use std::time::{Duration, Instant};
 
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetCursorPos, IsWindowVisible, KillTimer, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GetCursorPos, IsWindowVisible,
+    KillTimer, RegisterClassExW, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::commands::{
@@ -19,6 +22,7 @@ use crate::commands::{
 use crate::d2d::theme_for;
 use crate::dashboard::{DashboardView, Tab, TelemetryRepaintMode};
 use crate::launcher;
+use crate::pill::active_health_tooltip_lines;
 use crate::pricing::ModelRate;
 use crate::quota;
 use crate::stats::{self, DateScope, ScanDelta, ScanHints, ScanSnapshot};
@@ -31,6 +35,20 @@ use crate::telemetry::{
 
 use super::window::broadcast_meta_sync;
 use super::AppState;
+
+/// Minimal Win32 window procedure for the click-through layered active-health tooltip.
+///
+/// # Safety
+/// Must only be invoked by Windows as the `WNDPROC` for `GaugePillTipClass` with valid message parameters.
+unsafe extern "system" fn pill_tip_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: Caller (Windows message dispatch) provides valid `hwnd`, `msg`, `wparam`, `lparam`.
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
 
 impl AppState {
     pub(crate) fn to_prefs(&self) -> UserPrefs {
@@ -442,6 +460,7 @@ impl AppState {
         self.top_peek_expanded = false;
         self.top_peek_leave_since = None;
         self.pill_hovered = false;
+        self.hide_pill_tooltip();
         if !self.pill_hwnd.0.is_null() {
             unsafe {
                 let _ = KillTimer(self.pill_hwnd, TIMER_TOP_AUTO_HIDE);
@@ -530,6 +549,124 @@ impl AppState {
         ) {
             self.pill_pos = pos;
         }
+        self.sync_pill_tooltip();
+    }
+
+    pub(crate) fn hide_pill_tooltip(&mut self) {
+        if self.pill_tip_visible && !self.pill_tip_hwnd.0.is_null() {
+            // SAFETY: `self.pill_tip_hwnd` is a valid top-level window created on this UI thread and
+            // destroyed only on clean exit; `ShowWindow(SW_HIDE)` requires only a valid HWND.
+            unsafe {
+                let _ = ShowWindow(self.pill_tip_hwnd, SW_HIDE);
+            }
+            self.pill_tip_visible = false;
+        }
+        let _ = self.pill_tip_renderer.release_surface();
+    }
+
+    pub(crate) fn destroy_pill_tooltip(&mut self) {
+        self.hide_pill_tooltip();
+        if !self.pill_tip_hwnd.0.is_null() {
+            let hwnd = self.pill_tip_hwnd;
+            self.pill_tip_hwnd = HWND::default();
+            // SAFETY: `hwnd` was created on this UI thread via `CreateWindowExW` and is zeroed
+            // immediately before destruction so it can never be double-destroyed.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
+
+    pub(crate) fn sync_pill_tooltip(&mut self) {
+        if self.dashboard_only
+            || self.self_test_mode
+            || !self.pill_hovered
+            || self.dragging
+            || self.pill_menu_open
+            || self.is_top_peek_collapsed()
+            || !self.should_pill_be_visible()
+        {
+            self.hide_pill_tooltip();
+            return;
+        }
+        let Some((sev, lines)) = active_health_tooltip_lines(&self.snapshot, self.privacy_mode)
+        else {
+            self.hide_pill_tooltip();
+            return;
+        };
+
+        if self.pill_tip_hwnd.0.is_null() {
+            // Lazily register & create the click-through layered tooltip HWND only on first alert hover.
+            // SAFETY: All strings are static NUL-terminated UTF-16 literals (`w!(...)`), `DefWindowProcW`
+            // has the exact `WNDPROC` ABI, and `CreateWindowExW` runs on the UI thread with no borrowed
+            // `lpParam`.
+            let created = unsafe {
+                let Ok(hinst) = GetModuleHandleW(None) else {
+                    return;
+                };
+                let cls = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(pill_tip_wndproc),
+                    hInstance: hinst.into(),
+                    lpszClassName: w!("GaugePillTipClass"),
+                    ..Default::default()
+                };
+                let _ = RegisterClassExW(&cls);
+                CreateWindowExW(
+                    WS_EX_LAYERED
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_TOPMOST
+                        | WS_EX_NOACTIVATE
+                        | WS_EX_TRANSPARENT,
+                    w!("GaugePillTipClass"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    10,
+                    10,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                )
+            };
+            match created {
+                Ok(h) if !h.0.is_null() => self.pill_tip_hwnd = h,
+                _ => return,
+            }
+        }
+
+        let dpi = if self.tray_hover_mode {
+            self.tray_hover_dpi
+        } else {
+            self.pill_dpi
+        };
+        let pill_sz = self.pill_renderer.size_px();
+        let pill_sh = self.pill_renderer.shadow_px();
+        if self
+            .pill_tip_renderer
+            .render(
+                self.pill_tip_hwnd,
+                dpi,
+                self.light_theme,
+                sev,
+                &lines,
+                self.pill_pos,
+                pill_sz,
+                pill_sh,
+                self.monitor_index,
+            )
+            .is_ok()
+            && !self.pill_tip_visible
+        {
+            // SAFETY: `self.pill_tip_hwnd` is non-null and owned by this UI thread; `SW_SHOWNOACTIVATE`
+            // shows the layered tooltip without stealing foreground focus.
+            unsafe {
+                let _ = ShowWindow(self.pill_tip_hwnd, SW_SHOWNOACTIVATE);
+            }
+            self.pill_tip_visible = true;
+        }
     }
 
     /// Returns `true` if `redraw_pill()` was already performed during a hidden -> visible transition.
@@ -555,6 +692,7 @@ impl AppState {
                     apply_pill_topmost(self.pill_hwnd, true, true);
                 }
             } else if !should_show && currently_visible {
+                self.hide_pill_tooltip();
                 let _ = ShowWindow(self.pill_hwnd, SW_HIDE);
                 if !self.tray_hover_mode {
                     let _ = KillTimer(self.pill_hwnd, TIMER_PILL_SURFACE_IDLE);
@@ -651,6 +789,19 @@ impl AppState {
                 self.last_quota_minute = minute;
                 need_pill_redraw = true;
             }
+        }
+
+        // Refresh active-session 5m cache TTL countdown only during the active TTL window (0 work when idle).
+        if let Some(h) = self.snapshot.active_health.as_ref() {
+            let hb = h.active_ttl_bucket(Utc::now());
+            if hb != self.last_health_bucket {
+                self.last_health_bucket = hb;
+                need_pill_redraw = true;
+                self.sync_tray_and_alerts();
+            }
+        } else if self.last_health_bucket != 0 {
+            self.last_health_bucket = 0;
+            need_pill_redraw = true;
         }
 
         // Expire recent_activity_until cleanly so idle timer backoff & pill dot settle.

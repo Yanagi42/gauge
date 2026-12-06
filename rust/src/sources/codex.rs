@@ -353,9 +353,13 @@ impl CodexAdapter {
                 let mut fresh = parse_or_tail_rollout_file(fh, &path, sig, prev);
                 if self.summary_only {
                     let mut tz = LocalTzCache::new();
-                    fresh.summary_data = Some(Arc::new(SessionSummaryData::from_turns(
+                    let keep_tail = sig
+                        .mtime_utc()
+                        .is_none_or(|m| (Utc::now() - m).num_seconds() <= crate::health::HEALTH_TAIL_RETAIN_SECS);
+                    fresh.summary_data = Some(Arc::new(SessionSummaryData::from_turns_with_tail(
                         &fresh.turns,
                         &mut tz,
+                        keep_tail,
                     )));
                     fresh.turns = retain_latest_turn_for_summary(&fresh.turns);
                     fresh.tool_pool = Arc::from([]);

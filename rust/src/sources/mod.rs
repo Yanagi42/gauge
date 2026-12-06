@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
+use crate::health::HealthTail;
 use crate::pricing::{CostBreakdown, PricingCatalog};
 use crate::quota::ProviderQuotaSnapshot;
 use crate::stats::{
@@ -682,6 +683,9 @@ pub struct SessionSummaryData {
     pub compaction_count: u32,
     pub thinking_turns: u32,
     pub last_turn_archive_sig: Option<LastTurnArchiveSig>,
+    /// Fixed 12-turn streaming ring buffer retained ONLY for recent active sessions (~392 B);
+    /// historical sessions older than 6 hours hold `None` (0 heap bytes).
+    pub health_tail: Option<Box<HealthTail>>,
 }
 
 /// Returns a 1-element `Arc<[TurnRecord]>` containing only the final turn with an empty
@@ -739,6 +743,7 @@ pub struct SummaryAccumulator {
     active_secs_raw: u64,
     compaction_count: u32,
     thinking_turns: u32,
+    health_tail: HealthTail,
 }
 
 impl SummaryAccumulator {
@@ -781,6 +786,11 @@ impl SummaryAccumulator {
             active_secs_raw: existing.active_secs_raw,
             compaction_count: existing.compaction_count,
             thinking_turns: existing.thinking_turns,
+            health_tail: existing
+                .health_tail
+                .as_deref()
+                .cloned()
+                .unwrap_or_default(),
         }
     }
 
@@ -852,6 +862,15 @@ impl SummaryAccumulator {
         if thinking_chars > 0 || reasoning_tokens > 0 {
             self.thinking_turns = self.thinking_turns.saturating_add(1);
         }
+        self.health_tail.push_fields(
+            timestamp_utc,
+            is_checkpoint,
+            input_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            cache_write_1h_tokens,
+            output_tokens,
+        );
 
         let ctx = input_tokens
             .saturating_add(cache_read_tokens)
@@ -968,7 +987,15 @@ impl SummaryAccumulator {
         );
     }
 
-    pub fn finish(mut self, last_turn_archive_sig: Option<LastTurnArchiveSig>) -> SessionSummaryData {
+    pub fn finish(self, last_turn_archive_sig: Option<LastTurnArchiveSig>) -> SessionSummaryData {
+        self.finish_with_tail(last_turn_archive_sig, true)
+    }
+
+    pub fn finish_with_tail(
+        mut self,
+        last_turn_archive_sig: Option<LastTurnArchiveSig>,
+        keep_health_tail: bool,
+    ) -> SessionSummaryData {
         // Compute dominant real model for any early checkpoint/unknown turns before first real model.
         let fallback_real: Option<Arc<str>> = self
             .model_totals
@@ -1032,6 +1059,11 @@ impl SummaryAccumulator {
             compaction_count: self.compaction_count,
             thinking_turns: self.thinking_turns,
             last_turn_archive_sig,
+            health_tail: if keep_health_tail && !self.health_tail.is_empty() {
+                Some(Box::new(self.health_tail))
+            } else {
+                None
+            },
         }
     }
 }
@@ -1040,6 +1072,14 @@ impl SessionSummaryData {
     /// Compresses a full `TurnRecord` slice into compact `SessionSummaryData` with exact
     /// active-duration handling (even if turn timestamps are out of order).
     pub fn from_turns(turns: &[TurnRecord], tz_cache: &mut LocalTzCache) -> Self {
+        Self::from_turns_with_tail(turns, tz_cache, true)
+    }
+
+    pub fn from_turns_with_tail(
+        turns: &[TurnRecord],
+        tz_cache: &mut LocalTzCache,
+        keep_health_tail: bool,
+    ) -> Self {
         let mut acc = SummaryAccumulator::new();
         for t in turns {
             acc.push_turn(t, tz_cache);
@@ -1047,7 +1087,7 @@ impl SessionSummaryData {
         let last_sig = turns
             .last()
             .map(|t| last_turn_archive_sig_from(t, t.tool_count()));
-        let mut summary = acc.finish(last_sig);
+        let mut summary = acc.finish_with_tail(last_sig, keep_health_tail);
         summary.active_duration_secs = crate::stats::compute_active_duration_secs(turns);
         summary
     }

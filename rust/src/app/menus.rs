@@ -583,6 +583,7 @@ pub(crate) fn show_session_context_menu_safe(hwnd: HWND, cid: String, anchor: Op
 pub(crate) fn handle_pill_or_tray_context_menu(hwnd: HWND) {
     let state = with_app(|app| {
         app.pill_menu_open = true;
+        app.hide_pill_tooltip();
         let quick_sessions = if app.privacy_mode {
             Vec::new()
         } else {

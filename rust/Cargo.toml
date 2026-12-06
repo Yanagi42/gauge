@@ -16,6 +16,10 @@ path = "src/main.rs"
 name = "agy-statusline"
 path = "src/bin/agy_statusline.rs"
 
+[[bin]]
+name = "gauge-cli"
+path = "src/bin/gauge_cli.rs"
+
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 memchr = "2"

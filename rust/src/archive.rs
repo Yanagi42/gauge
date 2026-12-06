@@ -440,6 +440,9 @@ pub struct UsageArchive {
     /// `shard_dir_for_archive_path(path)` (`<dir>/archive/YYYY-MM.json`).
     path: Option<PathBuf>,
     enabled: bool,
+    /// When `true`, reads archive shards / legacy `archive.json` for backfill ONLY and NEVER
+    /// writes, migrates, renames, or deletes any archive files on disk (used by CLI queries).
+    read_only: bool,
     /// When `true`, never retains full historical `TurnRecord` arrays in RAM for pruned sessions
     /// and flushes updates via per-shard streaming raw-JSON pass-through merge (copying unchanged
     /// sessions verbatim from the dirty shard and loading only dirty active sessions one at a time).
@@ -487,6 +490,7 @@ impl UsageArchive {
         Self {
             path,
             enabled,
+            read_only: false,
             summary_only: false,
             loaded: !enabled,
             archived_only: HashMap::new(),
@@ -539,6 +543,14 @@ impl UsageArchive {
         self.enabled
     }
 
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     pub fn is_dirty(&self) -> bool {
         !self.dirty_shards.is_empty()
     }
@@ -571,6 +583,9 @@ impl UsageArchive {
     ///
     /// Never modifies or removes `archive.json` if parsing, shard writing, or verification fails.
     fn migrate_legacy_monolith_if_needed(&mut self) -> Result<bool, String> {
+        if self.read_only {
+            return Ok(false);
+        }
         let Some(legacy_path) = self.path.clone() else {
             return Ok(false);
         };
@@ -1107,7 +1122,7 @@ impl UsageArchive {
             self.retry_unrecovered_shards_full(&live_keys);
         }
 
-        if allow_persist && !self.dirty_shards.is_empty() {
+        if allow_persist && !self.read_only && !self.dirty_shards.is_empty() {
             let _ = self.persist_dirty_shards(live_sessions, sync_disk);
             if self.archived_only.is_empty() {
                 self.archived_only.shrink_to_fit();
@@ -1267,7 +1282,7 @@ impl UsageArchive {
             self.cached_backfill_dirty = true;
         }
 
-        if allow_persist && !self.dirty_shards.is_empty() {
+        if allow_persist && !self.read_only && !self.dirty_shards.is_empty() {
             let _ = self.persist_dirty_shards_streaming_passthrough(
                 live_sessions,
                 sync_disk,
@@ -1325,7 +1340,7 @@ impl UsageArchive {
     where
         F: FnMut(AgentFamily, &str) -> Option<ArchivedSession>,
     {
-        if !self.enabled || self.dirty_shards.is_empty() {
+        if !self.enabled || self.read_only || self.dirty_shards.is_empty() {
             return false;
         }
         let ok = self
@@ -1363,6 +1378,9 @@ impl UsageArchive {
     {
         const NOOP_SHARD_SENTINEL: &str = "__GAUGE_NOOP_SHARD__";
 
+        if self.read_only {
+            return Ok(false);
+        }
         let Some(legacy_path) = self.path.clone() else {
             return Ok(false);
         };
@@ -1741,7 +1759,7 @@ impl UsageArchive {
         live_sessions: &[T],
         sync_disk: bool,
     ) -> bool {
-        if !self.enabled || self.dirty_shards.is_empty() {
+        if !self.enabled || self.read_only || self.dirty_shards.is_empty() {
             return false;
         }
         let ok = self
@@ -1767,6 +1785,9 @@ impl UsageArchive {
         live_sessions: &[T],
         sync_disk: bool,
     ) -> Result<bool, String> {
+        if self.read_only {
+            return Ok(false);
+        }
         let Some(legacy_path) = self.path.clone() else {
             return Ok(false);
         };
@@ -5508,6 +5529,83 @@ mod tests {
         let final_val: Value = serde_json::from_str(&std::fs::read_to_string(&p_dec).unwrap()).unwrap();
         assert_eq!(final_val["sessions"]["s-vanish"]["turns"][0]["out"], 111);
         assert_eq!(final_val["sessions"]["s-keep"]["turns"][0]["out"], 333);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_archive_read_only_mode_backfills_without_writing_or_migrating() {
+        let dir = std::env::temp_dir().join(format!(
+            "gauge_archive_ro_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy_path = dir.join("archive.json");
+        let shard_dir = dir.join("archive");
+
+        // Write a legacy monolithic archive.json containing one historical session.
+        let legacy_json = r#"{"schema_version":1,"sessions":{"old-sess":{"title":"Historical","workspace":"C:\\work","source":"cli","turns":[{"step":1,"ts":"2026-10-05T10:00:00Z","model":"gemini-4-neon","in":1000,"cr":9000,"cw":0,"out":500}]}}}"#;
+        std::fs::write(&legacy_path, legacy_json).unwrap();
+        let orig_bytes = std::fs::read(&legacy_path).unwrap();
+
+        let pricing = PricingCatalog::new(None);
+        let mut live_turns = Vec::new();
+        let ts = DateTime::parse_from_rfc3339("2026-12-06T08:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut live = SessionInfo {
+            conversation_id: "live-sess".to_string(),
+            title: "Live".to_string(),
+            workspace: String::new(),
+            source: SourceKind::Cli,
+            is_archived: false,
+            is_subagent: false,
+            parent_id: None,
+            parent_title: String::new(),
+            turns: Arc::from([]),
+            tool_pool: Arc::from([]),
+            counts: TokenCounts::default(),
+            models: std::collections::BTreeSet::new(),
+            first_time: Some(ts.with_timezone(&Local)),
+            last_time: Some(ts.with_timezone(&Local)),
+            last_file_mtime_utc: Some(ts),
+            is_running_hint: false,
+            primary_model: intern_str("gemini-4-neon"),
+            active_duration_secs: 15,
+            compaction_count: 0,
+            thinking_turns: 0,
+        };
+        live_turns.push(TurnRecord::new(
+            1,
+            Some(ts),
+            intern_str_id("gemini-4-neon"),
+            false,
+            500,
+            2000,
+            0,
+            0,
+            200,
+            0,
+            0,
+            0,
+            0,
+            None,
+            CostBreakdown::default(),
+        ));
+        live.turns = Arc::from(live_turns);
+
+        let mut arch = UsageArchive::new(Some(legacy_path.clone()), true);
+        arch.set_read_only(true);
+        let backfilled = arch.sync_and_backfill(&[live.clone()], &pricing, true);
+        assert_eq!(backfilled.len(), 1);
+        assert_eq!(backfilled[0].conversation_id, "old-sess");
+        assert!(!arch.flush(&[live], true));
+
+        // Legacy archive.json must remain byte-for-byte untouched and no shard dir or .bak created.
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), orig_bytes);
+        assert!(!shard_dir.exists(), "read-only mode must not create archive/ shard directory");
+        assert!(!dir.join("archive.json.bak").exists(), "read-only mode must not migrate/backup legacy archive");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

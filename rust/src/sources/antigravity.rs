@@ -8,7 +8,7 @@
 //!
 //! Never writes to disk, never touches SQLite databases (`conversations/*.db`), never reads credentials.
 
-use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use memchr::memmem;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::borrow::Cow;
@@ -43,6 +43,31 @@ const PARALLEL_MIN_BYTES: u64 = 1_048_576;
 const PARALLEL_MAX_THREADS: usize = 4;
 const TODAY_PARALLEL_MAX_THREADS: usize = 8;
 const PARALLEL_STAT_MIN_DIRS: usize = 48;
+
+/// Pops the next queued work item while recovering gracefully if another worker thread panicked
+/// while holding the lock (never cascades a panic on poisoned mutex).
+#[inline]
+fn pop_task_locked<T>(queue: &Mutex<Vec<T>>) -> Option<T> {
+    queue
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .pop()
+}
+
+/// Converts local midnight of `date` to `DateTime<Utc>` infallibly without `.unwrap()`.
+#[inline]
+fn local_midnight_utc(date: NaiveDate, prefer_latest: bool) -> DateTime<Utc> {
+    let naive = date.and_time(NaiveTime::MIN);
+    let mapped = Local.from_local_datetime(&naive);
+    let local_dt = if prefer_latest {
+        mapped.latest()
+    } else {
+        mapped.earliest()
+    };
+    local_dt
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|| Utc.from_utc_datetime(&naive))
+}
 const TODAY_PARALLEL_MIN_BYTES: u64 = 256 * 1024;
 const TRANSCRIPT_BUF_CAP: usize = 32 * 1024;
 /// Only negatively cache empty `brain/<cid>` dirs whose mtime is at least 5 seconds old so
@@ -552,7 +577,6 @@ impl AntigravityAdapter {
         let mut seen_dirs: HashSet<PathBuf> = HashSet::with_capacity(4);
         seen_dirs.insert(brain_dir.clone());
 
-        let is_cold_parallel = !self.has_scanned && canon_root.is_some();
         let mut any_changed = !self.has_scanned || !self.last_found_root;
 
         let Ok(entries) = fs::read_dir(&brain_dir) else {
@@ -596,8 +620,10 @@ impl AntigravityAdapter {
 
         // Stage 1 (Cold parallel): overlap `conversation_metadata.json`, `annotations/*.pbtxt`,
         // and parallel `stat_regular_file_fast` across all `brain/<cid>` directories!
-        if is_cold_parallel && conv_dirs.len() >= PARALLEL_STAT_MIN_DIRS {
-            let canon_root_ref = canon_root.as_deref().unwrap();
+        if let Some(canon_root_ref) = canon_root
+            .as_deref()
+            .filter(|_| !self.has_scanned && conv_dirs.len() >= PARALLEL_STAT_MIN_DIRS)
+        {
             let meta_path = self
                 .safe_fs
                 .root()
@@ -753,11 +779,7 @@ impl AntigravityAdapter {
                     handles.push(scope.spawn(|| {
                         let mut local = Vec::new();
                         loop {
-                            let task = {
-                                let mut q = queue.lock().unwrap();
-                                q.pop()
-                            };
-                            let Some((cid, t_path, _pre_sig)) = task else {
+                            let Some((cid, t_path, _pre_sig)) = pop_task_locked(&queue) else {
                                 break;
                             };
                             let parsed =
@@ -909,11 +931,7 @@ impl AntigravityAdapter {
                         handles.push(scope.spawn(|| {
                             let mut local = Vec::new();
                             loop {
-                                let task = {
-                                    let mut q = queue.lock().unwrap();
-                                    q.pop()
-                                };
-                                let Some(t) = task else { break };
+                                let Some(t) = pop_task_locked(&queue) else { break };
                                 let parsed =
                                     parse_or_tail_transcript(t.fh, t.sig, t.prev, summary_only);
                                 local.push((t.t_path, parsed, t.had_prev));
@@ -2749,10 +2767,17 @@ fn parse_transcript_summary_full(
         });
     }
 
+    let keep_health_tail = sig
+        .mtime_utc()
+        .is_none_or(|m| (Utc::now() - m).num_seconds() <= crate::health::HEALTH_TAIL_RETAIN_SECS);
     if saw_out_of_order {
         let _ = fh.seek(SeekFrom::Start(0));
         let mut full = parse_transcript_full(fh, sig, header)?;
-        let summary = Arc::new(SessionSummaryData::from_turns(&full.turns, &mut tz_cache));
+        let summary = Arc::new(SessionSummaryData::from_turns_with_tail(
+            &full.turns,
+            &mut tz_cache,
+            keep_health_tail,
+        ));
         let last_tc = full.turns.last().map_or(0, TurnRecord::tool_count);
         let slim_turns = retain_latest_turn_for_summary(&full.turns);
         let keep_pending = slim_turns.last().is_some_and(|last| {
@@ -2812,11 +2837,11 @@ fn parse_transcript_summary_full(
         let last_sig = Some(last_turn_archive_sig_from(&last_turn, last_tc));
         (
             Arc::from([last_turn]),
-            Arc::new(acc.finish(last_sig)),
+            Arc::new(acc.finish_with_tail(last_sig, keep_health_tail)),
             last_tc,
         )
     } else {
-        (Arc::from([]), Arc::new(acc.finish(None)), 0)
+        (Arc::from([]), Arc::new(acc.finish_with_tail(None, false)), 0)
     };
 
     Some(CachedTranscript {
@@ -3590,14 +3615,7 @@ impl ExtraBurnQueries {
         let mut min_start_utc: Option<DateTime<Utc>> = None;
         let max_lookback = now_utc - Duration::hours(30);
 
-        let local_day_start_utc = |d: NaiveDate| -> DateTime<Utc> {
-            let naive = d.and_hms_opt(0, 0, 0).unwrap();
-            Local
-                .from_local_datetime(&naive)
-                .earliest()
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|| Utc.from_utc_datetime(&naive))
-        };
+        let local_day_start_utc = |d: NaiveDate| -> DateTime<Utc> { local_midnight_utc(d, false) };
 
         if let Some(ex) = existing_snap {
             for b in &ex.buckets {
@@ -3737,25 +3755,11 @@ pub(crate) fn scan_antigravity_date_metrics(
     incoming_snap: Option<&StatuslineSnapshot>,
 ) -> StatuslineLocalMetrics {
     let today_key = target_local_date.format("%Y-%m-%d").to_string();
-    let next_local_date = target_local_date
-        .succ_opt()
-        .unwrap_or(target_local_date);
-    let start_naive = target_local_date
-        .and_hms_opt(0, 0, 0)
-        .unwrap();
-    let end_naive = next_local_date
-        .and_hms_opt(0, 0, 0)
-        .unwrap();
-    let start_utc = Local
-        .from_local_datetime(&start_naive)
-        .earliest()
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|| Utc.from_utc_datetime(&start_naive));
-    let end_utc = Local
-        .from_local_datetime(&end_naive)
-        .latest()
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|| Utc.from_utc_datetime(&end_naive));
+    let start_utc = local_midnight_utc(target_local_date, false);
+    let end_utc = match target_local_date.succ_opt() {
+        Some(next_local_date) => local_midnight_utc(next_local_date, true),
+        None => start_utc + Duration::days(1),
+    };
     // 60s skew margin; guard against synthetic future-dated test fixtures relative to host clock.
     let now_utc = Utc::now();
     let extra = ExtraBurnQueries::from_snapshots(
@@ -4076,11 +4080,7 @@ pub(crate) fn scan_antigravity_date_metrics(
                     let tok_finder = memmem::Finder::new(b"_tokens");
                     let mut local = Vec::new();
                     loop {
-                        let task = {
-                            let mut q = queue_ref.lock().unwrap();
-                            q.pop()
-                        };
-                        let Some(t) = task else { break };
+                        let Some(t) = pop_task_locked(queue_ref) else { break };
                         let (total_turns, last_ts, counts, today_burn, since_day_burn, window_burn, live) =
                             scan_single_transcript_for_window(
                                 t.fh,
@@ -5364,5 +5364,40 @@ mod tests {
         assert!(!adapter.empty_conv_dirs.contains_key("empty-initially"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_pop_task_locked_recovers_from_poisoned_mutex() {
+        let q = Arc::new(Mutex::new(vec![10usize, 20, 30]));
+        let q_poison = Arc::clone(&q);
+        let handle = std::thread::spawn(move || {
+            let mut guard = q_poison.lock().expect("unpoisoned initial lock");
+            guard.push(40);
+            panic!("simulated worker panic while holding queue lock");
+        });
+        assert!(handle.join().is_err());
+        assert!(q.is_poisoned());
+
+        let mut drained = Vec::new();
+        while let Some(v) = pop_task_locked(&q) {
+            drained.push(v);
+        }
+        assert_eq!(drained, vec![40, 30, 20, 10]);
+        assert_eq!(pop_task_locked(&q), None);
+    }
+
+    #[test]
+    fn test_local_midnight_utc_and_extreme_dates_never_panic() {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 6).expect("valid date");
+        let start = local_midnight_utc(d, false);
+        let end = local_midnight_utc(d.succ_opt().expect("succ"), true);
+        assert!(end > start);
+
+        // Extreme boundaries (`NaiveDate::MIN`, `NaiveDate::MAX`) must never panic.
+        let _ = local_midnight_utc(NaiveDate::MIN, false);
+        let _ = local_midnight_utc(NaiveDate::MAX, true);
+        let pricing = PricingCatalog::new(None);
+        let m = scan_antigravity_date_metrics(&[], &pricing, NaiveDate::MAX, None, true, None, None);
+        assert_eq!(m.today.calls, 0);
     }
 }

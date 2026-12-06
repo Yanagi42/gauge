@@ -27,13 +27,16 @@ $Repo = 'Yanagi42/gauge'
 $ShortcutPath = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Gauge.lnk'
 $PayloadFiles = @(
     'gauge.exe',
+    'gauge-cli.exe',
     'agy-statusline.exe',
     'agy-statusline.cmd',
-    'gauge_stats.py',
     'gauge-cli.cmd',
     'README.md',
     'README.en.md',
     'README.zh-CN.md'
+)
+$LegacyCleanupFiles = @(
+    'gauge_stats.py'
 )
 
 function Remove-FromUserPath {
@@ -107,7 +110,7 @@ if ($Uninstall) {
             Remove-Item 'HKCU:\Software\Gauge' -Recurse -Force -ErrorAction SilentlyContinue
             Write-Host 'Removed Gauge binaries, local configs, and registry preferences.'
         } else {
-            foreach ($f in $PayloadFiles) {
+            foreach ($f in ($PayloadFiles + $LegacyCleanupFiles)) {
                 $fp = Join-Path $InstallDir $f
                 if (Test-Path $fp) {
                     Remove-Item $fp -Force -ErrorAction SilentlyContinue
@@ -189,6 +192,12 @@ try {
             $dst = Join-Path $InstallDir $f
             Copy-Item -Path $src -Destination $dst -Force
             Unblock-File -Path $dst -ErrorAction SilentlyContinue
+        }
+    }
+    foreach ($legacy in $LegacyCleanupFiles) {
+        $lp = Join-Path $InstallDir $legacy
+        if (Test-Path $lp) {
+            Remove-Item -Path $lp -Force -ErrorAction SilentlyContinue
         }
     }
 

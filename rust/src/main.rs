@@ -20,7 +20,7 @@ mod pill;
 mod self_test;
 mod telemetry;
 
-pub use gauge::{archive, launcher, pricing, quota, session_meta, stats};
+pub use gauge::{archive, health, launcher, pricing, quota, session_meta, stats};
 
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -61,7 +61,7 @@ use cli::{
 use commands::WM_APP_FILES_CHANGED;
 use d2d::{theme_for, D2DFactories, Fonts};
 use dashboard::DashboardView;
-use pill::PillRenderer;
+use pill::{PillRenderer, PillTooltipRenderer};
 use self_test::{exercise_all_dashboard_views, run_self_test_dash_child};
 use stats::{DateScope, IncrementalScanner};
 use telemetry::{
@@ -74,6 +74,18 @@ use telemetry::{
 };
 
 fn run_app(opts: CliOpts) -> Result<()> {
+    if let Some(cli_args) = opts.cli_report_args {
+        attach_parent_console_if_available();
+        let mut stdout = std::io::stdout().lock();
+        let mut stderr = std::io::stderr().lock();
+        let code = gauge::cli_report::run_cli_with_args(cli_args, false, &mut stdout, &mut stderr);
+        let _ = stdout.flush();
+        let _ = stderr.flush();
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
     if opts.show_version || opts.show_help {
         attach_parent_console_if_available();
         if opts.show_version {
@@ -415,6 +427,9 @@ fn run_app(opts: CliOpts) -> Result<()> {
             last_dash_spawn: None,
             pill_hwnd,
             pill_renderer: PillRenderer::new(),
+            pill_tip_hwnd: HWND::default(),
+            pill_tip_renderer: PillTooltipRenderer::new(),
+            pill_tip_visible: false,
             pill_dpi,
             tray_hover_dpi: pill_dpi,
             pill_pos: (0, 0),
@@ -472,6 +487,7 @@ fn run_app(opts: CliOpts) -> Result<()> {
             last_running_expire_check: now_init,
             last_tray_alert_sig: Some(init_sig),
             last_quota_minute: Utc::now().timestamp() / 60,
+            last_health_bucket: 0,
             fullscreen_probe: FullscreenProbe::new(),
             last_topmost_check: now_init,
             tray_hover_last_rect_refresh: now_init,
@@ -782,6 +798,7 @@ fn run_app(opts: CliOpts) -> Result<()> {
         }
 
         with_app(|app| {
+            app.destroy_pill_tooltip();
             app.scanner.flush_archive();
             app.dir_watcher.take();
             app.power_guard.take();
@@ -820,6 +837,7 @@ mod tests {
             data_dirs,
             sessions,
             agg,
+            active_health: None,
             statusline: None,
             statusline_changed: false,
             quota_providers: Vec::new(),
@@ -1056,5 +1074,16 @@ mod tests {
             Some((234, 123_456, 24.5))
         );
         assert_eq!(parse_dash_child_ok_line("SELF_TEST_DASH_READY"), None);
+
+        let cli_sub = parse_args_from(["cli", "--compact", "--human"], false);
+        assert_eq!(
+            cli_sub.cli_report_args,
+            Some(vec!["cli".to_string(), "--compact".to_string(), "--human".to_string()])
+        );
+        let cli_flag = parse_args_from(["--view=health", "--format", "json"], false);
+        assert_eq!(
+            cli_flag.cli_report_args,
+            Some(vec!["--view=health".to_string(), "--format".to_string(), "json".to_string()])
+        );
     }
 }
