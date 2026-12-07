@@ -668,7 +668,9 @@ impl DashboardView {
                     ),
                     None => ("-".into(), "-".into(), "-".into(), "-".into()),
                 };
-                let rule_col = if !r.note.is_empty() && r.source == PriceSource::Builtin {
+                let rule_col = if !r.note.is_empty()
+                    && (r.source == PriceSource::Builtin || r.source.is_litellm())
+                {
                     format!("{} ({})", r.matched_rule, r.note)
                 } else if !r.note.is_empty() && r.source == PriceSource::Unpriced {
                     r.note.clone()

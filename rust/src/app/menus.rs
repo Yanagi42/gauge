@@ -45,6 +45,12 @@ use super::window::{
 use super::with_app;
 
 pub(crate) fn handle_install_statusline_bridge_safe(hwnd: HWND) {
+    if with_app(|app| app.demo_mode).unwrap_or(false) {
+        with_app(|app| {
+            app.notify_banner("演示模式不修改本机 /statusline 配置", false);
+        });
+        return;
+    }
     let Some(settings_path) = quota::default_agy_cli_settings_path() else {
         with_app(|app| {
             if let Some(view) = &mut app.dash_view {
@@ -162,6 +168,12 @@ pub(crate) fn handle_install_statusline_bridge_safe(hwnd: HWND) {
 }
 
 pub(crate) fn handle_uninstall_statusline_bridge_safe(hwnd: HWND) {
+    if with_app(|app| app.demo_mode).unwrap_or(false) {
+        with_app(|app| {
+            app.notify_banner("演示模式不修改本机 /statusline 配置", false);
+        });
+        return;
+    }
     let Some(settings_path) = quota::default_agy_cli_settings_path() else {
         return;
     };
@@ -875,7 +887,9 @@ pub(crate) fn handle_pill_or_tray_context_menu(hwnd: HWND) {
                     });
                 }
                 CMD_TOGGLE_AUTOSTART => {
-                    let _ = set_autostart_enabled(!autostart);
+                    if !with_app(|app| app.demo_mode).unwrap_or(false) {
+                        let _ = set_autostart_enabled(!autostart);
+                    }
                 }
                 CMD_TOGGLE_HUMAN => {
                     with_app(|app| {

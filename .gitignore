@@ -1,9 +1,11 @@
 # Rust build outputs
 rust/target/
+dist/
 *.exe
 
 # Local runtime state / user overrides (written only beside exe)
 statusline_state.json
+claude_statusline_state.json
 statusline_config.json
 budget.json
 archive.json
@@ -11,6 +13,7 @@ archive.json.bak
 archive.json.*.bak
 archive/
 pricing.json
+model_prices_and_context_window.json
 session_meta.json
 terminal.json
 

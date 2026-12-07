@@ -1,5 +1,5 @@
 //! Fast native Windows console CLI (`gauge-cli.exe`) for strictly read-only multi-agent
-//! Token / Cost / Budget / Active Session Avalanche Guard queries & exports.
+//! Token / Cost / Budget / Official Quota queries & exports.
 //!
 //! Zero Direct2D, zero DirectWrite, zero GUI subsystem overhead — preserves synchronous
 //! terminal execution, stdout piping, and exact `--check-budget` exit codes (`0`/`10`/`20`).

@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use crate::pricing::{CostBreakdown, PricingCatalog};
+use crate::pricing::{CostBreakdown, CostCalcMode, PricingCatalog};
 use crate::quota::ProviderQuotaSnapshot;
 use crate::stats::{
     intern_str, intern_str_id, is_compaction_model, AgentFamily, LocalTzCache, SourceKind, StrId,
@@ -619,6 +619,7 @@ pub struct SummaryBucket {
     pub model: Arc<str>,
     pub price_model: Arc<str>,
     pub ctx_tier: u8,
+    pub has_native_cost: bool,
     pub calls: u64,
     pub input_tokens: u64,
     pub cache_read_tokens: u64,
@@ -626,11 +627,13 @@ pub struct SummaryBucket {
     pub cache_write_1h_tokens: u64,
     pub output_tokens: u64,
     pub peak_context: u64,
+    pub native_cost_usd: f64,
 }
 
 impl SummaryBucket {
-    /// Prices this bucket's aggregated tokens under `pricing` with bit-for-bit parity against
-    /// per-turn `price_turn_record` (including tiered thresholds and 1h ephemeral cache writes).
+    /// Prices this bucket's aggregated tokens under `pricing` using local catalog rates
+    /// (equivalent to `CostCalcMode::Calculate`), with bit-for-bit parity against per-turn
+    /// `price_turn_record` (including tiered thresholds and 1h ephemeral cache writes).
     pub fn price(&self, pricing: &PricingCatalog) -> CostBreakdown {
         let ctx = ctx_sample_for_tier(self.ctx_tier, self.peak_context);
         let Some(rate) = pricing.resolve_rate(&self.price_model, ctx, self.local_date) else {
@@ -653,7 +656,56 @@ impl SummaryBucket {
         cost
     }
 
+    pub fn price_with_mode(&self, pricing: &PricingCatalog, mode: CostCalcMode) -> CostBreakdown {
+        match mode {
+            CostCalcMode::Calculate => self.price(pricing),
+            CostCalcMode::Display => {
+                if self.has_native_cost {
+                    pricing.breakdown_from_native_usd(
+                        &self.price_model,
+                        self.input_tokens,
+                        self.cache_read_tokens,
+                        self.cache_write_tokens,
+                        self.cache_write_1h_tokens,
+                        self.output_tokens,
+                        self.local_date,
+                        self.native_cost_usd,
+                    )
+                } else {
+                    CostBreakdown {
+                        unpriced_calls: self.calls,
+                        ..Default::default()
+                    }
+                }
+            }
+            CostCalcMode::Auto => {
+                if self.has_native_cost {
+                    pricing.breakdown_from_native_usd(
+                        &self.price_model,
+                        self.input_tokens,
+                        self.cache_read_tokens,
+                        self.cache_write_tokens,
+                        self.cache_write_1h_tokens,
+                        self.output_tokens,
+                        self.local_date,
+                        self.native_cost_usd,
+                    )
+                } else {
+                    self.price(pricing)
+                }
+            }
+        }
+    }
+
     pub fn to_token_counts(&self, pricing: &PricingCatalog) -> TokenCounts {
+        self.to_token_counts_with_mode(pricing, CostCalcMode::Auto)
+    }
+
+    pub fn to_token_counts_with_mode(
+        &self,
+        pricing: &PricingCatalog,
+        mode: CostCalcMode,
+    ) -> TokenCounts {
         TokenCounts {
             calls: self.calls,
             input_tokens: self.input_tokens,
@@ -661,7 +713,7 @@ impl SummaryBucket {
             cache_write_tokens: self.cache_write_tokens,
             output_tokens: self.output_tokens,
             peak_context: self.peak_context,
-            cost: self.price(pricing),
+            cost: self.price_with_mode(pricing, mode),
         }
     }
 }
@@ -721,6 +773,7 @@ struct PendingEarlyBucketTurn {
     cache_write_1h_tokens: u64,
     output_tokens: u64,
     peak_context: u64,
+    native_cost_usd: Option<f64>,
 }
 
 /// Streaming O(1)-memory accumulator that builds `SessionSummaryData` in a single pass without
@@ -784,6 +837,7 @@ impl SummaryAccumulator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn add_to_bucket(
         buckets: &mut Vec<SummaryBucket>,
@@ -797,10 +851,14 @@ impl SummaryAccumulator {
         cache_write_1h_tokens: u64,
         output_tokens: u64,
         peak_context: u64,
+        native_cost_usd: Option<f64>,
     ) {
+        let has_native_cost = native_cost_usd.is_some();
+        let nc = native_cost_usd.unwrap_or(0.0);
         if let Some(b) = buckets.iter_mut().find(|b| {
             b.local_date == local_date
                 && b.ctx_tier == ctx_tier
+                && b.has_native_cost == has_native_cost
                 && b.model.as_ref() == model.as_ref()
                 && b.price_model.as_ref() == price_model.as_ref()
         }) {
@@ -810,6 +868,7 @@ impl SummaryAccumulator {
             b.cache_write_tokens = b.cache_write_tokens.saturating_add(cache_write_tokens);
             b.cache_write_1h_tokens = b.cache_write_1h_tokens.saturating_add(cache_write_1h_tokens);
             b.output_tokens = b.output_tokens.saturating_add(output_tokens);
+            b.native_cost_usd += nc;
             if peak_context > b.peak_context {
                 b.peak_context = peak_context;
             }
@@ -819,6 +878,7 @@ impl SummaryAccumulator {
                 model,
                 price_model,
                 ctx_tier,
+                has_native_cost,
                 calls: 1,
                 input_tokens,
                 cache_read_tokens,
@@ -826,6 +886,7 @@ impl SummaryAccumulator {
                 cache_write_1h_tokens,
                 output_tokens,
                 peak_context,
+                native_cost_usd: nc,
             });
         }
     }
@@ -843,6 +904,7 @@ impl SummaryAccumulator {
         output_tokens: u64,
         reasoning_tokens: u64,
         thinking_chars: u64,
+        native_cost_usd: Option<f64>,
         tz_cache: &mut LocalTzCache,
     ) {
         self.turns_count += 1;
@@ -908,6 +970,7 @@ impl SummaryAccumulator {
                 cw_1h,
                 output_tokens,
                 ctx,
+                native_cost_usd,
             );
         } else if is_real_named {
             Self::add_to_bucket(
@@ -922,6 +985,7 @@ impl SummaryAccumulator {
                 cw_1h,
                 output_tokens,
                 ctx,
+                native_cost_usd,
             );
         } else if let Some(prev) = self.last_real_model.as_ref() {
             Self::add_to_bucket(
@@ -936,6 +1000,7 @@ impl SummaryAccumulator {
                 cw_1h,
                 output_tokens,
                 ctx,
+                native_cost_usd,
             );
         } else {
             self.pending_early.push(PendingEarlyBucketTurn {
@@ -948,6 +1013,7 @@ impl SummaryAccumulator {
                 cache_write_1h_tokens: cw_1h,
                 output_tokens,
                 peak_context: ctx,
+                native_cost_usd,
             });
         }
     }
@@ -964,6 +1030,7 @@ impl SummaryAccumulator {
             t.output_tokens(),
             t.reasoning_tokens(),
             t.thinking_chars(),
+            t.native_cost_usd(),
             tz_cache,
         );
     }
@@ -994,6 +1061,7 @@ impl SummaryAccumulator {
                 p.cache_write_1h_tokens,
                 p.output_tokens,
                 p.peak_context,
+                p.native_cost_usd,
             );
         }
 
@@ -1717,6 +1785,60 @@ impl<'de> Deserialize<'de> for OptFlexI64 {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
                 Ok(OptFlexI64(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Lossy non-negative finite `f64` deserializer ignoring null/negative/NaN/unexpected types.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OptFlexF64(pub Option<f64>);
+
+impl<'de> Deserialize<'de> for OptFlexF64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = OptFlexF64;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("optional non-negative f64")
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(OptFlexF64((v.is_finite() && v >= 0.0).then_some(v)))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(OptFlexF64(Some(v as f64)))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(OptFlexF64((v >= 0).then_some(v as f64)))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                let parsed = v
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|x| x.is_finite() && *x >= 0.0);
+                Ok(OptFlexF64(parsed))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptFlexF64(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptFlexF64(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptFlexF64(None))
+            }
+            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+                OptFlexF64::deserialize(d)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptFlexF64(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptFlexF64(None))
             }
         }
         deserializer.deserialize_any(V)

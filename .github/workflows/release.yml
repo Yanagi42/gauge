@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.2.0)'
+        required: true
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release-windows-x64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.tag }}"
+          } else {
+            "${{ github.ref_name }}"
+          }
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+') {
+            throw "Invalid release tag: $tag"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Test & build release binaries
+        working-directory: rust
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo test --all-targets --locked
+          cargo build --release --locked
+
+      - name: Verify PE static IAT boundaries
+        working-directory: rust
+        run: |
+          $banned = @('winhttp.dll', 'wininet.dll', 'ws2_32.dll', 'dnsapi.dll', 'urlmon.dll', 'crypt32.dll', 'd2d1.dll', 'dwrite.dll')
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vcRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vcRoot\VC\Tools\MSVC" -Filter dumpbin.exe -Recurse | Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } | Select-Object -First 1 -ExpandProperty FullName
+          foreach ($bin in @('target\release\gauge.exe', 'target\release\gauge-cli.exe', 'target\release\agy-statusline.exe')) {
+            $out = & $dumpbin /NOLOGO /IMPORTS $bin
+            $imports = @($out | Where-Object { $_ -match '^\s+([A-Za-z0-9._-]+\.dll)\s*$' } | ForEach-Object { $Matches[1].ToLowerInvariant() } | Sort-Object -Unique)
+            foreach ($bad in $banned) {
+              if ($imports -contains $bad) {
+                throw "PE IAT violation: $bin statically imports '$bad'"
+              }
+            }
+          }
+
+      - name: Package portable ZIP and SHA256SUMS.txt
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $dist = Join-Path $PWD 'dist'
+          $stage = Join-Path $dist 'stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          foreach ($exe in @('gauge.exe', 'gauge-cli.exe', 'agy-statusline.exe')) {
+            Copy-Item (Join-Path 'rust\target\release' $exe) (Join-Path $stage $exe) -Force
+            Copy-Item (Join-Path 'rust\target\release' $exe) (Join-Path $dist $exe) -Force
+          }
+          foreach ($f in @('agy-statusline.cmd', 'gauge-cli.cmd', 'README.md', 'README.en.md', 'LICENSE', 'SECURITY.md')) {
+            if (Test-Path $f) {
+              Copy-Item $f (Join-Path $stage $f) -Force
+            }
+          }
+
+          $zipName = "gauge-$tag-windows-x64.zip"
+          $zipPath = Join-Path $dist $zipName
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zipPath -Force
+
+          $assets = @($zipName, 'gauge.exe', 'gauge-cli.exe', 'agy-statusline.exe')
+          $lines = foreach ($name in $assets) {
+            $hash = (Get-FileHash -Path (Join-Path $dist $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $lines | Set-Content -Path (Join-Path $dist 'SHA256SUMS.txt') -Encoding ascii
+          Get-Content (Join-Path $dist 'SHA256SUMS.txt')
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-path: |
+            dist/gauge-*-windows-x64.zip
+            dist/gauge.exe
+            dist/gauge-cli.exe
+            dist/agy-statusline.exe
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $zipPath = "dist/gauge-$tag-windows-x64.zip"
+          gh release create $tag `
+            $zipPath `
+            dist/SHA256SUMS.txt `
+            dist/gauge.exe `
+            dist/gauge-cli.exe `
+            dist/agy-statusline.exe `
+            --title "Gauge $tag" `
+            --generate-notes

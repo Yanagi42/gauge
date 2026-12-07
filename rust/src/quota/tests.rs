@@ -1053,3 +1053,182 @@ fn test_codex_huge_corrupted_resets_in_seconds_never_panics() {
         assert!((q.buckets[0].remaining_pct().unwrap() - 67.0).abs() < 0.01);
     }
 }
+
+#[test]
+fn test_claude_code_quota_provider_expiry_invalid_json_pii_stripping_and_merge() {
+    let now = DateTime::parse_from_rfc3339("2026-12-07T08:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let reset_5h = (now + Duration::hours(2)).timestamp();
+    let reset_7d = (now + Duration::days(5)).timestamp();
+
+    // 1) Invalid, empty, or unrelated JSON payloads are gracefully rejected without panicking.
+    assert!(parse_claude_statusline_payload("", now).is_none());
+    assert!(parse_claude_statusline_payload("{broken-json", now).is_none());
+    assert!(parse_claude_statusline_payload("[]", now).is_none());
+    assert!(parse_claude_statusline_payload(r#"{"foo": 123}"#, now).is_none());
+
+    // 2) Full Claude Code statusLine payload with PII fields -> parsed cleanly, PII stripped on disk.
+    let raw = format!(
+        r#"{{
+            "session_id": "sess-secret-999",
+            "transcript_path": "C:\\Users\\alice\\secret-repo\\transcript.jsonl",
+            "cwd": "C:\\Users\\alice\\secret-repo",
+            "workspace": {{"current_dir": "C:\\Users\\alice\\secret-repo"}},
+            "email": "alice@example.com",
+            "model": {{"id": "claude-opus-4-6", "display_name": "Opus 4.6"}},
+            "context_window": {{"used_percentage": 38.5, "context_window_size": 200000}},
+            "cost": {{"total_cost_usd": 2.45, "total_api_duration_ms": 18500, "total_duration_ms": 95000}},
+            "rate_limits": {{
+                "five_hour": {{"used_percentage": 84.0, "resets_at": {reset_5h}}},
+                "seven_day": {{"used_percentage": 20.0, "resets_at": {reset_7d}}},
+                "seven_day_sonnet": {{"used_percentage": 12.0, "resets_at": {reset_7d}}}
+            }}
+        }}"#
+    );
+    let parsed = parse_claude_statusline_payload(&raw, now).expect("valid claude payload");
+    assert_eq!(parsed.model_id, "claude-opus-4-6");
+    assert_eq!(parsed.model_display, "Opus 4.6");
+    assert!((parsed.session_cost_usd.unwrap() - 2.45).abs() < 1e-6);
+    assert_eq!(parsed.total_api_duration_ms, Some(18_500));
+    assert_eq!(parsed.extra_windows.len(), 1);
+
+    let tmp_state = std::env::temp_dir().join(format!(
+        "gauge_claude_quota_test_{}.json",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp_state);
+    save_claude_statusline_state(&tmp_state, &parsed).unwrap();
+    let disk_text = fs::read_to_string(&tmp_state).unwrap();
+    assert!(!disk_text.contains("sess-secret-999"), "PII leaked: {disk_text}");
+    assert!(!disk_text.contains("alice"), "PII leaked: {disk_text}");
+    assert!(!disk_text.contains("secret-repo"), "PII leaked: {disk_text}");
+    assert!(!disk_text.contains("transcript_path"), "PII leaked: {disk_text}");
+
+    // 3) Hot-reloading ClaudeCodeQuotaProvider + active/expired/stale transitions + alerts.
+    let provider = ClaudeCodeQuotaProvider::new(Some(tmp_state.clone()));
+    assert_eq!(provider.kind(), QuotaProviderKind::ClaudeCode);
+    assert_eq!(provider.display_name(), "Claude Code");
+
+    let q_live = provider.snapshot(now + Duration::minutes(1)).expect("live snapshot");
+    assert_eq!(q_live.provider, QuotaProviderKind::ClaudeCode);
+    assert_eq!(q_live.provenance(now + Duration::minutes(1)), QuotaProvenance::OfficialLive);
+    assert_eq!(q_live.buckets.len(), 3);
+    // Tightest bucket first: claude-5h @ 16% remaining
+    assert_eq!(q_live.buckets[0].id, "claude-5h");
+    assert_eq!(q_live.buckets[0].compact_tag(), "C5h");
+    assert!((q_live.buckets[0].remaining_pct().unwrap() - 16.0).abs() < 0.05);
+    assert!(q_live.credits_summary.as_deref().unwrap().contains("Session $2.45"));
+    assert!(q_live.credits_summary.as_deref().unwrap().contains("API 18.5s"));
+
+    // Alert fires for claude-5h <= 20% warn threshold.
+    let alerts = evaluate_alerts_for_providers(
+        &BudgetConfig::default(),
+        "2026-12-07",
+        0.0,
+        "2026-W50",
+        0.0,
+        std::slice::from_ref(&q_live),
+        now + Duration::minutes(1),
+    );
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].severity, AlertSeverity::Warn);
+    assert!(alerts[0].dedup_key.starts_with("quota:claude_code:claude-5h:"));
+
+    // After 15 minutes (>10m staleness) while windows are still active -> OfficialStale.
+    let t_stale = now + Duration::minutes(15);
+    let q_stale = provider.snapshot(t_stale).expect("stale snapshot");
+    assert_eq!(q_stale.provenance(t_stale), QuotaProvenance::OfficialStale);
+
+    // After 3 hours, 5h window has expired (disabled = true) while 7d remains active!
+    let t_after_5h = now + Duration::hours(3);
+    let q_after_5h = provider.snapshot(t_after_5h).expect("after 5h");
+    let active_after_5h = q_after_5h.active_buckets(t_after_5h);
+    assert_eq!(active_after_5h.len(), 2);
+    assert!(active_after_5h.iter().all(|b| b.id != "claude-5h"));
+
+    // After 6 days, ALL windows expired -> provenance drops cleanly to LocalEstimate.
+    let t_all_expired = now + Duration::days(6);
+    let q_expired = provider.snapshot(t_all_expired).expect("all expired");
+    assert_eq!(q_expired.provenance(t_all_expired), QuotaProvenance::LocalEstimate);
+    assert!(q_expired.active_buckets(t_all_expired).is_empty());
+
+    // 4) Anti-rollback merge within the same window + rollover to a newer window.
+    let mut lower_inc = parsed.clone();
+    lower_inc.captured_at_utc = now + Duration::seconds(30);
+    lower_inc.five_hour.as_mut().unwrap().used_percentage = 65.0; // stale concurrent terminal
+    let merged_same = merge_claude_statusline_state(&lower_inc, Some(&parsed), now + Duration::seconds(30));
+    assert!((merged_same.five_hour.as_ref().unwrap().used_percentage - 84.0).abs() < 1e-6);
+
+    let mut rollover_inc = parsed.clone();
+    rollover_inc.captured_at_utc = now + Duration::hours(3);
+    rollover_inc.five_hour = Some(ClaudeRateLimitWindow {
+        used_percentage: 5.0,
+        resets_at_utc: Some(now + Duration::hours(7)),
+    });
+    let merged_roll = merge_claude_statusline_state(&rollover_inc, Some(&parsed), now + Duration::hours(3));
+    assert!((merged_roll.five_hour.as_ref().unwrap().used_percentage - 5.0).abs() < 1e-6);
+
+    let _ = fs::remove_file(&tmp_state);
+}
+
+#[test]
+fn test_claude_statusline_safe_settings_install_uninstall_in_temp_dir() {
+    let base = std::env::temp_dir().join(format!(
+        "gauge_claude_sl_installer_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let claude_dir = base.join(".claude");
+    fs::create_dir_all(&claude_dir).unwrap();
+    let settings = claude_dir.join("settings.json");
+    let exe = base.join("agy-statusline.exe");
+
+    fs::write(&settings, "{\n  \"permissions\": {\"defaultMode\": \"default\"}\n}\n").unwrap();
+    assert_eq!(
+        inspect_claude_statusline_at(&settings, &exe),
+        CliStatuslineStatus::NotConfigured
+    );
+
+    let out1 = install_claude_statusline_at(&settings, &exe, false).unwrap();
+    assert!(!out1.already_current);
+    assert!(out1.backup_path.as_deref().is_some_and(Path::exists));
+    assert!(matches!(
+        inspect_claude_statusline_at(&settings, &exe),
+        CliStatuslineStatus::ManagedCurrent { .. }
+    ));
+
+    let body: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(body["permissions"]["defaultMode"], "default");
+    assert_eq!(body["statusLine"]["type"], "command");
+    assert!(body["statusLine"]["command"]
+        .as_str()
+        .unwrap()
+        .contains("--provider claude"));
+
+    // Idempotent second install
+    let out2 = install_claude_statusline_at(&settings, &exe, false).unwrap();
+    assert!(out2.already_current);
+
+    // Safe uninstall removes only Gauge statusLine
+    assert!(uninstall_claude_statusline_at(&settings).unwrap());
+    assert_eq!(
+        inspect_claude_statusline_at(&settings, &exe),
+        CliStatuslineStatus::NotConfigured
+    );
+
+    // Third-party statusLine is protected unless forced
+    fs::write(
+        &settings,
+        r#"{"statusLine":{"type":"command","command":"node my-custom-claude-bar.js"}}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        inspect_claude_statusline_at(&settings, &exe),
+        CliStatuslineStatus::ThirdParty { .. }
+    ));
+    assert!(install_claude_statusline_at(&settings, &exe, false).is_err());
+    assert!(uninstall_claude_statusline_at(&settings).is_err());
+
+    let _ = fs::remove_dir_all(&base);
+}

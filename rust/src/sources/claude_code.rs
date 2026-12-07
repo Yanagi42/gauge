@@ -24,8 +24,8 @@ use crate::pricing::CostBreakdown;
 use crate::sources::{
     clean_single_line, compute_running_hint, non_symlink_dir, read_header_fingerprint,
     retain_latest_turn_for_summary, try_seek_for_tail, AdapterPoll, CharCount, FileSig,
-    FlexTimestamp, FlexU64, HeaderFingerprint, InternedStrIdSeed, OptFlexBool, OptFlexString,
-    ParsedSession, SafeFs, SessionSummaryData, SourceAdapter, SourceScanResult,
+    FlexTimestamp, FlexU64, HeaderFingerprint, InternedStrIdSeed, OptFlexBool, OptFlexF64,
+    OptFlexString, ParsedSession, SafeFs, SessionSummaryData, SourceAdapter, SourceScanResult,
 };
 use crate::stats::{
     push_tools_into_pool, LocalTzCache, SourceKind, StrId, TurnRecord,
@@ -62,6 +62,13 @@ struct DedupTurnAcc {
     tool_names: Vec<StrId>,
     seen_tool_ids: HashSet<String>,
     thinking_chars: u64,
+    native_cost_usd: Option<f64>,
+    /// Earliest streaming chunk timestamp + output_tokens for this deduped assistant turn.
+    stream_first_ts: Option<DateTime<Utc>>,
+    stream_first_out: u64,
+    /// Latest chunk timestamp where `output_tokens` strictly increased (immune to post-decode tool waits).
+    stream_last_ts: Option<DateTime<Utc>>,
+    stream_last_out: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1080,6 +1087,7 @@ struct RawClaudeMessage {
     tools: Vec<(Option<String>, StrId)>,
     thinking_chars: u64,
     user_text: Option<String>,
+    native_cost_usd: Option<f64>,
 }
 
 struct RawClaudeLine {
@@ -1092,6 +1100,7 @@ struct RawClaudeLine {
     request_id: Option<String>,
     uuid: Option<String>,
     timestamp_utc: Option<DateTime<Utc>>,
+    native_cost_usd: Option<f64>,
     message: Option<RawClaudeMessage>,
 }
 
@@ -1127,6 +1136,7 @@ impl<'de> de::DeserializeSeed<'de> for ClaudeLineSeed {
                     request_id: None,
                     uuid: None,
                     timestamp_utc: None,
+                    native_cost_usd: None,
                     message: None,
                 };
                 while let Some(key) = map.next_key::<&str>()? {
@@ -1186,6 +1196,11 @@ impl<'de> de::DeserializeSeed<'de> for ClaudeLineSeed {
                             let FlexTimestamp(ts) = map.next_value()?;
                             out.timestamp_utc = ts;
                         }
+                        "costUSD" | "cost_usd" | "total_cost_usd" => {
+                            if let OptFlexF64(Some(v)) = map.next_value()? {
+                                out.native_cost_usd = Some(v);
+                            }
+                        }
                         "message" if self.parse_message => {
                             out.message = map.next_value_seed(ClaudeMessageSeed {
                                 capture_user_text: self.need_user_preview,
@@ -1233,6 +1248,7 @@ impl<'de> de::DeserializeSeed<'de> for ClaudeMessageSeed {
                     tools: Vec::new(),
                     thinking_chars: 0,
                     user_text: None,
+                    native_cost_usd: None,
                 };
                 while let Some(key) = map.next_key::<&str>()? {
                     match key {
@@ -1259,6 +1275,11 @@ impl<'de> de::DeserializeSeed<'de> for ClaudeMessageSeed {
                         }
                         "usage" => {
                             msg.usage = map.next_value_seed(ClaudeUsageSeed)?;
+                        }
+                        "costUSD" | "cost_usd" | "total_cost_usd" => {
+                            if let OptFlexF64(Some(v)) = map.next_value()? {
+                                msg.native_cost_usd = Some(v);
+                            }
                         }
                         "content" => {
                             let (tools, th_chars, u_txt) =
@@ -1796,6 +1817,11 @@ fn parse_claude_from_offset(
                 tool_names: Vec::new(),
                 seen_tool_ids: HashSet::new(),
                 thinking_chars: 0,
+                native_cost_usd: None,
+                stream_first_ts: None,
+                stream_first_out: 0,
+                stream_last_ts: None,
+                stream_last_out: 0,
             }
         });
 
@@ -1803,6 +1829,12 @@ fn parse_claude_from_offset(
             if m != StrId::UNKNOWN {
                 acc.model = m;
             }
+        }
+        if let Some(nc) = parsed.native_cost_usd.or(message.native_cost_usd) {
+            acc.native_cost_usd = Some(match acc.native_cost_usd {
+                Some(prev) => prev.max(nc),
+                None => nc,
+            });
         }
         if let Some(ts) = parsed.timestamp_utc {
             acc.timestamp_utc = Some(match acc.timestamp_utc {
@@ -1834,6 +1866,26 @@ fn parse_claude_from_offset(
                     .max(cache_write_1h_tokens)
                     .min(cache_write_tokens);
             }
+            // Track streaming decode window strictly across monotonically increasing `output_tokens`
+            // so duplicate trailing lines during tool execution do not corrupt decode TPS.
+            if let Some(ts) = parsed.timestamp_utc {
+                if output_tokens > 0 {
+                    match acc.stream_first_ts {
+                        None => {
+                            acc.stream_first_ts = Some(ts);
+                            acc.stream_first_out = output_tokens;
+                            acc.stream_last_ts = Some(ts);
+                            acc.stream_last_out = output_tokens;
+                        }
+                        Some(first_ts) => {
+                            if output_tokens > acc.stream_last_out && ts >= first_ts {
+                                acc.stream_last_ts = Some(ts);
+                                acc.stream_last_out = output_tokens;
+                            }
+                        }
+                    }
+                }
+            }
             acc.output_tokens = acc.output_tokens.max(output_tokens);
             acc.has_usage = true;
         }
@@ -1849,6 +1901,52 @@ fn parse_claude_from_offset(
         }
         acc.thinking_chars = acc.thinking_chars.saturating_add(message.thinking_chars);
     }
+
+    let build_turn = |acc: &DedupTurnAcc, step_index: i64, tool_pool: &mut Vec<StrId>| -> TurnRecord {
+        let (tool_start, tool_len) = push_tools_into_pool(tool_pool, &acc.tool_names);
+        let mut rec = TurnRecord::new(
+            step_index,
+            acc.timestamp_utc,
+            acc.model,
+            false,
+            acc.input_tokens,
+            acc.cache_read_tokens,
+            acc.cache_write_tokens,
+            acc.cache_write_1h_tokens.min(acc.cache_write_tokens),
+            acc.output_tokens,
+            0,
+            tool_start,
+            tool_len,
+            acc.thinking_chars,
+            None,
+            CostBreakdown::default(),
+        );
+        if acc.native_cost_usd.is_some() {
+            rec.set_native_cost_usd(acc.native_cost_usd);
+        }
+        // Compute TTFT-free streaming decode TPS when multi-chunk assistant output spans >= 1.5s
+        // with >= 64 incremental output tokens.
+        if let (Some(t0), Some(t1)) = (acc.stream_first_ts, acc.stream_last_ts) {
+            let dt_ms = (t1 - t0).num_milliseconds();
+            let delta_out = acc.stream_last_out.saturating_sub(acc.stream_first_out);
+            if (1_500..=3_600_000).contains(&dt_ms)
+                && delta_out >= crate::stats::TPS_MIN_STREAM_OUTPUT_TOKENS
+                && acc.output_tokens > 0
+            {
+                let decode_tps = delta_out as f64 / (dt_ms as f64 / 1000.0);
+                if decode_tps.is_finite() && decode_tps > 0.1 {
+                    let eff_ds = ((acc.output_tokens as f64 / decode_tps) * 10.0)
+                        .round()
+                        .clamp(1.0, 65_534.0) as u16;
+                    if eff_ds >= crate::stats::TPS_MIN_STREAM_GEN_DS {
+                        rec.set_gen_ds(Some(eff_ds));
+                        rec.set_stream_decode_tps(true);
+                    }
+                }
+            }
+        }
+        rec
+    };
 
     let mut tool_pool: Vec<StrId> = Vec::new();
     let turns: Arc<[TurnRecord]> = if retain_tail {
@@ -1868,24 +1966,7 @@ fn parse_claude_from_offset(
                 continue;
             }
             let step_index = (out.len() + 1) as i64;
-            let (tool_start, tool_len) = push_tools_into_pool(&mut tool_pool, &acc.tool_names);
-            out.push(TurnRecord::new(
-                step_index,
-                acc.timestamp_utc,
-                acc.model,
-                false,
-                acc.input_tokens,
-                acc.cache_read_tokens,
-                acc.cache_write_tokens,
-                acc.cache_write_1h_tokens.min(acc.cache_write_tokens),
-                acc.output_tokens,
-                0,
-                tool_start,
-                tool_len,
-                acc.thinking_chars,
-                None,
-                CostBreakdown::default(),
-            ));
+            out.push(build_turn(acc, step_index, &mut tool_pool));
         }
         out.into()
     } else {
@@ -1905,24 +1986,7 @@ fn parse_claude_from_offset(
                 continue;
             }
             let step_index = (out.len() + 1) as i64;
-            let (tool_start, tool_len) = push_tools_into_pool(&mut tool_pool, &acc.tool_names);
-            out.push(TurnRecord::new(
-                step_index,
-                acc.timestamp_utc,
-                acc.model,
-                false,
-                acc.input_tokens,
-                acc.cache_read_tokens,
-                acc.cache_write_tokens,
-                acc.cache_write_1h_tokens.min(acc.cache_write_tokens),
-                acc.output_tokens,
-                0,
-                tool_start,
-                tool_len,
-                acc.thinking_chars,
-                None,
-                CostBreakdown::default(),
-            ));
+            out.push(build_turn(&acc, step_index, &mut tool_pool));
         }
         dedup.by_key = HashMap::new();
         out.into()
@@ -2506,6 +2570,47 @@ mod tests {
             .find(|s| s.is_subagent)
             .unwrap();
         assert_eq!(sub_s.title, "Plan");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_streaming_decode_tps_native_cost_and_duplicate_wait_protection() {
+        let root = temp_test_dir("stream_decode_tps");
+        let mut adapter = ClaudeCodeAdapter::new(root.clone());
+        let proj = root.join("projects").join("proj-tps");
+        let uuid = "bbbbbbbb-2222-3333-4444-555555555555";
+
+        write_lines(
+            &proj.join(format!("{uuid}.jsonl")),
+            &[
+                // Turn 1: multi-chunk streaming decode: t=0.0s (out=10) -> t=2.5s (out=210) -> t=5.0s (out=410)
+                // followed by a stalled duplicate at t=25.0s (out=410) during tool wait (MUST be ignored!)
+                r#"{"type":"assistant","uuid":"a1","requestId":"r1","timestamp":"2026-12-07T02:00:00.000Z","message":{"id":"m1","model":"claude-sonnet-4-6","stop_reason":null,"usage":{"input_tokens":1000,"cache_read_input_tokens":50000,"cache_creation_input_tokens":0,"output_tokens":10}}}"#,
+                r#"{"type":"assistant","uuid":"a2","requestId":"r1","timestamp":"2026-12-07T02:00:02.500Z","message":{"id":"m1","model":"claude-sonnet-4-6","stop_reason":null,"usage":{"input_tokens":1000,"cache_read_input_tokens":50000,"cache_creation_input_tokens":0,"output_tokens":210}}}"#,
+                r#"{"type":"assistant","uuid":"a3","requestId":"r1","timestamp":"2026-12-07T02:00:05.000Z","costUSD":0.1234,"message":{"id":"m1","model":"claude-sonnet-4-6","stop_reason":"tool_use","usage":{"input_tokens":1000,"cache_read_input_tokens":50000,"cache_creation_input_tokens":0,"output_tokens":410}}}"#,
+                r#"{"type":"assistant","uuid":"a4","requestId":"r1","timestamp":"2026-12-07T02:00:25.000Z","costUSD":0.1234,"message":{"id":"m1","model":"claude-sonnet-4-6","stop_reason":"tool_use","usage":{"input_tokens":1000,"cache_read_input_tokens":50000,"cache_creation_input_tokens":0,"output_tokens":410}}}"#,
+                // Turn 2: single assistant chunk only -> NO fake TTFT or speed!
+                r#"{"type":"assistant","uuid":"b1","requestId":"r2","timestamp":"2026-12-07T02:01:00.000Z","message":{"id":"m2","model":"claude-sonnet-4-6","stop_reason":"end_turn","usage":{"input_tokens":1000,"cache_read_input_tokens":50000,"cache_creation_input_tokens":0,"output_tokens":500}}}"#,
+            ],
+        );
+
+        let res = adapter.scan(Utc::now());
+        assert_eq!(res.sessions.len(), 1);
+        let turns = &res.sessions[0].turns;
+        assert_eq!(turns.len(), 2);
+
+        // Turn 1: delta_out = 400 over 5.0s = 80.0 tok/s (unaffected by t=25s duplicate!).
+        assert!(turns[0].is_stream_decode_tps());
+        let tps = turns[0].output_tps().expect("streaming decode tps");
+        assert!((tps - 80.0).abs() < 1.0, "expected ~80 tok/s, got {tps}");
+        assert!((turns[0].native_cost_usd().unwrap() - 0.1234).abs() < 1e-4);
+
+        // Turn 2: single line has no streaming span -> honest None!
+        assert!(!turns[1].is_stream_decode_tps());
+        assert_eq!(turns[1].gen_ds(), None);
+        assert_eq!(turns[1].output_tps(), None);
+        assert_eq!(turns[1].native_cost_usd(), None);
 
         let _ = fs::remove_dir_all(&root);
     }

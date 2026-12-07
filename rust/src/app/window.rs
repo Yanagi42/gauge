@@ -85,7 +85,7 @@ pub(crate) fn spawn_dashboard_process(initial_tab: DashInitialTab) -> bool {
             return None;
         }
         app.last_dash_spawn = Some(Instant::now());
-        if !app.self_test_mode {
+        if !app.self_test_mode && !app.demo_mode {
             save_user_prefs(&app.to_prefs());
         }
         Some((app.monitor_index, app.forward_args.clone()))
@@ -484,7 +484,7 @@ pub(crate) fn acquire_or_activate_single_instance(
     opts: &CliOpts,
     self_test_any: bool,
 ) -> Option<Option<SingleInstanceGuard>> {
-    if opts.allow_multiple || self_test_any {
+    if opts.allow_multiple || opts.demo_mode || self_test_any {
         return Some(None);
     }
     if opts.dashboard_only {

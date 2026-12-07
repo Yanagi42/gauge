@@ -1,35 +1,71 @@
-//! Fast native console bridge (`agy-statusline.exe`) for Antigravity CLI `/statusline`.
+//! Fast native console bridge (`agy-statusline.exe`) for Antigravity CLI & Claude Code `/statusline`.
 //!
 //! Safety & Compliance:
-//!   - Receives official session/quota JSON directly from `agy` over `stdin`
-//!     (per https://antigravity.google/docs/cli/statusline).
-//!   - Atomically saves a PII-stripped snapshot (`statusline_state.json`) ONLY inside
-//!     this executable's own directory so `gauge.exe` and `gauge-cli.exe`
-//!     can display official remaining quotas & reset countdowns.
+//!   - Receives official session/quota JSON directly from `agy` or `claude` over `stdin`
+//!     (zero network, zero credentials, zero proxy).
+//!   - Atomically saves PII-stripped snapshots (`statusline_state.json` for Antigravity,
+//!     `claude_statusline_state.json` for Claude Code) ONLY inside this executable's own directory
+//!     so `gauge.exe` and `gauge-cli.exe` can display official remaining quotas & reset countdowns.
 //!   - Reads display preferences (`pill` / `bar` / `compact` and metric toggles) from companion
 //!     `statusline_config.json`, and extracts live TPS / cache-hit % strictly from plain-text
 //!     `transcript.jsonl` files (zero SQLite, zero network, zero credentials).
-//!   - Strictly read-only on `~/.gemini` during normal runs; only explicit `--install` / `--uninstall`
-//!     commands edit `~/.gemini/antigravity-cli/settings.json` (with backup & third-party protection).
+//!   - Strictly read-only on `~/.gemini` and `~/.claude` during normal runs; only explicit
+//!     `--install` / `--uninstall` commands edit `settings.json` (with backup & third-party protection).
 
 use std::io::{self, Read};
 use std::path::PathBuf;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use gauge::pricing::PricingCatalog;
 use gauge::quota::{
-    default_agy_cli_settings_path, default_statusline_config_path,
-    format_statusline_settings_snippet, format_tui_statusline_command, inspect_cli_statusline_at,
-    install_cli_statusline_at, load_statusline_config, load_statusline_state,
-    merge_statusline_quota_with_burn, parse_statusline_payload_with_meta,
-    resolve_agy_statusline_exe_path, save_statusline_state, uninstall_cli_statusline_at,
-    CliStatuslineStatus, StatuslineConfig, StatuslineSnapshot, StatuslineStdinMeta,
-    StatuslineStyle,
+    default_agy_cli_settings_path, default_claude_settings_path, default_statusline_config_path,
+    format_claude_statusline_command_value, format_claude_statusline_settings_snippet,
+    format_statusline_settings_snippet, format_tui_statusline_command, inspect_claude_statusline_at,
+    inspect_cli_statusline_at, install_claude_statusline_at, install_cli_statusline_at,
+    load_claude_statusline_state, load_statusline_config, load_statusline_state,
+    merge_claude_statusline_state, merge_statusline_quota_with_burn,
+    parse_claude_statusline_payload, parse_statusline_payload_with_meta,
+    resolve_agy_statusline_exe_path, save_claude_statusline_state, save_statusline_state,
+    uninstall_claude_statusline_at, uninstall_cli_statusline_at, ClaudeCodeQuotaProvider,
+    ClaudeStatuslineSnapshot, CliStatuslineStatus, StatuslineConfig, StatuslineSnapshot,
+    StatuslineStdinMeta, StatuslineStyle,
 };
 use gauge::stats::{
     scan_antigravity_statusline_metrics_for_quota, IncrementalScanner, StatuslineLocalMetrics,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BridgeProvider {
+    Antigravity,
+    ClaudeCode,
+}
+
+impl BridgeProvider {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "agy" | "antigravity" => Some(Self::Antigravity),
+            "claude" | "claude-code" | "claude_code" | "cc" => Some(Self::ClaudeCode),
+            _ => None,
+        }
+    }
+
+    fn detect_from_argv0() -> Self {
+        let is_claude_bin = std::env::args()
+            .next()
+            .and_then(|s| {
+                PathBuf::from(s)
+                    .file_stem()
+                    .map(|f| f.to_string_lossy().to_ascii_lowercase())
+            })
+            .is_some_and(|stem| stem.contains("claude"));
+        if is_claude_bin {
+            Self::ClaudeCode
+        } else {
+            Self::Antigravity
+        }
+    }
+}
 
 // Standard 24-bit foreground / background ANSI SGR constants (zero OSC sequences).
 const SGR_RESET: &str = "\x1b[0m";
@@ -63,14 +99,24 @@ const SGR_FG_FILL_VAL: &str = "\x1b[1;38;2;248;250;252m";
 const BAR_EIGHTHS: [char; 9] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
 const BAR_TRACK_GLYPH: char = '⢕';
 
-fn print_config_snippet() {
+fn print_config_snippet(provider: BridgeProvider) {
     let exe = resolve_agy_statusline_exe_path();
-    println!("{}", format_statusline_settings_snippet(&exe));
-    eprintln!(
-        "\n提示：可使用 Gauge 面板「模型 → 预算 / 桥接」一键接入，或运行 agy-statusline.exe --install，\n\
-         也可在 agy TUI 内直接粘贴回车：\n  {}",
-        format_tui_statusline_command(&exe)
-    );
+    match provider {
+        BridgeProvider::Antigravity => {
+            println!("{}", format_statusline_settings_snippet(&exe));
+            eprintln!(
+                "\n提示：可使用 Gauge 面板「模型 → 预算 / 桥接」一键接入，或运行 agy-statusline.exe --install，\n\
+                 也可在 agy TUI 内直接粘贴回车：\n  {}",
+                format_tui_statusline_command(&exe)
+            );
+        }
+        BridgeProvider::ClaudeCode => {
+            println!("{}", format_claude_statusline_settings_snippet(&exe));
+            eprintln!(
+                "\n提示：将上述 statusLine 片段合并至 ~/.claude/settings.json，或显式运行：\n  agy-statusline.exe --provider claude --install"
+            );
+        }
+    }
 }
 
 fn wrap_sgr(text: &str, sgr: &str, color: bool) -> String {
@@ -711,25 +757,209 @@ fn render_statusline(
     }
 }
 
-fn run_status_cmd() -> i32 {
-    let Some(settings_path) = default_agy_cli_settings_path() else {
-        eprintln!("无法定位 ~/.gemini/antigravity-cli/settings.json");
-        return 1;
+fn render_claude_statusline(
+    snap: Option<&ClaudeStatuslineSnapshot>,
+    cfg: StatuslineConfig,
+    redact: bool,
+    now_utc: DateTime<Utc>,
+) -> String {
+    let color = cfg.use_color;
+    let style = cfg.style;
+    let compact = style == StatuslineStyle::Compact;
+    let dot = wrap_sgr("●", if snap.is_some() { SGR_FG_GOOD } else { SGR_FG_DIM }, color);
+
+    let Some(sl) = snap else {
+        return format!("{dot} {}", wrap_sgr("Claude", SGR_FG_NORMAL, color));
     };
+
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut gauge_parts: Vec<String> = Vec::new();
+    let mut tail_parts: Vec<String> = Vec::new();
+
+    if !compact {
+        let model_raw = if !sl.model_display.is_empty() {
+            sl.model_display.as_str()
+        } else {
+            sl.model_id.as_str()
+        };
+        if !model_raw.is_empty() {
+            text_parts.push(wrap_sgr(&shorten_model_name(model_raw), SGR_FG_BRIGHT, color));
+        }
+    }
+
+    if let Some(pct) = sl.context_used_pct {
+        match style {
+            StatuslineStyle::Pill => {
+                let (bg, fg) = if pct >= 80.0 {
+                    (SGR_BG_DANGER, SGR_FG_FILL_DANGER)
+                } else if pct >= 55.0 {
+                    (SGR_BG_WARN, SGR_FG_FILL_WARN)
+                } else {
+                    (SGR_BG_BLUE, SGR_FG_FILL_BLUE)
+                };
+                gauge_parts.push(render_proportional_pill("Ctx", pct, "", "", bg, fg, color));
+            }
+            StatuslineStyle::Bar => {
+                let fg = if pct >= 80.0 {
+                    SGR_FG_DANGER
+                } else if pct >= 55.0 {
+                    SGR_FG_WARN
+                } else {
+                    SGR_FG_INFO
+                };
+                gauge_parts.push(render_precision_bar("Ctx", pct, "", "", fg, color));
+            }
+            StatuslineStyle::Compact => {
+                let fg = if pct >= 80.0 {
+                    SGR_FG_DANGER
+                } else if pct >= 55.0 {
+                    SGR_FG_WARN
+                } else {
+                    SGR_FG_INFO
+                };
+                text_parts.push(wrap_sgr(&format!("C{:.0}%", pct), fg, color));
+            }
+        }
+    }
+
+    let buckets = sl.to_quota_buckets(now_utc);
+    for b in buckets.iter().filter(|b| !b.disabled).take(2) {
+        if let Some(rem_pct) = b.remaining_pct() {
+            let tag = b.compact_tag();
+            let cd_suffix = if !compact && rem_pct <= 60.0 {
+                b.live_remaining_secs(sl.captured_at_utc, now_utc)
+                    .map(|s| format!("·{}", compact_countdown_short(s)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            match style {
+                StatuslineStyle::Pill => {
+                    let (bg, fg) = if rem_pct <= 10.0 {
+                        (SGR_BG_DANGER, SGR_FG_FILL_DANGER)
+                    } else if rem_pct <= 25.0 {
+                        (SGR_BG_WARN, SGR_FG_FILL_WARN)
+                    } else {
+                        (SGR_BG_GREEN, SGR_FG_FILL_GREEN)
+                    };
+                    gauge_parts.push(render_proportional_pill(
+                        &tag, rem_pct, "", &cd_suffix, bg, fg, color,
+                    ));
+                }
+                StatuslineStyle::Bar => {
+                    let fg = if rem_pct <= 10.0 {
+                        SGR_FG_DANGER
+                    } else if rem_pct <= 25.0 {
+                        SGR_FG_WARN
+                    } else {
+                        SGR_FG_GOOD
+                    };
+                    gauge_parts.push(render_precision_bar(
+                        &tag, rem_pct, "", &cd_suffix, fg, color,
+                    ));
+                }
+                StatuslineStyle::Compact => {
+                    let fg = if rem_pct <= 10.0 {
+                        SGR_FG_DANGER
+                    } else if rem_pct <= 25.0 {
+                        SGR_FG_WARN
+                    } else {
+                        SGR_FG_GOOD
+                    };
+                    text_parts.push(wrap_sgr(&format!("{tag}{:.0}%", rem_pct), fg, color));
+                }
+            }
+        }
+    }
+
+    if cfg.show_today && !redact {
+        if let Some(u) = sl.session_cost_usd.filter(|v| v.is_finite() && *v > 0.004) {
+            tail_parts.push(wrap_sgr(&fmt_usd_short(u, compact), SGR_FG_MUTED, color));
+        }
+    }
+
+    if text_parts.is_empty() && gauge_parts.is_empty() && tail_parts.is_empty() {
+        return format!("{dot} {}", wrap_sgr("Claude", SGR_FG_NORMAL, color));
+    }
+
+    match style {
+        StatuslineStyle::Pill => {
+            let dot_sep = wrap_sgr(" · ", SGR_FG_SEP, color);
+            let mut blocks: Vec<String> = Vec::new();
+            let mut head = dot;
+            if !text_parts.is_empty() {
+                head.push(' ');
+                head.push_str(&text_parts.join(&dot_sep));
+            }
+            blocks.push(head);
+            if !gauge_parts.is_empty() {
+                blocks.push(gauge_parts.join(" "));
+            }
+            if !tail_parts.is_empty() {
+                blocks.push(tail_parts.join(&dot_sep));
+            }
+            blocks.join("  ")
+        }
+        StatuslineStyle::Bar => {
+            let pipe_sep = wrap_sgr(" │ ", SGR_FG_SEP, color);
+            let mut all: Vec<String> = Vec::new();
+            if let Some(first) = text_parts.first() {
+                all.push(format!("{dot} {first}"));
+                all.extend(text_parts.into_iter().skip(1));
+            } else if let Some(first_g) = gauge_parts.first() {
+                all.push(format!("{dot} {first_g}"));
+                all.extend(gauge_parts.into_iter().skip(1));
+                all.extend(tail_parts);
+                return all.join(&pipe_sep);
+            } else {
+                all.push(dot);
+            }
+            all.extend(gauge_parts);
+            all.extend(tail_parts);
+            all.join(&pipe_sep)
+        }
+        StatuslineStyle::Compact => {
+            let dot_sep = wrap_sgr("·", SGR_FG_SEP, color);
+            let body = text_parts
+                .into_iter()
+                .chain(tail_parts)
+                .collect::<Vec<_>>()
+                .join(&dot_sep);
+            format!("{dot} {body}")
+        }
+    }
+}
+
+fn run_status_cmd(provider: BridgeProvider) -> i32 {
     let exe = resolve_agy_statusline_exe_path();
     let cfg = default_statusline_config_path()
         .map(|p| load_statusline_config(&p))
         .unwrap_or_default();
-    match inspect_cli_statusline_at(&settings_path, &exe) {
+    let (settings_path, label, status) = match provider {
+        BridgeProvider::Antigravity => {
+            let Some(p) = default_agy_cli_settings_path() else {
+                eprintln!("无法定位 ~/.gemini/antigravity-cli/settings.json");
+                return 1;
+            };
+            let st = inspect_cli_statusline_at(&p, &exe);
+            (p, "Antigravity CLI", st)
+        }
+        BridgeProvider::ClaudeCode => {
+            let Some(p) = default_claude_settings_path() else {
+                eprintln!("无法定位 ~/.claude/settings.json");
+                return 1;
+            };
+            let st = inspect_claude_statusline_at(&p, &exe);
+            (p, "Claude Code", st)
+        }
+    };
+    match status {
         CliStatuslineStatus::CliDirMissing => {
-            println!(
-                "状态: 未检测到 Antigravity CLI 配置目录 ({})",
-                settings_path.display()
-            );
+            println!("状态: 未检测到 {label} 配置目录 ({})", settings_path.display());
             2
         }
         CliStatuslineStatus::NotConfigured => {
-            println!("状态: 未接入 (style={})", cfg.style.as_str());
+            println!("状态: 未接入 {label} (style={})", cfg.style.as_str());
             0
         }
         CliStatuslineStatus::ManagedCurrent { command } => {
@@ -755,11 +985,13 @@ fn run_status_cmd() -> i32 {
 }
 
 fn main() {
+    let mut provider = BridgeProvider::detect_from_argv0();
     let mut style_override: Option<StatuslineStyle> = None;
     let mut no_color_override = false;
     let mut no_today_override = false;
     let mut no_tps_override = false;
     let mut no_cache_override = false;
+    let mut redact = false;
     let mut print_config = false;
     let mut print_command = false;
     let mut do_install = false;
@@ -778,7 +1010,20 @@ fn main() {
             }
             continue;
         }
+        if let Some(pv) = arg.strip_prefix("--provider=") {
+            if let Some(parsed) = BridgeProvider::parse(pv) {
+                provider = parsed;
+            }
+            continue;
+        }
         match arg.as_str() {
+            "--provider" => {
+                if let Some(v) = args.next() {
+                    if let Some(parsed) = BridgeProvider::parse(&v) {
+                        provider = parsed;
+                    }
+                }
+            }
             "--style" => {
                 if let Some(v) = args.next() {
                     if let Some(parsed) = StatuslineStyle::parse(&v) {
@@ -791,6 +1036,7 @@ fn main() {
             "--no-today" => no_today_override = true,
             "--no-tps" => no_tps_override = true,
             "--no-cache" => no_cache_override = true,
+            "--redact" => redact = true,
             "--print-config" => print_config = true,
             "--print-command" => print_command = true,
             "--install" => do_install = true,
@@ -809,12 +1055,12 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "agy-statusline — Official Antigravity CLI /statusline bridge for Gauge\n\
+                    "agy-statusline — Zero-credential /statusline bridge for Gauge (Antigravity CLI & Claude Code)\n\
                      \n\
                      Usage:\n\
-                       agy-statusline.exe [--style pill|bar|compact] [--no-tps] [--no-cache] [--no-today] [--no-color] [--state <path>] [--no-scan]\n\
-                       agy-statusline.exe --install [--force-install] | --uninstall | --status\n\
-                       agy-statusline.exe --print-command | --print-config\n"
+                       agy-statusline.exe [--provider agy|claude] [--style pill|bar|compact] [--no-tps] [--no-cache] [--no-today] [--no-color] [--redact] [--state <path>] [--no-scan] [--no-save]\n\
+                       agy-statusline.exe [--provider agy|claude] --install [--force-install] | --uninstall | --status\n\
+                       agy-statusline.exe [--provider agy|claude] --print-command | --print-config\n"
                 );
                 return;
             }
@@ -823,52 +1069,102 @@ fn main() {
     }
 
     if print_config {
-        print_config_snippet();
+        print_config_snippet(provider);
         return;
     }
     if print_command {
         let exe = resolve_agy_statusline_exe_path();
-        println!("{}", format_tui_statusline_command(&exe));
+        match provider {
+            BridgeProvider::Antigravity => println!("{}", format_tui_statusline_command(&exe)),
+            BridgeProvider::ClaudeCode => println!("{}", format_claude_statusline_command_value(&exe)),
+        }
         return;
     }
     if do_status {
-        std::process::exit(run_status_cmd());
+        std::process::exit(run_status_cmd(provider));
     }
     if do_install {
-        let Some(settings_path) = default_agy_cli_settings_path() else {
-            eprintln!("错误：无法定位 ~/.gemini/antigravity-cli/settings.json");
-            std::process::exit(1);
-        };
         let exe = resolve_agy_statusline_exe_path();
-        match install_cli_statusline_at(&settings_path, &exe, force_install) {
-            Ok(out) => {
-                if out.already_current {
-                    println!("已接入当前 Gauge /statusline，无需重复写入。");
-                } else {
-                    if let Some(bak) = out.backup_path {
-                        println!("已备份原配置至: {}", bak.display());
+        match provider {
+            BridgeProvider::Antigravity => {
+                let Some(settings_path) = default_agy_cli_settings_path() else {
+                    eprintln!("错误：无法定位 ~/.gemini/antigravity-cli/settings.json");
+                    std::process::exit(1);
+                };
+                match install_cli_statusline_at(&settings_path, &exe, force_install) {
+                    Ok(out) => {
+                        if out.already_current {
+                            println!("已接入当前 Gauge /statusline，无需重复写入。");
+                        } else {
+                            if let Some(bak) = out.backup_path {
+                                println!("已备份原配置至: {}", bak.display());
+                            }
+                            println!("已接入 Antigravity CLI /statusline -> {}", exe.display());
+                        }
                     }
-                    println!("已接入 Antigravity CLI /statusline -> {}", exe.display());
+                    Err(err) => {
+                        eprintln!("接入失败：{err}");
+                        std::process::exit(1);
+                    }
                 }
             }
-            Err(err) => {
-                eprintln!("接入失败：{err}");
-                std::process::exit(1);
+            BridgeProvider::ClaudeCode => {
+                let Some(settings_path) = default_claude_settings_path() else {
+                    eprintln!("错误：无法定位 ~/.claude/settings.json");
+                    std::process::exit(1);
+                };
+                match install_claude_statusline_at(&settings_path, &exe, force_install) {
+                    Ok(out) => {
+                        if out.already_current {
+                            println!("已接入当前 Gauge Claude Code statusLine，无需重复写入。");
+                        } else {
+                            if let Some(bak) = out.backup_path {
+                                println!("已备份原配置至: {}", bak.display());
+                            }
+                            println!(
+                                "已接入 Claude Code statusLine -> {} --provider claude",
+                                exe.display()
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("接入失败：{err}");
+                        std::process::exit(1);
+                    }
+                }
             }
         }
         return;
     }
     if do_uninstall {
-        let Some(settings_path) = default_agy_cli_settings_path() else {
-            eprintln!("错误：无法定位 ~/.gemini/antigravity-cli/settings.json");
-            std::process::exit(1);
-        };
-        match uninstall_cli_statusline_at(&settings_path) {
-            Ok(true) => println!("已安全移除 Gauge /statusline 配置。"),
-            Ok(false) => println!("未发现 Gauge /statusline 配置，无需移除。"),
-            Err(err) => {
-                eprintln!("移除失败：{err}");
-                std::process::exit(1);
+        match provider {
+            BridgeProvider::Antigravity => {
+                let Some(settings_path) = default_agy_cli_settings_path() else {
+                    eprintln!("错误：无法定位 ~/.gemini/antigravity-cli/settings.json");
+                    std::process::exit(1);
+                };
+                match uninstall_cli_statusline_at(&settings_path) {
+                    Ok(true) => println!("已安全移除 Gauge /statusline 配置。"),
+                    Ok(false) => println!("未发现 Gauge /statusline 配置，无需移除。"),
+                    Err(err) => {
+                        eprintln!("移除失败：{err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            BridgeProvider::ClaudeCode => {
+                let Some(settings_path) = default_claude_settings_path() else {
+                    eprintln!("错误：无法定位 ~/.claude/settings.json");
+                    std::process::exit(1);
+                };
+                match uninstall_claude_statusline_at(&settings_path) {
+                    Ok(true) => println!("已安全移除 Gauge Claude Code statusLine 配置。"),
+                    Ok(false) => println!("未发现 Gauge Claude Code statusLine 配置，无需移除。"),
+                    Err(err) => {
+                        eprintln!("移除失败：{err}");
+                        std::process::exit(1);
+                    }
+                }
             }
         }
         return;
@@ -896,8 +1192,40 @@ fn main() {
     let mut raw_stdin = String::new();
     let _ = io::stdin().read_to_string(&mut raw_stdin);
     let trimmed = raw_stdin.trim();
-
     let now = Utc::now();
+
+    if provider == BridgeProvider::ClaudeCode {
+        let parsed = if !trimmed.is_empty() {
+            parse_claude_statusline_payload(trimmed, now)
+        } else {
+            None
+        };
+        let target_state = state_path.or_else(ClaudeCodeQuotaProvider::default_path);
+        let existing_state = target_state.as_deref().and_then(load_claude_statusline_state);
+        let mut effective = match (parsed.as_ref(), existing_state.as_ref()) {
+            (Some(inc), prev) => Some(merge_claude_statusline_state(inc, prev, now)),
+            (None, Some(prev)) => Some(prev.clone()),
+            (None, None) => None,
+        };
+        if redact {
+            if let Some(ref mut s) = effective {
+                s.plan_tier.clear();
+                s.session_cost_usd = None;
+            }
+        }
+        if !no_save && parsed.is_some() {
+            let incoming_has_win = parsed.as_ref().is_some_and(|s| s.has_any_window());
+            if incoming_has_win || existing_state.is_none() {
+                if let (Some(path), Some(snap)) = (target_state.as_deref(), effective.as_ref()) {
+                    let _ = save_claude_statusline_state(path, snap);
+                }
+            }
+        }
+        let line = render_claude_statusline(effective.as_ref(), cfg, redact, now);
+        println!("{line}");
+        return;
+    }
+
     let (parsed_snap, stdin_meta) = if !trimmed.is_empty() {
         match parse_statusline_payload_with_meta(trimmed, now) {
             Some((snap, meta)) => (Some(snap), meta),
@@ -1300,5 +1628,73 @@ mod tests {
         assert_eq!(implicit.session.active_workers, 0);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_claude_statusline_render_invalid_and_redaction() {
+        let now = Utc::now();
+        let reset_5h = (now + Duration::hours(2)).timestamp();
+        let reset_7d = (now + Duration::days(4)).timestamp();
+        let raw = format!(
+            r#"{{
+                "session_id": "secret-session-id",
+                "transcript_path": "C:\\Users\\secret\\proj\\session.jsonl",
+                "cwd": "C:\\Users\\secret\\proj",
+                "model": {{ "id": "claude-opus-4-6", "display_name": "Opus 4.6" }},
+                "context_window": {{ "used_percentage": 42.0, "context_window_size": 200000 }},
+                "cost": {{ "total_cost_usd": 1.35, "total_api_duration_ms": 14200 }},
+                "rate_limits": {{
+                    "five_hour": {{ "used_percentage": 22.0, "resets_at": {reset_5h} }},
+                    "seven_day": {{ "used_percentage": 9.0, "resets_at": {reset_7d} }}
+                }}
+            }}"#
+        );
+        let snap = parse_claude_statusline_payload(&raw, now).expect("valid claude payload");
+
+        let pill = render_claude_statusline(
+            Some(&snap),
+            StatuslineConfig {
+                style: StatuslineStyle::Pill,
+                use_color: false,
+                ..Default::default()
+            },
+            false,
+            now,
+        );
+        assert!(pill.contains("Opus 4.6"), "pill: {pill}");
+        assert!(pill.contains("Ctx 42%"), "pill: {pill}");
+        assert!(pill.contains("C5h 78%"), "pill: {pill}");
+        assert!(pill.contains("C7d 91%"), "pill: {pill}");
+        assert!(pill.contains("$1.35"), "pill: {pill}");
+        assert!(!pill.contains("secret"));
+
+        // Redact mode suppresses dollar amount and never leaks PII.
+        let redacted = render_claude_statusline(
+            Some(&snap),
+            StatuslineConfig {
+                style: StatuslineStyle::Bar,
+                use_color: false,
+                ..Default::default()
+            },
+            true,
+            now,
+        );
+        assert!(!redacted.contains('$'), "redacted should omit cost: {redacted}");
+        assert!(!redacted.contains("secret"));
+        assert!(redacted.contains("C5h"));
+
+        // Invalid / empty JSON falls back gracefully without panicking.
+        assert!(parse_claude_statusline_payload("{not-json", now).is_none());
+        let empty_line = render_claude_statusline(
+            None,
+            StatuslineConfig {
+                style: StatuslineStyle::Compact,
+                use_color: false,
+                ..Default::default()
+            },
+            false,
+            now,
+        );
+        assert!(empty_line.contains("Claude"));
     }
 }

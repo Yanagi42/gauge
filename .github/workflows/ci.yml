@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-build-and-test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Run all tests (zero warnings)
+        working-directory: rust
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --all-targets --locked
+
+      - name: Build release binaries
+        working-directory: rust
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --release --locked
+
+      - name: Verify PE static IAT boundaries (zero D2D/DWrite/network DLLs)
+        working-directory: rust
+        run: |
+          $forbiddenCommon = @('winhttp.dll', 'wininet.dll', 'ws2_32.dll', 'dnsapi.dll', 'urlmon.dll', 'crypt32.dll')
+          $forbiddenPill = $forbiddenCommon + @('d2d1.dll', 'dwrite.dll')
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vcRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vcRoot\VC\Tools\MSVC" -Filter dumpbin.exe -Recurse | Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) { throw "dumpbin.exe not found" }
+
+          foreach ($pair in @(
+            @{ Bin = 'target\release\gauge.exe'; Ban = $forbiddenPill },
+            @{ Bin = 'target\release\gauge-cli.exe'; Ban = $forbiddenPill },
+            @{ Bin = 'target\release\agy-statusline.exe'; Ban = $forbiddenPill }
+          )) {
+            $out = & $dumpbin /NOLOGO /IMPORTS $pair.Bin
+            $imports = @($out | Where-Object { $_ -match '^\s+([A-Za-z0-9._-]+\.dll)\s*$' } | ForEach-Object { $Matches[1].ToLowerInvariant() } | Sort-Object -Unique)
+            Write-Host "$($pair.Bin) imports: $($imports -join ', ')"
+            foreach ($bad in $pair.Ban) {
+              if ($imports -contains $bad) {
+                throw "PE IAT violation: $($pair.Bin) statically imports forbidden DLL '$bad'"
+              }
+            }
+          }
+
+      - name: Smoke test binaries (isolated demo / version)
+        working-directory: rust
+        run: |
+          .\target\release\gauge-cli.exe --version
+          .\target\release\agy-statusline.exe --provider claude --print-config | Out-Null
+          $outFile = Join-Path $env:RUNNER_TEMP 'gauge-demo-selftest.out.txt'
+          $errFile = Join-Path $env:RUNNER_TEMP 'gauge-demo-selftest.err.txt'
+          $proc = Start-Process -FilePath '.\target\release\gauge.exe' `
+            -ArgumentList '--demo', '--self-test', '--allow-multiple' `
+            -Wait -PassThru `
+            -RedirectStandardOutput $outFile `
+            -RedirectStandardError $errFile
+          $st = if (Test-Path $outFile) { Get-Content -Raw $outFile } else { '' }
+          $se = if (Test-Path $errFile) { Get-Content -Raw $errFile } else { '' }
+          Write-Host $st
+          if ($se) { Write-Host $se }
+          if ($proc.ExitCode -ne 0) {
+            throw "gauge.exe --demo --self-test exited with code $($proc.ExitCode)"
+          }
+          if ($st -notmatch 'RUST_SELF_TEST_OK') {
+            throw "gauge.exe --demo --self-test did not report RUST_SELF_TEST_OK"
+          }
+          if ($st -notmatch 'pill_d2d_loaded=false' -or $st -notmatch 'pill_dwrite_loaded=false') {
+            throw "Resident pill loaded D2D/DWrite unexpectedly: $st"
+          }

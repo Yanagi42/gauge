@@ -10,7 +10,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/Yanagi42/gauge/releases/download/v1.1.0/gauge-v1.1.0-windows-x64.zip"><img src="https://img.shields.io/badge/⬇_直接下载_Windows_便携包-v1.1.0_(1.6_MB)-D96B2C?style=for-the-badge" alt="直接下载 Windows 便携包 v1.1.0" /></a>
+  <a href="https://github.com/Yanagi42/gauge/releases/latest"><img src="https://img.shields.io/badge/⬇_前往下载最新_Windows_便携包-Latest_Release-D96B2C?style=for-the-badge" alt="前往下载最新 Windows 便携包" /></a>
 </p>
 
 <p>
@@ -49,12 +49,12 @@
 
 ### 方式一：直接下载便携包，解压即用（推荐，无需敲命令）
 
-1. **只下这一个文件即可** 👉 **[点击直接下载 `gauge-v1.1.0-windows-x64.zip`（约 1.6 MB）](https://github.com/Yanagi42/gauge/releases/download/v1.1.0/gauge-v1.1.0-windows-x64.zip)**
-2. 解压到任意文件夹，双击 **`gauge.exe`** 即可启动桌面悬浮胶囊和系统托盘（免安装、零额外运行时依赖）。
+1. **只下这一个文件即可** 👉 打开 **[GitHub Releases 最新版本](https://github.com/Yanagi42/gauge/releases/latest)**，下载其中的 **`gauge-vX.Y.Z-windows-x64.zip`**（约 1.6 MB）。
+2. 解压到任意文件夹，双击 **`gauge.exe`** 即可启动桌面悬浮胶囊和系统托盘（免安装、零额外运行时依赖；无本机 Agent 日志的新机也可运行 `gauge.exe --demo` 零落盘体验）。
 3. 首次运行若弹出 Windows SmartScreen 提示，点「**更多信息 → 仍要运行**」即可（个人开源软件未购买商业签名）。
 
 > [!NOTE]
-> 在 [Releases 页面](https://github.com/Yanagi42/gauge/releases/latest) 里，`Source code` 是源代码，单独列出的 `.exe` 仅供手动替换，普通用户**无需下载**，直接下上面的 `gauge-v1.1.0-windows-x64.zip` 就包含全部程序。
+> 在 [Releases 页面](https://github.com/Yanagi42/gauge/releases/latest) 里，`Source code` 是源代码，单独列出的 `.exe` 仅供手动替换，普通用户**无需下载**，直接下载对应版本的 `gauge-vX.Y.Z-windows-x64.zip` 就包含全部程序。
 
 ### 方式二：PowerShell 一键安装 / 原地升级（自动建开始菜单图标）
 
@@ -84,19 +84,24 @@ gauge.exe --dock top-center --top-auto-hide  # 顶部居中灵动岛，平时缩
 gauge.exe --tray-hover                       # 托盘悬停模式，不占桌面空间
 gauge.exe --agents claude,codex,grok         # 仅监控指定来源（或 --agy-only）
 gauge.exe --mini --light --cost --redact     # 极简角标 / 浅色纸感 / 费用视图 / 脱敏模式
+gauge.exe --demo                             # 零落盘演示模式（不读取本机日志与注册表）
 
-# Antigravity CLI 官方 /statusline 桥接（推荐直接在面板按 B 点「一键接入」）
-agy-statusline.exe --install                 # 写入前自动备份，检测到第三方配置默认不覆盖
+# Antigravity CLI & Claude Code 官方 /statusline 零凭证桥接（Antigravity 也可在面板按 B 一键接入）
+agy-statusline.exe --install                 # 接入 Antigravity CLI（写入前自动备份，保护第三方配置）
+agy-statusline.exe --provider claude --install  # 接入 Claude Code 官方 rate_limits 状态栏桥接
+agy-statusline.exe --provider claude --print-config  # 输出可手动合并至 ~/.claude/settings.json 的片段
 agy-statusline.exe --status                  # 查看当前接入状态与底栏风格（pill/bar/compact）
 
-# 原生 Rust 终端 CLI（严格只读；支持表格 / JSON / CSV 导出与预算退出码）
+# 原生 Rust 终端 CLI（严格只读；支持表格 / JSON / CSV 导出、计费口径切换与预算退出码）
 gauge-cli --today --human
 gauge-cli --compact
+gauge-cli --cost-mode auto --today           # 费用口径：auto(原生costUSD优先) | calculate(本地重算) | display(仅原生)
+gauge-cli --litellm-pricing model_prices_and_context_window.json --view pricing
 gauge-cli --view sources --days 7 --human
 gauge-cli --budget-daily 30 --budget-weekly 150 --check-budget  # 退出码：0 正常 / 10 预警 / 20 临界
 ```
 
-**从源码编译**（Rust GNU 工具链 + MinGW `windres`）：
+**从源码编译**（兼容 Rust GNU + `windres` 与 Rust MSVC + Windows SDK `rc.exe`）：
 
 ```powershell
 cd rust
@@ -115,7 +120,8 @@ copy target\release\agy-statusline.exe ..\agy-statusline.exe
 - **四端 AI 编程 Agent 自动聚合 + 跨端一键续聊**：启动自动发现 **Antigravity（CLI / App / IDE）**、**Claude Code**、**OpenAI Codex CLI** 与 **Grok Build** 日志（兼顾 Gemini CLI 只读兼容），自动归组子代理，选中历史会话按 `Enter` 按来源唤起终端继续（`agy --conversation` / `claude --resume` / `codex resume` / `grok --resume`），并自动识别本机 Windows Terminal Profiles。
 - **严格只读纯文本，不锁库、不碰凭证、不注入宿主**：仅打开白名单文本日志，打开句柄后校验 `GetFinalPathNameByHandleW` 拒绝符号链接越界；不访问活跃 SQLite（避免 Windows 锁库影响宿主会话）、不读账号凭证、无网络请求、不改 `app.asar` 也不开 CDP 调试端口。`gauge-cli.exe` 对归档同样采用严格只读模式，与常驻桌面 `gauge.exe` 并发运行零冲突。
 - **按 `P` 一键脱敏，截图与导出无侧信道**：一键把会话标题、项目名、会话 ID 与含本机用户名的路径替换成稳定代号，同步覆盖面板、搜索框（仅匹配脱敏后文本，不泄露原关键词）、剪贴板与 CSV/JSON 导出。
-- **美元费用双视图（`D`）+ 图形化一键接入 `/statusline`**：实时按新输入、缓存读、输出拆解估算成本与缓存省下的金额，支持在线改单价与全源日/周预算预警；在面板或托盘右键可直接一键接入 Antigravity CLI 官方 `/statusline`（写入前自动备份，默认绝不覆盖第三方配置），单行三栏紧凑展示实时速度 (`t/s`)、缓存命中率、上下文、跨会话防回退官方配额与日费用（`日$`），并在面板内提供所见即所得实时预览、指标开关与 `胶囊` / `进度条` / `极简` 三种高区分度风格切换，免手改 JSON。
+- **美元费用双视图（`D`）+ 官方 `/statusline` 零凭证桥接（Antigravity & Claude Code）**：支持读取日志原生 `costUSD` 费用与三种口径（`--cost-mode auto|calculate|display`），内置主流与国产模型单价（含 DeepSeek、Qwen、GLM、Kimi）并支持离线导入标准 LiteLLM `model_prices_and_context_window.json` 与 `pricing.json` 热覆盖。通过同一套零凭证、零网络 stdin 状态栏桥接同时接收 Antigravity CLI 与 Claude Code 原生 `rate_limits`（5h / 7d 窗口与重置倒计时），写入前自动备份并保护第三方配置。
+- **诚实速度口径，零伪造 TTFT**：统一使用 0.1 s 精度与一致阈值，区分标注 Antigravity **端到端均速（含等待/思考）**与 Claude Code 多块流式 **流式解码均速（扣首字）**，绝不抓包或伪造 TTFT。
 - **多锚点顶栏停靠、顶边自动隐藏与按月分片归档**：右键「停靠位置」可一键切到顶部居中（灵动岛）、顶部右上（自动避让窗口关闭按钮）、顶部左上、右下角或左下角，手拖靠近屏幕边缘或顶栏自动磁吸对齐；开启「顶边自动隐藏」后平时缩成 4 px 呼吸细条、鼠标碰顶即展开，也可切 `--tray-hover` 隐入托盘。胶囊同步集成 CPU 波形与内存环，本地归档按月分片存储在 `archive/YYYY-MM.json`（仅脏月份写盘、空闲零写入，旧版单体 `archive.json` 首次启动自动无损拆分并备份为 `archive.json.bak`），在宿主清理旧目录后仍自动回填 `[归档]` 且不重复计数。
 
 ## 界面预览
@@ -236,7 +242,8 @@ Gauge 无任何网络请求，日常统计扫描对所有 Agent 目录严格只�
 
 - `archive/YYYY-MM.json`：按 Agent 家族隔离、按月分片的轻量轮次归档（仅脏月份写盘，空闲零 I/O；检测到旧版 `archive.json` 时自动校验拆分并备份为 `archive.json.bak`；可用 `--no-archive` 关闭）。
 - `budget.json`：全源每日/每周美元预算与预警、临界阈值（可在 `B` 页在线编辑）。
-- `statusline_state.json`：`agy-statusline.exe` 原子写入的脱敏官方配额缓存（自动剥离工作区路径、会话 ID 与对话正文，多会话同周期自动合并防回退）。
+- `statusline_state.json` / `claude_statusline_state.json`：`agy-statusline.exe` 原子写入的脱敏官方配额缓存（分别对应 Antigravity CLI 与 Claude Code，自动剥离工作区路径、会话 ID 与对话正文，多会话同周期自动合并防回退）。
+- `model_prices_and_context_window.json`（可选）：离线放入标准 LiteLLM 价目表文件即可自动合并加载（优先级：`pricing.json` > LiteLLM 离线表 > 内置默认表，全程零网络请求）。
 - `statusline_config.json`：终端底栏显示风格（`pill` / `bar` / `compact`）与指标开关（`show_tps` / `show_cache_hit` / `show_today`），在图形面板点选后即时写入本目录。
 - `session_meta.json`：会话置顶标记。
 - `pricing.json`：自定义模型单价热覆盖（精确模型名优先于前缀匹配，单位 USD / 1M tokens）：

@@ -59,7 +59,15 @@ impl DashboardView {
                     t.total_input(),
                     t.cache_hit_rate(),
                     t.thinking_chars(),
-                    t.gen_secs().map(|g| g.to_string()).unwrap_or_default(),
+                    t.gen_ds()
+                        .map(|ds| {
+                            if ds % 10 == 0 {
+                                (ds / 10).to_string()
+                            } else {
+                                format!("{:.1}", ds as f64 / 10.0)
+                            }
+                        })
+                        .unwrap_or_default(),
                     t.output_tps().map(|v| format!("{v:.1}")).unwrap_or_default(),
                     r.gap_secs().map(|g| g.to_string()).unwrap_or_default(),
                     cost,

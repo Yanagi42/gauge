@@ -15,10 +15,10 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::archive::{ArchivedSession, UsageArchive};
-use crate::pricing::{CostBreakdown, ModelRate, PricingCatalog, PricingTableRow};
+use crate::pricing::{CostBreakdown, CostCalcMode, ModelRate, PricingCatalog, PricingTableRow};
 use crate::quota::{
-    BudgetConfig, BudgetStore, ProviderQuotaSnapshot, QuotaFamily, QuotaProvenance,
-    QuotaProviderKind, StatuslineReader, StatuslineSnapshot,
+    BudgetConfig, BudgetStore, ClaudeCodeQuotaProvider, ProviderQuotaSnapshot, QuotaFamily,
+    QuotaProvenance, QuotaProvider, QuotaProviderKind, StatuslineReader, StatuslineSnapshot,
 };
 use crate::session_meta::{SessionMetaStore, SessionUserMeta};
 use crate::sources::{
@@ -613,18 +613,29 @@ impl TokenCounts {
     }
 }
 
-const TURN_TS_NONE: i64 = i64::MIN;
-const TURN_GEN_NONE: u16 = u16::MAX;
+const TURN_TS_SHIFT: u32 = 16;
+const TURN_TS_MIN_I48: i64 = -(1i64 << 47); // signed 48-bit min = None sentinel
+const TURN_TS_MAX_I48: i64 = (1i64 << 47) - 1;
+const TURN_GEN_DS_NONE: u16 = u16::MAX;
+const TURN_STEP_MIN_I24: i32 = -(1i32 << 23);
+const TURN_STEP_MAX_I24: i32 = (1i32 << 23) - 1;
 const TURN_FLAG_CHECKPOINT: u8 = 1 << 0;
 const TURN_FLAG_UNPRICED: u8 = 1 << 1;
+const TURN_FLAG_HAS_NATIVE_COST: u8 = 1 << 2;
+const TURN_FLAG_STREAM_DECODE_TPS: u8 = 1 << 3;
 
 /// Compact 72-byte `Copy` turn telemetry record (down from 168 B + heap `Box<[Arc<str>]>`).
 /// Tool names are stored contiguously in `SessionInfo.tool_pool: Arc<[StrId]>` and addressed
 /// via `(tool_start, tool_len)` so each turn holds zero heap allocations (`!needs_drop`).
+///
+/// Bit-packed fields preserve the exact 72-byte budget while adding 0.1 s decisecond duration
+/// (`gen_ds`) and native log cost (`native_cost_usd`):
+///   - `ts_and_gen`: upper 48 bits = signed UTC unix ms (±4,462 yrs around 1970); lower 16 bits = `gen_ds` (`u16::MAX` = None).
+///   - `step_and_flags`: upper 24 bits = signed `step_index` (±8.3M); lower 8 bits = `flags`.
 #[derive(Debug, Clone, Copy)]
 pub struct TurnRecord {
-    timestamp_ms: i64,          // UTC Unix milliseconds; i64::MIN = None
-    step_index: i32,            // clamped i64 step index
+    ts_and_gen: u64,            // [ts_ms: i48 << 16 | gen_ds_raw: u16]
+    step_and_flags: u32,        // [step_index: i24 << 8 | flags: u8]
     input_tokens: u32,          // saturating per-call uncached input tokens
     cache_read_tokens: u32,     // saturating per-call prompt cache read tokens
     cache_write_tokens: u32,    // saturating per-call prompt cache write tokens
@@ -638,18 +649,17 @@ pub struct TurnRecord {
     cost_cache_write_usd: f32,
     cost_output_usd: f32,
     cost_cache_saved_usd: f32,
+    native_cost_usd: f32,       // optional log-reported costUSD/cost_usd (valid iff TURN_FLAG_HAS_NATIVE_COST)
     model: StrId,               // 2 B interned model ID
     tool_len: u16,              // slice len in SessionInfo.tool_pool
-    gen_secs_raw: u16,          // u16::MAX = None; else estimated generation seconds
-    flags: u8,                  // bit 0: is_checkpoint, bit 1: is_unpriced
 }
 
 impl Default for TurnRecord {
     #[inline]
     fn default() -> Self {
         Self {
-            timestamp_ms: TURN_TS_NONE,
-            step_index: 0,
+            ts_and_gen: pack_ts_and_gen(TURN_TS_MIN_I48, TURN_GEN_DS_NONE),
+            step_and_flags: 0,
             input_tokens: 0,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
@@ -663,18 +673,24 @@ impl Default for TurnRecord {
             cost_cache_write_usd: 0.0,
             cost_output_usd: 0.0,
             cost_cache_saved_usd: 0.0,
+            native_cost_usd: 0.0,
             model: StrId::UNKNOWN,
             tool_len: 0,
-            gen_secs_raw: TURN_GEN_NONE,
-            flags: 0,
         }
     }
 }
 
-/// Minimum window for a trustworthy speed estimate: timestamps have 1 s resolution, so shorter
-/// windows (or tiny outputs) would swing wildly.
+/// Unified end-to-end speed thresholds (0.1 s decisecond resolution):
+/// requires `>= 3.0 s` (`30` ds) and `>= 160` output tokens so prefill/TTFT-dominated short
+/// tool calls (`< 150 tok`) do not skew end-to-end average speed.
+pub const TPS_MIN_GEN_DS: u16 = 30;
 pub const TPS_MIN_GEN_SECS: u32 = 3;
-pub const TPS_MIN_OUTPUT_TOKENS: u64 = 64;
+pub const TPS_MIN_OUTPUT_TOKENS: u64 = 160;
+
+/// Streaming decode speed thresholds (TTFT deducted from multi-chunk assistant timestamps, e.g.
+/// Claude Code JSONL): requires `>= 1.5 s` (`15` ds) decode span and `>= 64` output tokens.
+pub const TPS_MIN_STREAM_GEN_DS: u16 = 15;
+pub const TPS_MIN_STREAM_OUTPUT_TOKENS: u64 = 64;
 
 #[inline]
 fn sat_u32(v: u64) -> u32 {
@@ -682,25 +698,34 @@ fn sat_u32(v: u64) -> u32 {
 }
 
 #[inline]
-fn clamp_i32(v: i64) -> i32 {
-    v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
-}
-
-#[inline]
-fn encode_ts_ms(ts: Option<DateTime<Utc>>) -> i64 {
-    ts.map_or(TURN_TS_NONE, |dt| {
-        let ms = dt.timestamp_millis();
-        if ms == TURN_TS_NONE {
-            TURN_TS_NONE + 1
-        } else {
-            ms
-        }
+fn encode_ts_i48(ts: Option<DateTime<Utc>>) -> i64 {
+    ts.map_or(TURN_TS_MIN_I48, |dt| {
+        dt.timestamp_millis()
+            .clamp(TURN_TS_MIN_I48 + 1, TURN_TS_MAX_I48)
     })
 }
 
 #[inline]
-fn encode_gen_secs(gen_secs: Option<u32>) -> u16 {
-    gen_secs.map_or(TURN_GEN_NONE, |g| g.min((TURN_GEN_NONE - 1) as u32) as u16)
+fn encode_gen_ds_from_secs(gen_secs: Option<u32>) -> u16 {
+    gen_secs.map_or(TURN_GEN_DS_NONE, |g| {
+        g.saturating_mul(10).min((TURN_GEN_DS_NONE - 1) as u32) as u16
+    })
+}
+
+#[inline]
+fn encode_gen_ds(gen_ds: Option<u16>) -> u16 {
+    gen_ds.map_or(TURN_GEN_DS_NONE, |d| d.min(TURN_GEN_DS_NONE - 1))
+}
+
+#[inline]
+const fn pack_ts_and_gen(ts_i48: i64, gen_ds_raw: u16) -> u64 {
+    ((ts_i48 as u64) << TURN_TS_SHIFT) | (gen_ds_raw as u64)
+}
+
+#[inline]
+fn pack_step_and_flags(step: i64, flags: u8) -> u32 {
+    let clamped = step.clamp(TURN_STEP_MIN_I24 as i64, TURN_STEP_MAX_I24 as i64) as i32;
+    ((clamped as u32) << 8) | (flags as u32)
 }
 
 /// Bounds-checked lookup of a turn's `StrId` tool slice from a session's `tool_pool`.
@@ -759,8 +784,11 @@ impl TurnRecord {
             flags |= TURN_FLAG_UNPRICED;
         }
         Self {
-            timestamp_ms: encode_ts_ms(timestamp_utc),
-            step_index: clamp_i32(step_index),
+            ts_and_gen: pack_ts_and_gen(
+                encode_ts_i48(timestamp_utc),
+                encode_gen_ds_from_secs(gen_secs),
+            ),
+            step_and_flags: pack_step_and_flags(step_index, flags),
             input_tokens: sat_u32(input_tokens),
             cache_read_tokens: sat_u32(cache_read_tokens),
             cache_write_tokens: sat_u32(cache_write_tokens),
@@ -774,30 +802,40 @@ impl TurnRecord {
             cost_cache_write_usd: cost.cache_write_usd as f32,
             cost_output_usd: cost.output_usd as f32,
             cost_cache_saved_usd: cost.cache_saved_usd as f32,
+            native_cost_usd: 0.0,
             model,
             tool_len,
-            gen_secs_raw: encode_gen_secs(gen_secs),
-            flags,
+        }
+    }
+
+    #[inline]
+    fn flags(&self) -> u8 {
+        (self.step_and_flags & 0xFF) as u8
+    }
+
+    #[inline]
+    fn set_flag(&mut self, bit: u8, enabled: bool) {
+        if enabled {
+            self.step_and_flags |= bit as u32;
+        } else {
+            self.step_and_flags &= !(bit as u32);
         }
     }
 
     #[inline]
     pub fn step_index(&self) -> i64 {
-        self.step_index as i64
+        ((self.step_and_flags as i32) >> 8) as i64
     }
 
     #[inline]
     pub fn timestamp_ms(&self) -> Option<i64> {
-        (self.timestamp_ms != TURN_TS_NONE).then_some(self.timestamp_ms)
+        let ts = (self.ts_and_gen as i64) >> TURN_TS_SHIFT;
+        (ts != TURN_TS_MIN_I48).then_some(ts)
     }
 
     #[inline]
     pub fn timestamp_utc(&self) -> Option<DateTime<Utc>> {
-        if self.timestamp_ms == TURN_TS_NONE {
-            None
-        } else {
-            DateTime::from_timestamp_millis(self.timestamp_ms)
-        }
+        self.timestamp_ms().and_then(DateTime::from_timestamp_millis)
     }
 
     #[inline]
@@ -817,12 +855,46 @@ impl TurnRecord {
 
     #[inline]
     pub fn is_checkpoint(&self) -> bool {
-        (self.flags & TURN_FLAG_CHECKPOINT) != 0
+        (self.flags() & TURN_FLAG_CHECKPOINT) != 0
     }
 
     #[inline]
     pub fn is_unpriced(&self) -> bool {
-        (self.flags & TURN_FLAG_UNPRICED) != 0
+        (self.flags() & TURN_FLAG_UNPRICED) != 0
+    }
+
+    #[inline]
+    pub fn has_native_cost(&self) -> bool {
+        (self.flags() & TURN_FLAG_HAS_NATIVE_COST) != 0
+    }
+
+    #[inline]
+    pub fn native_cost_usd(&self) -> Option<f64> {
+        self.has_native_cost().then_some(self.native_cost_usd as f64)
+    }
+
+    #[inline]
+    pub fn set_native_cost_usd(&mut self, usd: Option<f64>) {
+        if let Some(v) = usd.filter(|x| x.is_finite() && *x >= 0.0) {
+            self.native_cost_usd = v as f32;
+            self.set_flag(TURN_FLAG_HAS_NATIVE_COST, true);
+        } else {
+            self.native_cost_usd = 0.0;
+            self.set_flag(TURN_FLAG_HAS_NATIVE_COST, false);
+        }
+    }
+
+    /// `true` when `gen_ds` / `output_tps()` was derived from streaming decode chunks
+    /// (TTFT deducted, e.g. Claude Code JSONL multi-chunk assistant events) rather than
+    /// end-to-end wall-clock turn duration (which includes prefill/TTFT & thinking).
+    #[inline]
+    pub fn is_stream_decode_tps(&self) -> bool {
+        (self.flags() & TURN_FLAG_STREAM_DECODE_TPS) != 0
+    }
+
+    #[inline]
+    pub fn set_stream_decode_tps(&mut self, stream: bool) {
+        self.set_flag(TURN_FLAG_STREAM_DECODE_TPS, stream);
     }
 
     #[inline]
@@ -860,9 +932,23 @@ impl TurnRecord {
         self.thinking_chars as u64
     }
 
+    /// Estimated generation duration in deciseconds (0.1 s units), avoiding integer-second truncation bias.
+    #[inline]
+    pub fn gen_ds(&self) -> Option<u16> {
+        let raw = (self.ts_and_gen & 0xFFFF) as u16;
+        (raw != TURN_GEN_DS_NONE).then_some(raw)
+    }
+
+    /// Estimated generation duration in fractional seconds (0.1 s precision).
+    #[inline]
+    pub fn gen_secs_f64(&self) -> Option<f64> {
+        self.gen_ds().map(|ds| ds as f64 / 10.0)
+    }
+
+    /// Rounded whole-second generation duration (backward-compatible accessor).
     #[inline]
     pub fn gen_secs(&self) -> Option<u32> {
-        (self.gen_secs_raw != TURN_GEN_NONE).then_some(self.gen_secs_raw as u32)
+        self.gen_ds().map(|ds| ((ds as u32) + 5) / 10)
     }
 
     #[inline]
@@ -907,11 +993,7 @@ impl TurnRecord {
         self.cost_cache_write_usd = cost.cache_write_usd as f32;
         self.cost_output_usd = cost.output_usd as f32;
         self.cost_cache_saved_usd = cost.cache_saved_usd as f32;
-        if cost.unpriced_calls > 0 {
-            self.flags |= TURN_FLAG_UNPRICED;
-        } else {
-            self.flags &= !TURN_FLAG_UNPRICED;
-        }
+        self.set_flag(TURN_FLAG_UNPRICED, cost.unpriced_calls > 0);
     }
 
     #[inline]
@@ -921,8 +1003,15 @@ impl TurnRecord {
     }
 
     #[inline]
+    pub fn set_gen_ds(&mut self, gen_ds: Option<u16>) {
+        let ts_i48 = (self.ts_and_gen as i64) >> TURN_TS_SHIFT;
+        self.ts_and_gen = pack_ts_and_gen(ts_i48, encode_gen_ds(gen_ds));
+    }
+
+    #[inline]
     pub fn set_gen_secs(&mut self, gen_secs: Option<u32>) {
-        self.gen_secs_raw = encode_gen_secs(gen_secs);
+        let ts_i48 = (self.ts_and_gen as i64) >> TURN_TS_SHIFT;
+        self.ts_and_gen = pack_ts_and_gen(ts_i48, encode_gen_ds_from_secs(gen_secs));
     }
 
     #[inline]
@@ -939,12 +1028,14 @@ impl TurnRecord {
 
     #[inline]
     pub fn set_step_index(&mut self, step: i64) {
-        self.step_index = clamp_i32(step);
+        let flags = self.flags();
+        self.step_and_flags = pack_step_and_flags(step, flags);
     }
 
     #[inline]
     pub fn set_timestamp_utc(&mut self, ts: Option<DateTime<Utc>>) {
-        self.timestamp_ms = encode_ts_ms(ts);
+        let gen_raw = (self.ts_and_gen & 0xFFFF) as u16;
+        self.ts_and_gen = pack_ts_and_gen(encode_ts_i48(ts), gen_raw);
     }
 
     #[inline]
@@ -954,11 +1045,7 @@ impl TurnRecord {
 
     #[inline]
     pub fn set_checkpoint(&mut self, cp: bool) {
-        if cp {
-            self.flags |= TURN_FLAG_CHECKPOINT;
-        } else {
-            self.flags &= !TURN_FLAG_CHECKPOINT;
-        }
+        self.set_flag(TURN_FLAG_CHECKPOINT, cp);
     }
 
     #[inline]
@@ -1002,15 +1089,22 @@ impl TurnRecord {
         self.thinking_chars > 0 || self.reasoning_tokens > 0
     }
 
-    /// End-to-end output speed (tokens/s, thinking included, TTFT included).
+    /// Output generation speed (tokens/s) using 0.1 s decisecond precision.
+    ///   - End-to-end turns (e.g. Antigravity): requires `>= 3.0 s` and `>= 160` output tokens (TTFT & thinking included).
+    ///   - Streaming decode turns (e.g. Claude Code multi-chunk): requires `>= 1.5 s` and `>= 64` output tokens (TTFT deducted).
     #[inline]
     pub fn output_tps(&self) -> Option<f64> {
-        let g = self.gen_secs()?;
+        let ds = self.gen_ds()?;
         let out = self.output_tokens();
-        if g < TPS_MIN_GEN_SECS || out < TPS_MIN_OUTPUT_TOKENS {
+        let (min_ds, min_out) = if self.is_stream_decode_tps() {
+            (TPS_MIN_STREAM_GEN_DS, TPS_MIN_STREAM_OUTPUT_TOKENS)
+        } else {
+            (TPS_MIN_GEN_DS, TPS_MIN_OUTPUT_TOKENS)
+        };
+        if ds < min_ds || out < min_out {
             return None;
         }
-        Some(out as f64 / g as f64)
+        Some(out as f64 / (ds as f64 / 10.0))
     }
 
     #[inline]
@@ -1036,16 +1130,61 @@ impl TurnRecord {
     }
 }
 
-/// Prices a `TurnRecord`, honoring `cache_write_1h_tokens` at 2.0x base input when present
-/// while pricing remaining 5m cache write tokens at `rate.cache_write`.
+/// Prices a `TurnRecord` using `CostCalcMode::Auto` (prefer native log `costUSD` when present,
+/// else local catalog with `cache_write_1h_tokens` at 2.0x base input).
 pub fn price_turn_record(
     pricing: &PricingCatalog,
     eff_model: &str,
     t: &TurnRecord,
     local_date: Option<NaiveDate>,
 ) -> CostBreakdown {
+    price_turn_record_with_mode(pricing, CostCalcMode::Auto, eff_model, t, local_date)
+}
+
+/// Prices a `TurnRecord` under the explicit [`CostCalcMode`] (`Auto` / `Calculate` / `Display`),
+/// honoring `cache_write_1h_tokens` at 2.0x base input when computing from catalog rates.
+pub fn price_turn_record_with_mode(
+    pricing: &PricingCatalog,
+    mode: CostCalcMode,
+    eff_model: &str,
+    t: &TurnRecord,
+    local_date: Option<NaiveDate>,
+) -> CostBreakdown {
     let cw = t.cache_write_tokens();
     let cw_1h = t.cache_write_1h_tokens().min(cw);
+    match mode {
+        CostCalcMode::Display => {
+            return match t.native_cost_usd() {
+                Some(native) => pricing.breakdown_from_native_usd(
+                    eff_model,
+                    t.input_tokens(),
+                    t.cache_read_tokens(),
+                    cw,
+                    cw_1h,
+                    t.output_tokens(),
+                    local_date,
+                    native,
+                ),
+                None => CostBreakdown::unpriced(),
+            };
+        }
+        CostCalcMode::Auto => {
+            if let Some(native) = t.native_cost_usd() {
+                return pricing.breakdown_from_native_usd(
+                    eff_model,
+                    t.input_tokens(),
+                    t.cache_read_tokens(),
+                    cw,
+                    cw_1h,
+                    t.output_tokens(),
+                    local_date,
+                    native,
+                );
+            }
+        }
+        CostCalcMode::Calculate => {}
+    }
+
     if cw_1h == 0 {
         return pricing.price_turn(
             eff_model,
@@ -1282,6 +1421,22 @@ impl SessionInfo {
     }
 }
 
+/// Formats a sub-second (0.1 s decisecond) turn duration concisely:
+/// e.g. `39` -> `"3.9s"`, `100` -> `"10s"`, `1250` -> `"2m05s"`.
+pub fn fmt_gen_ds_short(ds: u16) -> String {
+    let secs = ds as u64 / 10;
+    let frac = ds as u64 % 10;
+    if secs < 60 {
+        if frac == 0 {
+            format!("{secs}s")
+        } else {
+            format!("{secs}.{frac}s")
+        }
+    } else {
+        fmt_duration_short(((ds as u64) + 5) / 10)
+    }
+}
+
 pub fn fmt_duration_short(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}s")
@@ -1333,16 +1488,29 @@ pub struct ModelCacheStats {
     pub multi_turn_calls: u64,
     pub multi_turn_input: u64,
     pub multi_turn_cache_read: u64,
-    /// Output tokens / generation seconds over calls with a trustworthy speed estimate.
+    /// Output tokens / generation time over calls with a trustworthy speed estimate.
     pub speed_output_tokens: u64,
     pub speed_gen_secs: u64,
+    pub speed_gen_ds: u64,
     pub speed_calls: u64,
+    pub speed_stream_calls: u64,
 }
 
 impl ModelCacheStats {
-    /// Token-weighted end-to-end output speed (tok/s), robust to 1 s timestamp rounding.
+    /// Token-weighted output speed (tok/s) with 0.1 s decisecond precision.
     pub fn output_tps(&self) -> Option<f64> {
-        (self.speed_gen_secs > 0).then(|| self.speed_output_tokens as f64 / self.speed_gen_secs as f64)
+        if self.speed_gen_ds > 0 {
+            Some(self.speed_output_tokens as f64 / (self.speed_gen_ds as f64 / 10.0))
+        } else if self.speed_gen_secs > 0 {
+            Some(self.speed_output_tokens as f64 / self.speed_gen_secs as f64)
+        } else {
+            None
+        }
+    }
+
+    /// `true` when most speed samples for this model are streaming decode measurements (TTFT deducted).
+    pub fn is_mostly_stream_decode(&self) -> bool {
+        self.speed_calls > 0 && self.speed_stream_calls * 2 >= self.speed_calls
     }
 
     pub fn multi_turn_hit_rate(&self) -> Option<f64> {
@@ -1598,9 +1766,11 @@ pub struct IncrementalScanner {
     adapter_caches: Vec<AdapterScanCache>,
     pricing: PricingCatalog,
     builtin_pricing: PricingCatalog,
+    cost_calc_mode: CostCalcMode,
     pricing_gen: u64,
     pricing_dirty: bool,
     statusline: StatuslineReader,
+    claude_statusline: ClaudeCodeQuotaProvider,
     budget: BudgetStore,
     budget_dirty: bool,
     archive: UsageArchive,
@@ -1649,6 +1819,44 @@ impl IncrementalScanner {
         )
     }
 
+    /// Creates a completely inert scanner for zero-disk `--demo` mode (touches zero host paths).
+    pub fn new_demo() -> Self {
+        Self {
+            sources: vec![(SourceKind::Custom, PathBuf::from("(Demo Mode)"))],
+            adapters: Vec::new(),
+            adapter_caches: Vec::new(),
+            pricing: PricingCatalog::new(None),
+            builtin_pricing: PricingCatalog::new(None),
+            cost_calc_mode: CostCalcMode::Auto,
+            pricing_gen: 1,
+            pricing_dirty: false,
+            statusline: StatuslineReader::new(None),
+            claude_statusline: ClaudeCodeQuotaProvider::new(None),
+            budget: BudgetStore::new(None),
+            budget_dirty: false,
+            archive: UsageArchive::new(None, false),
+            archive_filter: SourceDiscoveryFilter::All,
+            session_meta: SessionMetaStore::new(None),
+            summary_only: false,
+            has_scanned: true,
+            has_persisted_archive: false,
+            last_archive_persist: None,
+            last_full_sessions: Vec::new(),
+            last_full_summaries: Vec::new(),
+            last_agg: AggregatedStats::default(),
+            active_running: Vec::new(),
+            last_archived_count: 0,
+            last_skipped_empty: 0,
+            last_skipped_lines: 0,
+            last_files_cached: 0,
+            last_found_any_root: true,
+            last_warning: None,
+            cached_model_rate_labels: HashMap::new(),
+            cached_pricing_rows: Vec::new(),
+            cached_pricing_date: None,
+        }
+    }
+
     pub fn new_multi(
         sources: Vec<(SourceKind, PathBuf)>,
         pricing_override: Option<PathBuf>,
@@ -1675,9 +1883,11 @@ impl IncrementalScanner {
             adapter_caches,
             pricing: PricingCatalog::new(pricing_override),
             builtin_pricing: PricingCatalog::new(None),
+            cost_calc_mode: CostCalcMode::Auto,
             pricing_gen: 1,
             pricing_dirty: false,
             statusline: StatuslineReader::new(statusline_path),
+            claude_statusline: ClaudeCodeQuotaProvider::new(None),
             budget: BudgetStore::new(budget_path),
             budget_dirty: false,
             archive: UsageArchive::new(archive_path, archive_enabled),
@@ -1753,6 +1963,30 @@ impl IncrementalScanner {
 
     pub fn with_session_meta(mut self, session_meta_path: Option<PathBuf>) -> Self {
         self.session_meta = SessionMetaStore::new(session_meta_path);
+        self
+    }
+
+    /// Attaches an optional companion `claude_statusline_state.json` path for Claude Code's
+    /// zero-credential `/statusline` quota bridge (`QuotaProviderKind::ClaudeCode`).
+    pub fn with_claude_statusline_path(mut self, path: Option<PathBuf>) -> Self {
+        self.claude_statusline = ClaudeCodeQuotaProvider::new(path);
+        self
+    }
+
+    /// Attaches an optional offline LiteLLM `model_prices_and_context_window.json` path.
+    pub fn with_litellm_pricing_path(mut self, path: Option<PathBuf>) -> Self {
+        self.pricing.set_litellm_path(path);
+        self.pricing_gen = self.pricing_gen.wrapping_add(1);
+        self.has_scanned = false;
+        self
+    }
+
+    /// Configures how log-reported native costs vs local catalog pricing are resolved (`auto` / `calculate` / `display`).
+    pub fn with_cost_calc_mode(mut self, mode: CostCalcMode) -> Self {
+        self.cost_calc_mode = mode;
+        self.archive.set_cost_calc_mode(mode);
+        self.pricing_gen = self.pricing_gen.wrapping_add(1);
+        self.has_scanned = false;
         self
     }
 
@@ -1864,7 +2098,9 @@ impl IncrementalScanner {
         }
         for opt_path in [
             self.pricing.override_path(),
+            self.pricing.litellm_path(),
             self.statusline.path(),
+            self.claude_statusline.path(),
             self.budget.path(),
             self.session_meta.path(),
         ] {
@@ -1918,7 +2154,9 @@ impl IncrementalScanner {
         for p in &hints.paths {
             let is_companion = [
                 self.pricing.override_path(),
+                self.pricing.litellm_path(),
                 self.statusline.path(),
+                self.claude_statusline.path(),
                 self.budget.path(),
                 self.session_meta.path(),
             ]
@@ -1948,7 +2186,9 @@ impl IncrementalScanner {
                 if pc {
                     self.pricing_gen = self.pricing_gen.wrapping_add(1);
                 }
-                let sc = self.statusline.refresh();
+                let sc_agy = self.statusline.refresh();
+                let sc_claude = self.claude_statusline.refresh();
+                let sc = sc_agy || sc_claude;
                 let bc = self.budget.refresh() || std::mem::take(&mut self.budget_dirty);
                 let smc = self.session_meta.refresh();
                 (pc, sc, bc, smc)
@@ -2071,7 +2311,9 @@ impl IncrementalScanner {
         if pricing_changed {
             self.pricing_gen = self.pricing_gen.wrapping_add(1);
         }
-        let statusline_changed = self.statusline.refresh();
+        let sc_agy = self.statusline.refresh();
+        let sc_claude = self.claude_statusline.refresh();
+        let statusline_changed = sc_agy || sc_claude;
         let budget_changed = self.budget.refresh() || std::mem::take(&mut self.budget_dirty);
         let session_meta_changed = self.session_meta.refresh();
 
@@ -2156,7 +2398,9 @@ impl IncrementalScanner {
         if pricing_changed {
             self.pricing_gen = self.pricing_gen.wrapping_add(1);
         }
-        let statusline_changed = self.statusline.refresh();
+        let sc_agy = self.statusline.refresh();
+        let sc_claude = self.claude_statusline.refresh();
+        let statusline_changed = sc_agy || sc_claude;
         let budget_changed = self.budget.refresh() || std::mem::take(&mut self.budget_dirty);
         let session_meta_changed = self.session_meta.refresh();
 
@@ -2190,16 +2434,17 @@ impl IncrementalScanner {
         }
         let tz = tz_cache.get_or_insert_with(LocalTzCache::new);
         let pricing_gen = self.pricing_gen;
+        let cost_mode = self.cost_calc_mode;
         for (cid, cached) in self.adapter_caches[idx].sessions.iter_mut() {
             if cached.pricing_gen != pricing_gen {
                 if let Some(ref sum) = cached.summary {
                     let sess = Arc::make_mut(&mut cached.session);
-                    reprice_session_summary(sess, sum, &self.pricing, tz);
+                    reprice_session_summary(sess, sum, &self.pricing, cost_mode, tz);
                     cached.pricing_gen = pricing_gen;
                 } else {
                     let old_turns = Arc::clone(&cached.session.turns);
                     let sess = Arc::make_mut(&mut cached.session);
-                    reprice_session_info(sess, &self.pricing, tz);
+                    reprice_session_info(sess, &self.pricing, cost_mode, tz);
                     cached.pricing_gen = pricing_gen;
                     self.adapters[idx].adopt_priced_turns(cid, &old_turns, &sess.turns);
                 }
@@ -2215,6 +2460,7 @@ impl IncrementalScanner {
         tz_cache: &mut Option<LocalTzCache>,
     ) -> (bool, usize) {
         let summary_only = self.summary_only;
+        let cost_mode = self.cost_calc_mode;
         match poll {
             AdapterPoll::Unchanged {
                 found_root,
@@ -2291,7 +2537,7 @@ impl IncrementalScanner {
                             self.adapters[idx].release_turns_for_pricing(&cid, &parsed.turns);
                         let old_turns = (!released).then(|| Arc::clone(&parsed.turns));
                         let last_step_running = parsed.last_step_running;
-                        let sess = build_priced_session_summary(parsed, &sum, &self.pricing, tz);
+                        let sess = build_priced_session_summary(parsed, &sum, &self.pricing, cost_mode, tz);
                         if released {
                             self.adapters[idx].restore_priced_turns(&cid, &sess.turns);
                         } else if let Some(old) = old_turns {
@@ -2311,7 +2557,7 @@ impl IncrementalScanner {
                             self.adapters[idx].release_turns_for_pricing(&cid, &parsed.turns);
                         let old_turns = (!released).then(|| Arc::clone(&parsed.turns));
                         let last_step_running = parsed.last_step_running;
-                        let sess = build_priced_session(parsed, &self.pricing, tz);
+                        let sess = build_priced_session(parsed, &self.pricing, cost_mode, tz);
                         // Hand single shared priced Arc<[TurnRecord]> back to adapter immediately.
                         if released {
                             self.adapters[idx].restore_priced_turns(&cid, &sess.turns);
@@ -2334,12 +2580,12 @@ impl IncrementalScanner {
                         if !touched_cids.contains(cid) && cached.pricing_gen != pricing_gen {
                             if let Some(ref sum) = cached.summary {
                                 let sess = Arc::make_mut(&mut cached.session);
-                                reprice_session_summary(sess, sum, &self.pricing, tz);
+                                reprice_session_summary(sess, sum, &self.pricing, cost_mode, tz);
                                 cached.pricing_gen = pricing_gen;
                             } else {
                                 let old_turns = Arc::clone(&cached.session.turns);
                                 let sess = Arc::make_mut(&mut cached.session);
-                                reprice_session_info(sess, &self.pricing, tz);
+                                reprice_session_info(sess, &self.pricing, cost_mode, tz);
                                 cached.pricing_gen = pricing_gen;
                                 self.adapters[idx].adopt_priced_turns(cid, &old_turns, &sess.turns);
                             }
@@ -2403,7 +2649,7 @@ impl IncrementalScanner {
                             let old_turns = (!released).then(|| Arc::clone(&parsed.turns));
                             let last_step_running = parsed.last_step_running;
                             let sess =
-                                build_priced_session_summary(parsed, &sum, &self.pricing, tz);
+                                build_priced_session_summary(parsed, &sum, &self.pricing, cost_mode, tz);
                             if released {
                                 self.adapters[idx].restore_priced_turns(&cid, &sess.turns);
                             } else if let Some(old) = old_turns {
@@ -2421,7 +2667,7 @@ impl IncrementalScanner {
                                 self.adapters[idx].release_turns_for_pricing(&cid, &parsed.turns);
                             let old_turns = (!released).then(|| Arc::clone(&parsed.turns));
                             let last_step_running = parsed.last_step_running;
-                            let sess = build_priced_session(parsed, &self.pricing, tz);
+                            let sess = build_priced_session(parsed, &self.pricing, cost_mode, tz);
                             // Adopt priced Arc<[TurnRecord]> back into adapter so zero duplicate
                             // unpriced turn buffers remain in RAM (~4.5 MiB saved!).
                             if released {
@@ -2760,7 +3006,7 @@ impl IncrementalScanner {
         }
 
         let agg = if self.summary_only {
-            aggregate_sessions_summary(&sessions, &summaries, &self.pricing)
+            aggregate_sessions_summary(&sessions, &summaries, &self.pricing, self.cost_calc_mode)
         } else {
             aggregate_sessions_iter(sessions.iter().map(Arc::as_ref))
         };
@@ -2970,8 +3216,14 @@ impl IncrementalScanner {
                 if local_date.is_some_and(|d| d >= anchor_day)
                     && QuotaFamily::from_model_name(eff_model) == fam
                 {
-                    total +=
-                        price_turn_record(&self.builtin_pricing, eff_model, t, local_date).total_usd();
+                    total += price_turn_record_with_mode(
+                        &self.builtin_pricing,
+                        CostCalcMode::Calculate,
+                        eff_model,
+                        t,
+                        local_date,
+                    )
+                    .total_usd();
                 }
             }
         }
@@ -2995,6 +3247,9 @@ impl IncrementalScanner {
         let mut providers: Vec<ProviderQuotaSnapshot> = Vec::new();
         if let Some(sl) = statusline.filter(|s| !s.buckets.is_empty()) {
             providers.push(sl.to_provider_snapshot());
+        }
+        if let Some(claude_q) = self.claude_statusline.snapshot(now_utc) {
+            providers.push(claude_q);
         }
         for adapter in &self.adapters {
             if let Some(q) = adapter.latest_quota_snapshot(now_utc) {
@@ -3127,11 +3382,12 @@ fn build_priced_session_summary(
     mut parsed: ParsedSession,
     summary: &SessionSummaryData,
     pricing: &PricingCatalog,
+    cost_mode: CostCalcMode,
     tz_cache: &mut LocalTzCache,
 ) -> SessionInfo {
     let mut counts = TokenCounts::default();
     for b in summary.buckets.iter() {
-        counts.merge(&b.to_token_counts(pricing));
+        counts.merge(&b.to_token_counts_with_mode(pricing, cost_mode));
     }
 
     // Price the single retained latest turn (for `latest_context()` / inspection parity).
@@ -3144,7 +3400,7 @@ fn build_priced_session_summary(
                 summary.primary_model.as_ref()
             };
             let local_date = t.timestamp_utc().map(|u| tz_cache.to_local(u).date_naive());
-            let cost = price_turn_record(pricing, eff, t, local_date);
+            let cost = price_turn_record_with_mode(pricing, cost_mode, eff, t, local_date);
             t.set_cost(cost);
         }
     }
@@ -3180,11 +3436,12 @@ fn reprice_session_summary(
     sess: &mut SessionInfo,
     summary: &SessionSummaryData,
     pricing: &PricingCatalog,
+    cost_mode: CostCalcMode,
     tz_cache: &mut LocalTzCache,
 ) {
     let mut counts = TokenCounts::default();
     for b in summary.buckets.iter() {
-        counts.merge(&b.to_token_counts(pricing));
+        counts.merge(&b.to_token_counts_with_mode(pricing, cost_mode));
     }
     sess.counts = counts;
     if let Some(&last) = sess.turns.last() {
@@ -3198,7 +3455,7 @@ fn reprice_session_summary(
         let local_date = updated
             .timestamp_utc()
             .map(|u| tz_cache.to_local(u).date_naive());
-        let cost = price_turn_record(pricing, eff, &updated, local_date);
+        let cost = price_turn_record_with_mode(pricing, cost_mode, eff, &updated, local_date);
         updated.set_cost(cost);
         sess.turns = Arc::from([updated]);
     }
@@ -3207,6 +3464,7 @@ fn reprice_session_summary(
 fn build_priced_session(
     mut parsed: ParsedSession,
     pricing: &PricingCatalog,
+    cost_mode: CostCalcMode,
     tz_cache: &mut LocalTzCache,
 ) -> SessionInfo {
     let mut counts = TokenCounts::default();
@@ -3243,7 +3501,7 @@ fn build_priced_session(
 
         let ts_local = t.timestamp_utc().map(|u| tz_cache.to_local(u));
         let local_date = ts_local.map(|dt| dt.date_naive());
-        let cost = price_turn_record(pricing, eff_model, t, local_date);
+        let cost = price_turn_record_with_mode(pricing, cost_mode, eff_model, t, local_date);
         t.set_cost(cost);
 
         counts.add_call_with_cost(
@@ -3308,6 +3566,7 @@ fn build_priced_session(
 fn reprice_session_info(
     sess: &mut SessionInfo,
     pricing: &PricingCatalog,
+    cost_mode: CostCalcMode,
     tz_cache: &mut LocalTzCache,
 ) {
     let fallback_model = dominant_real_model(&sess.turns);
@@ -3329,7 +3588,7 @@ fn reprice_session_info(
             fallback_model.map(StrId::as_str).unwrap_or(ms)
         };
         let local_date = t.timestamp_utc().map(|u| tz_cache.to_local(u).date_naive());
-        let cost = price_turn_record(pricing, eff_model, t, local_date);
+        let cost = price_turn_record_with_mode(pricing, cost_mode, eff_model, t, local_date);
         t.set_cost(cost);
         counts.add_call_with_cost(
             t.input_tokens(),
@@ -3584,10 +3843,15 @@ fn aggregate_sessions_iter<'a, I: IntoIterator<Item = &'a SessionInfo>>(
             let (_, mc, mcs) = &mut models_vec[m_idx];
             mc.add_call_with_cost(in_tok, cr_tok, cw_tok, out_tok, cost);
             if t.output_tps().is_some() {
-                mcs.speed_calls += 1;
-                mcs.speed_output_tokens = mcs.speed_output_tokens.saturating_add(out_tok);
-                mcs.speed_gen_secs =
-                    mcs.speed_gen_secs.saturating_add(t.gen_secs().unwrap_or(0) as u64);
+                if let Some(ds) = t.gen_ds() {
+                    mcs.speed_calls += 1;
+                    if t.is_stream_decode_tps() {
+                        mcs.speed_stream_calls += 1;
+                    }
+                    mcs.speed_output_tokens = mcs.speed_output_tokens.saturating_add(out_tok);
+                    mcs.speed_gen_ds = mcs.speed_gen_ds.saturating_add(ds as u64);
+                    mcs.speed_gen_secs = (mcs.speed_gen_ds + 5) / 10;
+                }
             }
             if idx > 0 && !t.is_checkpoint() {
                 let ctx = t.total_input();
@@ -3672,6 +3936,7 @@ fn aggregate_sessions_summary(
     sessions: &[Arc<SessionInfo>],
     summaries: &[Option<Arc<SessionSummaryData>>],
     pricing: &PricingCatalog,
+    cost_mode: CostCalcMode,
 ) -> AggregatedStats {
     let mut agg = AggregatedStats::default();
     let mut by_date: BTreeMap<NaiveDate, TokenCounts> = BTreeMap::new();
@@ -3705,7 +3970,7 @@ fn aggregate_sessions_summary(
 
         if let Some(Some(sum)) = summaries.get(idx) {
             for b in sum.buckets.iter() {
-                let tc = b.to_token_counts(pricing);
+                let tc = b.to_token_counts_with_mode(pricing, cost_mode);
                 if let Some((_, mc)) = models_vec
                     .iter_mut()
                     .find(|(m, _)| Arc::ptr_eq(m, &b.model) || m.as_ref() == b.model.as_ref())
@@ -3847,6 +4112,464 @@ pub fn fmt_num(v: u64, human: bool) -> String {
         fmt_compact(v)
     } else {
         fmt_commas(v)
+    }
+}
+
+/// Builds a rich, deterministic, strictly zero-disk synthetic [`ScanSnapshot`] for `gauge.exe --demo`.
+/// Never reads or writes any host directory, registry key, or companion file.
+pub fn build_demo_snapshot() -> ScanSnapshot {
+    use crate::quota::{
+        ClaudeRateLimitWindow, ClaudeStatuslineSnapshot, CodexCreditsSnapshot,
+        CodexRateLimitWindow, CodexRateLimitsSnapshot, QuotaBucket,
+    };
+
+    let now_utc = Utc::now();
+    let pricing = PricingCatalog::new(None);
+    let mut tz = LocalTzCache::new();
+    let today_local = tz.to_local(now_utc).date_naive();
+
+    struct DemoTurnSpec {
+        step: i64,
+        offset_mins: i64,
+        model: &'static str,
+        input: u64,
+        cache_read: u64,
+        cache_write: u64,
+        output: u64,
+        thinking_chars: u64,
+        gen_ds: Option<u16>,
+        stream_tps: bool,
+        native_cost: Option<f64>,
+        tools: &'static [&'static str],
+    }
+
+    let make_session = |cid: &str,
+                        title: &str,
+                        workspace: &str,
+                        source: SourceKind,
+                        is_running_hint: bool,
+                        specs: &[DemoTurnSpec],
+                        tz_cache: &mut LocalTzCache|
+     -> SessionInfo {
+        let mut tool_pool: Vec<StrId> = Vec::new();
+        let mut turns: Vec<TurnRecord> = Vec::with_capacity(specs.len());
+        let mut counts = TokenCounts::default();
+        let mut models = BTreeSet::new();
+        let mut first_time: Option<DateTime<Local>> = None;
+        let mut last_time: Option<DateTime<Local>> = None;
+        let mut thinking_turns = 0u32;
+
+        for sp in specs {
+            let ts = now_utc - chrono::Duration::minutes(sp.offset_mins);
+            let ts_local = tz_cache.to_local(ts);
+            let tool_ids: Vec<StrId> = sp.tools.iter().map(|s| intern_str_id(s)).collect();
+            let (t_start, t_len) = push_tools_into_pool(&mut tool_pool, &tool_ids);
+            let mut tr = TurnRecord::new(
+                sp.step,
+                Some(ts),
+                intern_str_id(sp.model),
+                false,
+                sp.input,
+                sp.cache_read,
+                sp.cache_write,
+                0,
+                sp.output,
+                0,
+                t_start,
+                t_len,
+                sp.thinking_chars,
+                None,
+                CostBreakdown::default(),
+            );
+            if let Some(ds) = sp.gen_ds {
+                tr.set_gen_ds(Some(ds));
+            }
+            if sp.stream_tps {
+                tr.set_stream_decode_tps(true);
+            }
+            if sp.native_cost.is_some() {
+                tr.set_native_cost_usd(sp.native_cost);
+            }
+            let cost = price_turn_record_with_mode(
+                &pricing,
+                CostCalcMode::Auto,
+                sp.model,
+                &tr,
+                Some(ts_local.date_naive()),
+            );
+            tr.set_cost(cost);
+            counts.add_call_with_cost(
+                sp.input,
+                sp.cache_read,
+                sp.cache_write,
+                sp.output,
+                cost,
+            );
+            models.insert(sp.model.to_string());
+            if tr.has_thinking() {
+                thinking_turns += 1;
+            }
+            first_time = Some(match first_time {
+                Some(p) if p <= ts_local => p,
+                _ => ts_local,
+            });
+            last_time = Some(match last_time {
+                Some(p) if p >= ts_local => p,
+                _ => ts_local,
+            });
+            turns.push(tr);
+        }
+
+        let primary_model = compute_primary_model(&turns);
+        let active_duration_secs = compute_active_duration_secs(&turns);
+        let last_mtime = specs
+            .last()
+            .map(|sp| now_utc - chrono::Duration::minutes(sp.offset_mins));
+
+        SessionInfo {
+            conversation_id: cid.to_string(),
+            title: title.to_string(),
+            workspace: workspace.to_string(),
+            source,
+            is_archived: false,
+            is_subagent: false,
+            parent_id: None,
+            parent_title: String::new(),
+            turns: turns.into(),
+            tool_pool: tool_pool.into(),
+            counts,
+            models,
+            first_time,
+            last_time,
+            last_file_mtime_utc: last_mtime,
+            is_running_hint,
+            primary_model,
+            active_duration_secs,
+            compaction_count: 0,
+            thinking_turns,
+        }
+    };
+
+    let mut sessions = vec![
+        make_session(
+            "demo-agy-01",
+            "[Demo] Direct2D 仪表盘性能剖析与内存收口",
+            r"C:\Demo\workspace\gauge",
+            SourceKind::Cli,
+            true,
+            &[
+                DemoTurnSpec {
+                    step: 1,
+                    offset_mins: 42,
+                    model: "gemini-4-neon-xhigh",
+                    input: 18_500,
+                    cache_read: 215_000,
+                    cache_write: 0,
+                    output: 1_420,
+                    thinking_chars: 1_850,
+                    gen_ds: Some(124),
+                    stream_tps: false,
+                    native_cost: None,
+                    tools: &["read_file", "run_command"],
+                },
+                DemoTurnSpec {
+                    step: 2,
+                    offset_mins: 24,
+                    model: "gemini-4-neon-xhigh",
+                    input: 14_200,
+                    cache_read: 268_000,
+                    cache_write: 0,
+                    output: 2_180,
+                    thinking_chars: 2_600,
+                    gen_ds: Some(186),
+                    stream_tps: false,
+                    native_cost: None,
+                    tools: &["edit_file", "run_command"],
+                },
+                DemoTurnSpec {
+                    step: 3,
+                    offset_mins: 2,
+                    model: "gemini-4-neon-xhigh",
+                    input: 9_800,
+                    cache_read: 292_000,
+                    cache_write: 0,
+                    output: 1_640,
+                    thinking_chars: 1_420,
+                    gen_ds: Some(142),
+                    stream_tps: false,
+                    native_cost: None,
+                    tools: &["edit_file"],
+                },
+            ],
+            &mut tz,
+        ),
+        make_session(
+            "demo-claude-01",
+            "[Demo] Claude Code 官方配额零凭证桥接",
+            r"C:\Demo\workspace\gauge",
+            SourceKind::ClaudeCode,
+            false,
+            &[
+                DemoTurnSpec {
+                    step: 1,
+                    offset_mins: 95,
+                    model: "claude-opus-4-6",
+                    input: 12_400,
+                    cache_read: 164_000,
+                    cache_write: 28_000,
+                    output: 1_850,
+                    thinking_chars: 3_100,
+                    gen_ds: Some(231),
+                    stream_tps: true,
+                    native_cost: Some(0.365),
+                    tools: &["Read", "Edit", "Bash"],
+                },
+                DemoTurnSpec {
+                    step: 2,
+                    offset_mins: 68,
+                    model: "claude-sonnet-4-6",
+                    input: 8_200,
+                    cache_read: 192_000,
+                    cache_write: 4_500,
+                    output: 1_240,
+                    thinking_chars: 980,
+                    gen_ds: Some(138),
+                    stream_tps: true,
+                    native_cost: Some(0.118),
+                    tools: &["Bash"],
+                },
+            ],
+            &mut tz,
+        ),
+        make_session(
+            "demo-codex-01",
+            "[Demo] Rust 增量索引与单元测试补全",
+            r"C:\Demo\workspace\api-server",
+            SourceKind::Codex,
+            false,
+            &[
+                DemoTurnSpec {
+                    step: 1,
+                    offset_mins: 185,
+                    model: "gpt-5.3-codex",
+                    input: 16_000,
+                    cache_read: 148_000,
+                    cache_write: 0,
+                    output: 2_600,
+                    thinking_chars: 0,
+                    gen_ds: None,
+                    stream_tps: false,
+                    native_cost: None,
+                    tools: &["shell", "apply_patch"],
+                },
+                DemoTurnSpec {
+                    step: 2,
+                    offset_mins: 150,
+                    model: "gpt-5.3-codex",
+                    input: 11_400,
+                    cache_read: 182_000,
+                    cache_write: 0,
+                    output: 1_920,
+                    thinking_chars: 0,
+                    gen_ds: None,
+                    stream_tps: false,
+                    native_cost: None,
+                    tools: &["shell"],
+                },
+            ],
+            &mut tz,
+        ),
+        make_session(
+            "demo-hist-01",
+            "[Demo] 昨日架构评审与国产模型单价核对",
+            r"C:\Demo\workspace\docs-site",
+            SourceKind::Cli,
+            false,
+            &[
+                DemoTurnSpec {
+                    step: 1,
+                    offset_mins: 1_560,
+                    model: "deepseek-reasoner",
+                    input: 24_000,
+                    cache_read: 120_000,
+                    cache_write: 0,
+                    output: 3_100,
+                    thinking_chars: 4_200,
+                    gen_ds: Some(360),
+                    stream_tps: false,
+                    native_cost: None,
+                    tools: &["read_file"],
+                },
+                DemoTurnSpec {
+                    step: 2,
+                    offset_mins: 3_020,
+                    model: "gemini-4-neon-xhigh",
+                    input: 19_000,
+                    cache_read: 240_000,
+                    cache_write: 0,
+                    output: 1_750,
+                    thinking_chars: 1_600,
+                    gen_ds: Some(155),
+                    stream_tps: false,
+                    native_cost: None,
+                    tools: &["edit_file"],
+                },
+            ],
+            &mut tz,
+        ),
+    ];
+
+    sessions.sort_by(|a, b| b.last_time.cmp(&a.last_time));
+    let agg = aggregate_sessions(&sessions);
+
+    let agy_sl = StatuslineSnapshot {
+        captured_at_utc: now_utc - chrono::Duration::seconds(25),
+        plan_tier: "Google AI Pro (Demo)".to_string(),
+        model_display: "Gemini 4 Neon (XHigh)".to_string(),
+        agent_state: "working".to_string(),
+        context_used_pct: Some(29.0),
+        context_window_size: Some(1_048_576),
+        official_cost_usd: None,
+        buckets: vec![
+            QuotaBucket {
+                id: "gemini-5h".to_string(),
+                label: "Gemini 5h".to_string(),
+                remaining_fraction: Some(0.74),
+                remaining_amount: None,
+                reset_time_utc: Some(now_utc + chrono::Duration::minutes(185)),
+                reset_in_seconds: Some(185 * 60),
+                window_seconds: Some(5 * 3600),
+                disabled: false,
+                observed_at_utc: Some(now_utc - chrono::Duration::seconds(25)),
+                anchor_day_key: None,
+                anchor_day_units: None,
+                pct_per_usd: None,
+                calib_samples: 0,
+                calib_ref_fraction: None,
+                calib_ref_day_key: None,
+                calib_ref_day_units: None,
+                projected_remaining_fraction: None,
+                delta_units_since_anchor: 0.0,
+            },
+            QuotaBucket {
+                id: "gemini-weekly".to_string(),
+                label: "Gemini 7d".to_string(),
+                remaining_fraction: Some(0.88),
+                remaining_amount: None,
+                reset_time_utc: Some(now_utc + chrono::Duration::days(4)),
+                reset_in_seconds: Some(4 * 86_400),
+                window_seconds: Some(7 * 86_400),
+                disabled: false,
+                observed_at_utc: Some(now_utc - chrono::Duration::seconds(25)),
+                anchor_day_key: None,
+                anchor_day_units: None,
+                pct_per_usd: None,
+                calib_samples: 0,
+                calib_ref_fraction: None,
+                calib_ref_day_key: None,
+                calib_ref_day_units: None,
+                projected_remaining_fraction: None,
+                delta_units_since_anchor: 0.0,
+            },
+        ],
+    };
+
+    let claude_sl = ClaudeStatuslineSnapshot {
+        captured_at_utc: now_utc - chrono::Duration::seconds(45),
+        model_id: "claude-opus-4-6".to_string(),
+        model_display: "Opus 4.6".to_string(),
+        plan_tier: "Claude Max (Demo)".to_string(),
+        context_used_pct: Some(41.0),
+        context_window_size: Some(200_000),
+        session_cost_usd: Some(0.483),
+        total_api_duration_ms: Some(36_900),
+        total_duration_ms: Some(210_000),
+        five_hour: Some(ClaudeRateLimitWindow {
+            used_percentage: 34.0,
+            resets_at_utc: Some(now_utc + chrono::Duration::minutes(140)),
+        }),
+        seven_day: Some(ClaudeRateLimitWindow {
+            used_percentage: 16.0,
+            resets_at_utc: Some(now_utc + chrono::Duration::days(5)),
+        }),
+        extra_windows: Vec::new(),
+    };
+
+    let codex_sl = CodexRateLimitsSnapshot {
+        captured_at_utc: now_utc - chrono::Duration::seconds(90),
+        limit_id: Some("codex".to_string()),
+        limit_name: None,
+        plan_type: Some("pro".to_string()),
+        primary: Some(CodexRateLimitWindow {
+            used_percent: 21.0,
+            window_minutes: Some(300),
+            resets_at_utc: Some(now_utc + chrono::Duration::minutes(210)),
+            resets_in_seconds: None,
+        }),
+        secondary: Some(CodexRateLimitWindow {
+            used_percent: 8.0,
+            window_minutes: Some(10_080),
+            resets_at_utc: Some(now_utc + chrono::Duration::days(6)),
+            resets_in_seconds: None,
+        }),
+        credits: Some(CodexCreditsSnapshot {
+            has_credits: true,
+            unlimited: false,
+            balance: Some("18.40".to_string()),
+        }),
+    };
+
+    let quota_providers = vec![
+        agy_sl.to_provider_snapshot(),
+        claude_sl.to_provider_snapshot(now_utc),
+        codex_sl.to_provider_snapshot(now_utc),
+    ];
+
+    let observed_models: Vec<String> = agg.by_model.keys().cloned().collect();
+    let mut model_rate_labels = HashMap::new();
+    for m in &observed_models {
+        if let Some(lbl) = pricing.rate_label(m, Some(today_local)) {
+            model_rate_labels.insert(m.clone(), lbl);
+        }
+    }
+    let pricing_rows = pricing.build_table(&observed_models, today_local);
+
+    ScanSnapshot {
+        data_dir: PathBuf::from("(Demo Mode)"),
+        data_dirs: vec![
+            (SourceKind::Cli, PathBuf::from("(Demo) Antigravity")),
+            (SourceKind::ClaudeCode, PathBuf::from("(Demo) Claude Code")),
+            (SourceKind::Codex, PathBuf::from("(Demo) OpenAI Codex")),
+        ],
+        sessions,
+        agg,
+        statusline: Some(agy_sl),
+        statusline_changed: false,
+        quota_providers,
+        budget: BudgetConfig {
+            daily_usd: 25.0,
+            weekly_usd: 120.0,
+            ..Default::default()
+        },
+        budget_changed: false,
+        budget_path: None,
+        session_meta: HashMap::new(),
+        session_meta_changed: false,
+        session_meta_path: None,
+        archived_sessions_count: 0,
+        archive_enabled: false,
+        archive_path: None,
+        model_rate_labels,
+        pricing_rows,
+        pricing_path: None,
+        custom_pricing_count: 0,
+        pricing_changed: false,
+        skipped_empty: 0,
+        skipped_lines: 0,
+        files_cached: 0,
+        files_reparsed: 0,
+        scan_ms: 0.2,
+        warning: None,
     }
 }
 
@@ -5697,6 +6420,137 @@ mod tests {
             let prim = q.primary_bucket(None, now_utc).expect("codex primary bucket");
             assert_eq!(prim.id, "codex-5h");
             assert!((prim.remaining_pct().unwrap() - 72.0).abs() < 0.01);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_unified_decisecond_tps_precision_threshold_and_statusline_parity() {
+        let base = std::env::temp_dir().join(format!(
+            "gauge_tps_precision_parity_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cli_dir = base.join("antigravity-cli");
+        let logs = cli_dir
+            .join("brain")
+            .join("sess-tps")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&logs).unwrap();
+
+        let now = Utc::now();
+        let t1_start = (now - chrono::Duration::seconds(30)).to_rfc3339();
+        // Exactly 3.900 s later (previously truncated to 3 s, causing +30% TPS error!)
+        let t1_end = (now - chrono::Duration::seconds(30) + chrono::Duration::milliseconds(3900))
+            .to_rfc3339();
+        // Short output turn (120 tok over 4.5s): prefill-dominated <160 tok, must NOT be included in TPS!
+        let t2_start = (now - chrono::Duration::seconds(15)).to_rfc3339();
+        let t2_end = (now - chrono::Duration::seconds(15) + chrono::Duration::milliseconds(4500))
+            .to_rfc3339();
+
+        let jsonl = [
+            format!(
+                r#"{{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{t1_start}","model":"gemini-4-neon-xhigh","input_tokens":5000,"cache_read_tokens":95000,"output_tokens":390,"tool_calls":[{{"name":"read_file"}}]}}"#
+            ),
+            format!(
+                r#"{{"step_index":2,"type":"GENERIC","status":"DONE","created_at":"{t1_end}","content":"ok"}}"#
+            ),
+            format!(
+                r#"{{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{t2_start}","model":"gemini-4-neon-xhigh","input_tokens":5000,"cache_read_tokens":95000,"output_tokens":120,"tool_calls":[{{"name":"read_file"}}]}}"#
+            ),
+            format!(
+                r#"{{"step_index":4,"type":"GENERIC","status":"DONE","created_at":"{t2_end}","content":"ok"}}"#
+            ),
+        ]
+        .join("\n");
+        fs::write(logs.join("transcript.jsonl"), format!("{jsonl}\n")).unwrap();
+
+        let sources = vec![(SourceKind::Cli, cli_dir)];
+        let pricing = PricingCatalog::new(None);
+        let mut scanner = IncrementalScanner::new_multi(sources.clone(), None, None, None, None, false);
+        let snap = scanner.scan();
+        let turns = &snap.sessions[0].turns;
+        assert_eq!(turns.len(), 2);
+
+        // Turn 1: 390 tok / 3.9s = 100.0 tok/s (exact decisecond precision, NOT 390/3 = 130.0!)
+        assert_eq!(turns[0].gen_ds(), Some(39));
+        assert_eq!(turns[0].gen_secs(), Some(4)); // rounded
+        assert!(!turns[0].is_stream_decode_tps());
+        assert!((turns[0].output_tps().unwrap() - 100.0).abs() < 1e-6);
+
+        // Turn 2: 120 tok < 160 threshold -> gen_ds known (45), but output_tps() is None!
+        assert_eq!(turns[1].gen_ds(), Some(45));
+        assert_eq!(turns[1].output_tps(), None);
+
+        // Model aggregate speed uses deciseconds -> exactly 100.0 tok/s
+        let mcs = snap.agg.by_model_cache.get("gemini-4-neon-xhigh").unwrap();
+        assert_eq!(mcs.speed_calls, 1);
+        assert_eq!(mcs.speed_gen_ds, 39);
+        assert!((mcs.output_tps().unwrap() - 100.0).abs() < 1e-6);
+
+        // agy-statusline live metrics MUST match Dashboard identically (100.0 tok/s, skipping 120 tok turn!)
+        let sl_metrics = scan_antigravity_statusline_metrics(&sources, &pricing, Some("sess-tps"), true);
+        assert!((sl_metrics.session.latest_tps.unwrap() - 100.0).abs() < 1e-6);
+        assert!((sl_metrics.session.avg_tps.unwrap() - 100.0).abs() < 1e-6);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_cost_calc_modes_auto_calculate_display_parity_across_full_and_summary() {
+        let base = std::env::temp_dir().join(format!(
+            "gauge_cost_modes_parity_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let claude_root = base.join("claude");
+        let proj = claude_root.join("projects").join("proj-cost");
+        fs::create_dir_all(&proj).unwrap();
+
+        // Turn 1 has native `costUSD: 0.77` on claude-opus-4-6; Turn 2 has NO native cost on claude-opus-4-6.
+        let jsonl = [
+            r#"{"type":"assistant","uuid":"u1","requestId":"rq1","timestamp":"2026-12-07T01:00:00Z","costUSD":0.77,"message":{"id":"m1","model":"claude-opus-4-6","stop_reason":"end_turn","usage":{"input_tokens":10000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1000}}}"#,
+            r#"{"type":"assistant","uuid":"u2","requestId":"rq2","timestamp":"2026-12-07T01:05:00Z","message":{"id":"m2","model":"claude-opus-4-6","stop_reason":"end_turn","usage":{"input_tokens":100000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":10000}}}"#,
+        ]
+        .join("\n");
+        fs::write(proj.join("11111111-2222-3333-4444-555555555555.jsonl"), format!("{jsonl}\n")).unwrap();
+
+        // Local catalog cost for claude-opus-4-6 ($5/M in, $25/M out):
+        // Turn 1 local: 10k*5/1M + 1k*25/1M = 0.05 + 0.025 = $0.075
+        // Turn 2 local: 100k*5/1M + 10k*25/1M = 0.50 + 0.25 = $0.750
+        let sources = vec![(SourceKind::ClaudeCode, claude_root)];
+
+        for (mode, expected_total, expected_unpriced) in [
+            (CostCalcMode::Auto, 0.77 + 0.75, 0u64),
+            (CostCalcMode::Calculate, 0.075 + 0.75, 0u64),
+            (CostCalcMode::Display, 0.77, 1u64),
+        ] {
+            let mut full_sc = IncrementalScanner::new_multi(sources.clone(), None, None, None, None, false)
+                .with_cost_calc_mode(mode);
+            let mut sum_sc = IncrementalScanner::new_multi(sources.clone(), None, None, None, None, false)
+                .with_cost_calc_mode(mode);
+            sum_sc.set_summary_only(true);
+
+            let full = full_sc.scan();
+            let sum = sum_sc.scan();
+            assert!(
+                (full.agg.total.cost.total_usd() - expected_total).abs() < 1e-4,
+                "full {:?}: got {} expected {}",
+                mode,
+                full.agg.total.cost.total_usd(),
+                expected_total
+            );
+            assert_eq!(full.agg.total.cost.unpriced_calls, expected_unpriced);
+            assert!(
+                (sum.agg.total.cost.total_usd() - expected_total).abs() < 1e-4,
+                "summary {:?}: got {} expected {}",
+                mode,
+                sum.agg.total.cost.total_usd(),
+                expected_total
+            );
+            assert_eq!(sum.agg.total.cost.unpriced_calls, expected_unpriced);
         }
 
         let _ = fs::remove_dir_all(&base);

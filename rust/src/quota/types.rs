@@ -45,8 +45,8 @@ impl QuotaProvenance {
 
 /// Identifies which AI agent / quota telemetry provider produced a `ProviderQuotaSnapshot`.
 ///
-/// `ClaudeCode` and `GeminiCli` serve as clean extension points for future official
-/// rate-limit parsers implementing [`QuotaProvider`].
+/// `Antigravity`, `Codex`, and `ClaudeCode` implement [`QuotaProvider`]; `GeminiCli` remains
+/// a lightweight placeholder for future official rate-limit telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum QuotaProviderKind {
     Antigravity,

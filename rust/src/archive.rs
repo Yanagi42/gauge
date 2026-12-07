@@ -29,18 +29,18 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::pricing::{CostBreakdown, PricingCatalog};
+use crate::pricing::{CostBreakdown, CostCalcMode, PricingCatalog};
 use crate::quota::{atomic_write_file_with, default_companion_path};
 use crate::sources::{
     deserialize_trimmed_interned_id, last_turn_archive_sig_from, skip_json_string_bytes,
     skip_json_value_bytes, skip_json_ws_bytes, FlexTimestamp, FlexU64, InternedStrIdSeed, KeyStr,
-    LastTurnArchiveSig, OptFlexBool, OptFlexI64, OptFlexString, SessionSummaryData,
+    LastTurnArchiveSig, OptFlexBool, OptFlexF64, OptFlexI64, OptFlexString, SessionSummaryData,
     SummaryAccumulator,
 };
 use crate::stats::{
-    compute_active_duration_secs, compute_primary_model, is_compaction_model, price_turn_record,
-    turn_tool_ids_from_pool, AgentFamily, LocalTzCache, SessionInfo, SourceDiscoveryFilter,
-    SourceKind, StrId, TokenCounts, TurnRecord,
+    compute_active_duration_secs, compute_primary_model, is_compaction_model,
+    price_turn_record_with_mode, turn_tool_ids_from_pool, AgentFamily, LocalTzCache, SessionInfo,
+    SourceDiscoveryFilter, SourceKind, StrId, TokenCounts, TurnRecord,
 };
 #[cfg(test)]
 use crate::stats::intern_str;
@@ -447,6 +447,7 @@ pub struct UsageArchive {
     /// and flushes updates via per-shard streaming raw-JSON pass-through merge (copying unchanged
     /// sessions verbatim from the dirty shard and loading only dirty active sessions one at a time).
     summary_only: bool,
+    cost_mode: CostCalcMode,
     /// Deferred initial load flag: shards are parsed on first `sync_and_backfill_*` with live-key
     /// filtering so live sessions never allocate `TurnRecord` buffers at startup.
     loaded: bool,
@@ -492,6 +493,7 @@ impl UsageArchive {
             enabled,
             read_only: false,
             summary_only: false,
+            cost_mode: CostCalcMode::Auto,
             loaded: !enabled,
             archived_only: HashMap::new(),
             archived_summaries: HashMap::new(),
@@ -545,6 +547,13 @@ impl UsageArchive {
 
     pub fn set_read_only(&mut self, read_only: bool) {
         self.read_only = read_only;
+    }
+
+    pub fn set_cost_calc_mode(&mut self, mode: CostCalcMode) {
+        if self.cost_mode != mode {
+            self.cost_mode = mode;
+            self.cached_backfill_dirty = true;
+        }
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -1150,7 +1159,12 @@ impl UsageArchive {
             {
                 continue;
             }
-            backfilled.push(materialize_archived_session(arch, pricing, &mut tz_cache));
+            backfilled.push(materialize_archived_session(
+                arch,
+                pricing,
+                self.cost_mode,
+                &mut tz_cache,
+            ));
         }
 
         if pricing_gen != u64::MAX {
@@ -1314,7 +1328,7 @@ impl UsageArchive {
                 continue;
             }
             backfilled.push((
-                materialize_archived_summary(arch, pricing, &mut tz_cache),
+                materialize_archived_summary(arch, pricing, self.cost_mode, &mut tz_cache),
                 Arc::clone(&arch.summary),
             ));
         }
@@ -2170,11 +2184,18 @@ impl<'a> Serialize for ArchiveTurnSerializer<'a> {
         if t.cache_write_1h_tokens() > 0 {
             map.serialize_entry("cw1h", &t.cache_write_1h_tokens())?;
         }
+        if let Some(ds) = t.gen_ds() {
+            map.serialize_entry("gds", &ds)?;
+        }
         if let Some(g) = t.gen_secs() {
             map.serialize_entry("gen", &g)?;
         }
         map.serialize_entry("in", &t.input_tokens())?;
         map.serialize_entry("m", t.model_str())?;
+        if let Some(nc) = t.native_cost_usd() {
+            let rounded = (nc * 1_000_000.0).round() / 1_000_000.0;
+            map.serialize_entry("nc", &rounded)?;
+        }
         map.serialize_entry("out", &t.output_tokens())?;
         if t.reasoning_tokens() > 0 {
             map.serialize_entry("rt", &t.reasoning_tokens())?;
@@ -2182,6 +2203,9 @@ impl<'a> Serialize for ArchiveTurnSerializer<'a> {
         map.serialize_entry("step", &t.step_index())?;
         if t.thinking_chars() > 0 {
             map.serialize_entry("th", &t.thinking_chars())?;
+        }
+        if t.is_stream_decode_tps() {
+            map.serialize_entry("tsm", &true)?;
         }
         let tools = turn_tool_ids_from_pool(self.1, t);
         if !tools.is_empty() {
@@ -2990,6 +3014,9 @@ impl<'de, 'a> de::DeserializeSeed<'de> for ArchiveTurnSeed<'a> {
                 let mut tool_span: (u32, u16) = (0, 0);
                 let mut thinking_chars = 0u64;
                 let mut gen_secs: Option<u32> = None;
+                let mut gen_ds: Option<u16> = None;
+                let mut is_stream_tps = false;
+                let mut native_cost_usd: Option<f64> = None;
 
                 while let Some(KeyStr(key)) = map.next_key::<KeyStr<'de>>()? {
                     match key.as_ref() {
@@ -3048,13 +3075,28 @@ impl<'de, 'a> de::DeserializeSeed<'de> for ArchiveTurnSeed<'a> {
                                 gen_secs = Some(g.min(u32::MAX as u64) as u32);
                             }
                         }
+                        "gds" => {
+                            if let crate::sources::OptFlexU64(Some(d)) = map.next_value()? {
+                                gen_ds = Some(d.min((u16::MAX - 1) as u64) as u16);
+                            }
+                        }
+                        "tsm" => {
+                            if let OptFlexBool(Some(b)) = map.next_value()? {
+                                is_stream_tps = b;
+                            }
+                        }
+                        "nc" => {
+                            if let OptFlexF64(Some(v)) = map.next_value()? {
+                                native_cost_usd = Some(v);
+                            }
+                        }
                         _ => {
                             let _: IgnoredAny = map.next_value()?;
                         }
                     }
                 }
 
-                Ok(Some(TurnRecord::new(
+                let mut rec = TurnRecord::new(
                     step_index,
                     timestamp_utc,
                     model.unwrap_or(StrId::UNKNOWN),
@@ -3070,7 +3112,17 @@ impl<'de, 'a> de::DeserializeSeed<'de> for ArchiveTurnSeed<'a> {
                     thinking_chars,
                     gen_secs,
                     CostBreakdown::default(),
-                )))
+                );
+                if let Some(ds) = gen_ds {
+                    rec.set_gen_ds(Some(ds));
+                }
+                if is_stream_tps {
+                    rec.set_stream_decode_tps(true);
+                }
+                if native_cost_usd.is_some() {
+                    rec.set_native_cost_usd(native_cost_usd);
+                }
+                Ok(Some(rec))
             }
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
                 Ok(None)
@@ -3146,6 +3198,7 @@ impl<'de> de::DeserializeSeed<'de> for ArchiveRawToolSeed {
 fn materialize_archived_session(
     arch: &ArchivedSession,
     pricing: &PricingCatalog,
+    cost_mode: CostCalcMode,
     tz_cache: &mut LocalTzCache,
 ) -> SessionInfo {
     let mut turns: Vec<TurnRecord> = arch.turns.to_vec();
@@ -3189,7 +3242,7 @@ fn materialize_archived_session(
         };
         let ts_local = t.timestamp_utc().map(|u| tz_cache.to_local(u));
         let local_date = ts_local.map(|l| l.date_naive());
-        let cost = price_turn_record(pricing, eff_model, t, local_date);
+        let cost = price_turn_record_with_mode(pricing, cost_mode, eff_model, t, local_date);
         t.set_cost(cost);
         counts.add_call_with_cost(
             t.input_tokens(),
@@ -3962,6 +4015,9 @@ impl<'de> de::DeserializeSeed<'de> for ArchiveTurnSummarySeed {
                 let mut tools_len = 0usize;
                 let mut thinking_chars = 0u64;
                 let mut gen_secs: Option<u32> = None;
+                let mut gen_ds: Option<u16> = None;
+                let mut is_stream_tps = false;
+                let mut native_cost_usd: Option<f64> = None;
 
                 while let Some(KeyStr(key)) = map.next_key::<KeyStr<'de>>()? {
                     match key.as_ref() {
@@ -4018,32 +4074,54 @@ impl<'de> de::DeserializeSeed<'de> for ArchiveTurnSummarySeed {
                                 gen_secs = Some(g.min(u32::MAX as u64) as u32);
                             }
                         }
+                        "gds" => {
+                            if let crate::sources::OptFlexU64(Some(d)) = map.next_value()? {
+                                gen_ds = Some(d.min((u16::MAX - 1) as u64) as u16);
+                            }
+                        }
+                        "tsm" => {
+                            if let OptFlexBool(Some(b)) = map.next_value()? {
+                                is_stream_tps = b;
+                            }
+                        }
+                        "nc" => {
+                            if let OptFlexF64(Some(v)) = map.next_value()? {
+                                native_cost_usd = Some(v);
+                            }
+                        }
                         _ => {
                             let _: IgnoredAny = map.next_value()?;
                         }
                     }
                 }
 
-                Ok(Some((
-                    TurnRecord::new(
-                        step_index,
-                        timestamp_utc,
-                        model.unwrap_or(StrId::UNKNOWN),
-                        is_checkpoint,
-                        input_tokens,
-                        cache_read_tokens,
-                        cache_write_tokens,
-                        cache_write_1h_tokens.min(cache_write_tokens),
-                        output_tokens,
-                        reasoning_tokens,
-                        0,
-                        0,
-                        thinking_chars,
-                        gen_secs,
-                        CostBreakdown::default(),
-                    ),
-                    tools_len,
-                )))
+                let mut rec = TurnRecord::new(
+                    step_index,
+                    timestamp_utc,
+                    model.unwrap_or(StrId::UNKNOWN),
+                    is_checkpoint,
+                    input_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    cache_write_1h_tokens.min(cache_write_tokens),
+                    output_tokens,
+                    reasoning_tokens,
+                    0,
+                    0,
+                    thinking_chars,
+                    gen_secs,
+                    CostBreakdown::default(),
+                );
+                if let Some(ds) = gen_ds {
+                    rec.set_gen_ds(Some(ds));
+                }
+                if is_stream_tps {
+                    rec.set_stream_decode_tps(true);
+                }
+                if native_cost_usd.is_some() {
+                    rec.set_native_cost_usd(native_cost_usd);
+                }
+                Ok(Some((rec, tools_len)))
             }
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
                 Ok(None)
@@ -4060,11 +4138,12 @@ impl<'de> de::DeserializeSeed<'de> for ArchiveTurnSummarySeed {
 fn materialize_archived_summary(
     arch: &ArchivedSessionSummary,
     pricing: &PricingCatalog,
+    cost_mode: CostCalcMode,
     tz_cache: &mut LocalTzCache,
 ) -> SessionInfo {
     let mut counts = TokenCounts::default();
     for b in arch.summary.buckets.iter() {
-        counts.merge(&b.to_token_counts(pricing));
+        counts.merge(&b.to_token_counts_with_mode(pricing, cost_mode));
     }
     SessionInfo {
         conversation_id: arch.conversation_id.clone(),

@@ -2514,8 +2514,8 @@ fn parse_transcript_full(
     let mut pending_gen_indices = Vec::new();
     let mut min_pending_step = i64::MAX;
     for (idx, t) in turns.iter_mut().enumerate() {
-        let g = estimate_gen_secs(t, &generic_ts);
-        t.set_gen_secs(g);
+        let g = estimate_gen_ds(t, &generic_ts);
+        t.set_gen_ds(g);
         let si = t.step_index();
         if g.is_none()
             && !t.is_checkpoint()
@@ -2804,8 +2804,8 @@ fn parse_transcript_summary_full(
         Arc<SessionSummaryData>,
         usize,
     ) = if let Some((mut last_turn, last_tc)) = prev_turn {
-        let g = estimate_gen_secs_from_slice(&last_turn, last_tc, &last_generic_ts);
-        last_turn.set_gen_secs(g);
+        let g = estimate_gen_ds_from_slice(&last_turn, last_tc, &last_generic_ts);
+        last_turn.set_gen_ds(g);
         let si = last_turn.step_index();
         if g.is_none()
             && !last_turn.is_checkpoint()
@@ -3074,8 +3074,8 @@ fn tail_transcript_summary_from_offset(
         let mut final_turn: Option<(TurnRecord, usize)> = None;
         for (idx, (_, mut turn, tc)) in new_turns.into_iter().enumerate() {
             if idx == last_idx {
-                let g = estimate_gen_secs_with_count(&turn, tc, &new_generic_ts);
-                turn.set_gen_secs(g);
+                let g = estimate_gen_ds_with_count(&turn, tc, &new_generic_ts);
+                turn.set_gen_ds(g);
                 acc.push_turn(&turn, &mut tz_cache);
                 final_turn = Some((turn, tc));
             } else {
@@ -3109,10 +3109,10 @@ fn tail_transcript_summary_from_offset(
     } else if any_new_generic && !pending_gen_indices.is_empty() {
         if let Some(&last) = state.turns.last() {
             let tc = state.last_turn_tool_count;
-            let resolved = estimate_gen_secs_with_count(&last, tc, &new_generic_ts);
+            let resolved = estimate_gen_ds_with_count(&last, tc, &new_generic_ts);
             if resolved.is_some() {
                 let mut updated = last;
-                updated.set_gen_secs(resolved);
+                updated.set_gen_ds(resolved);
                 let last_sig = Some(last_turn_archive_sig_from(&updated, tc));
                 if let Some(ref mut sum_arc) = state.summary {
                     Arc::make_mut(sum_arc).last_turn_archive_sig = last_sig;
@@ -3376,9 +3376,9 @@ fn tail_transcript_from_offset(
         let mut min_pending_step = i64::MAX;
         for idx in pending_gen_indices.drain(..) {
             if let Some(t) = turns_vec.get_mut(idx) {
-                if t.gen_secs().is_none() {
-                    let g = estimate_gen_secs(t, &recent_generic_ts);
-                    t.set_gen_secs(g);
+                if t.gen_ds().is_none() {
+                    let g = estimate_gen_ds(t, &recent_generic_ts);
+                    t.set_gen_ds(g);
                 }
                 let si = t.step_index();
                 if t.gen_secs().is_none()
@@ -4460,8 +4460,14 @@ fn scan_single_transcript_for_window(
             if !t.is_checkpoint && step_total_in > 0 {
                 latest_cache_hit_pct = Some((t.cache_read_tokens as f64 / step_total_in as f64) * 100.0);
             }
-            // End-to-end tok/s from paired GENERIC tool step timestamps; skip compaction & short samples.
-            if !t.is_checkpoint && t.tool_count > 0 && si >= 0 && t.output_tokens >= 30 {
+            // End-to-end tok/s from paired GENERIC tool step timestamps using the exact same
+            // 0.1 s decisecond rounding and minimum thresholds (`>= 3.0 s`, `>= 160 tok`) as
+            // Dashboard `TurnRecord::output_tps()` so statusline and Dashboard never disagree.
+            if !t.is_checkpoint
+                && t.tool_count > 0
+                && si >= 0
+                && t.output_tokens >= crate::stats::TPS_MIN_OUTPUT_TOKENS
+            {
                 if let Some(start) = t.created_at {
                     let mut end = start;
                     let mut all_present = true;
@@ -4476,11 +4482,15 @@ fn scan_single_transcript_for_window(
                         }
                     }
                     if all_present {
-                        let secs = (end - start).num_milliseconds() as f64 / 1000.0;
-                        if (1.0..=3600.0).contains(&secs) {
-                            latest_tps = Some(t.output_tokens as f64 / secs);
-                            speed_out_sum = speed_out_sum.saturating_add(t.output_tokens);
-                            speed_secs_sum += secs;
+                        let ms = (end - start).num_milliseconds();
+                        if (0..=3_600_000).contains(&ms) {
+                            let ds = ((ms + 50) / 100) as u16;
+                            if ds >= crate::stats::TPS_MIN_GEN_DS {
+                                let secs = ds as f64 / 10.0;
+                                latest_tps = Some(t.output_tokens as f64 / secs);
+                                speed_out_sum = speed_out_sum.saturating_add(t.output_tokens);
+                                speed_secs_sum += secs;
+                            }
                         }
                     }
                 }
@@ -4576,15 +4586,15 @@ fn parse_generic_step_header(line: &str) -> Option<(i64, DateTime<Utc>)> {
     Some((step, ts))
 }
 
-fn estimate_gen_secs(t: &TurnRecord, generic_ts: &HashMap<i64, DateTime<Utc>>) -> Option<u32> {
-    estimate_gen_secs_with_count(t, t.tool_count(), generic_ts)
+fn estimate_gen_ds(t: &TurnRecord, generic_ts: &HashMap<i64, DateTime<Utc>>) -> Option<u16> {
+    estimate_gen_ds_with_count(t, t.tool_count(), generic_ts)
 }
 
-fn estimate_gen_secs_with_count(
+fn estimate_gen_ds_with_count(
     t: &TurnRecord,
     tools_len: usize,
     generic_ts: &HashMap<i64, DateTime<Utc>>,
-) -> Option<u32> {
+) -> Option<u16> {
     let si = t.step_index();
     if t.is_checkpoint() || tools_len == 0 || si < 0 {
         return None;
@@ -4595,15 +4605,15 @@ fn estimate_gen_secs_with_count(
         let ts = *generic_ts.get(&(si + k))?;
         end = end.max(ts);
     }
-    let secs = (end - start).num_seconds();
-    (0..=3600).contains(&secs).then_some(secs as u32)
+    let ms = (end - start).num_milliseconds();
+    (0..=3_600_000).contains(&ms).then_some(((ms + 50) / 100) as u16)
 }
 
-fn estimate_gen_secs_from_slice(
+fn estimate_gen_ds_from_slice(
     t: &TurnRecord,
     tools_len: usize,
     generic_ts: &[(i64, DateTime<Utc>)],
-) -> Option<u32> {
+) -> Option<u16> {
     let si = t.step_index();
     if t.is_checkpoint() || tools_len == 0 || si < 0 {
         return None;
@@ -4615,8 +4625,8 @@ fn estimate_gen_secs_from_slice(
         let &(_, ts) = generic_ts.iter().find(|(s, _)| *s == target)?;
         end = end.max(ts);
     }
-    let secs = (end - start).num_seconds();
-    (0..=3600).contains(&secs).then_some(secs as u32)
+    let ms = (end - start).num_milliseconds();
+    (0..=3_600_000).contains(&ms).then_some(((ms + 50) / 100) as u16)
 }
 
 struct SubagentMeta {

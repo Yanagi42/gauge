@@ -111,6 +111,7 @@ pub(crate) struct AppState {
     pub(crate) fired_alerts: HashSet<String>,
     pub(crate) last_tray_tip: String,
     pub(crate) self_test_mode: bool,
+    pub(crate) demo_mode: bool,
 
     pub(crate) cursor_arrow: HCURSOR,
     pub(crate) cursor_hand: HCURSOR,

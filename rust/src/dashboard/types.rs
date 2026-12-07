@@ -307,7 +307,8 @@ pub(in crate::dashboard) struct CallRowsCache {
     pub(in crate::dashboard) rows: Vec<CallRow>,
     pub(in crate::dashboard) sum: TokenCounts,
     pub(in crate::dashboard) speed_out: u64,
-    pub(in crate::dashboard) speed_secs: u64,
+    /// Accumulated generation duration in deciseconds (0.1 s units) across measurable calls.
+    pub(in crate::dashboard) speed_ds: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

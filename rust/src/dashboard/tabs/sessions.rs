@@ -18,8 +18,8 @@ use crate::launcher::{
 };
 use crate::pricing::{fmt_cost, fmt_cost_compact, fmt_usd_compact, fmt_usd_precise};
 use crate::stats::{
-    fmt_commas, fmt_compact, fmt_duration_short, fmt_gap, turn_tool_ids_from_pool, ScanSnapshot,
-    SessionInfo, SessionSort, StrId, TurnRecord,
+    fmt_commas, fmt_compact, fmt_duration_short, fmt_gap, fmt_gen_ds_short,
+    turn_tool_ids_from_pool, ScanSnapshot, SessionInfo, SessionSort, StrId, TurnRecord,
 };
 
 use super::super::filter::{slice_session, SessionFilter};
@@ -952,9 +952,20 @@ impl DashboardView {
                         format!("输出   : {}", fmt_commas(t.output_tokens())),
                         format!("缓存读 : {} ({:.1}%)", fmt_commas(t.cache_read_tokens()), t.cache_hit_rate()),
                     ];
-                    match (t.gen_secs(), t.output_tps()) {
-                        (Some(g), Some(v)) => tip.push(format!("总耗时 : {} ({:.0} tok/s)", fmt_duration_short(g as u64), v)),
-                        (Some(g), None) => tip.push(format!("总耗时 : {}", fmt_duration_short(g as u64))),
+                    match (t.gen_ds(), t.output_tps()) {
+                        (Some(ds), Some(v)) if t.is_stream_decode_tps() => tip.push(format!(
+                            "流式解码: {} ({:.0} tok/s · 扣首字)",
+                            fmt_gen_ds_short(ds),
+                            v
+                        )),
+                        (Some(ds), Some(v)) => tip.push(format!(
+                            "端到端  : {} ({:.0} tok/s · 含等待/思考)",
+                            fmt_gen_ds_short(ds),
+                            v
+                        )),
+                        (Some(ds), None) => {
+                            tip.push(format!("总耗时 : {}", fmt_gen_ds_short(ds)))
+                        }
                         (None, _) => {}
                     }
                     let tids = turn_tool_ids_from_pool(&tool_pool_arc, t);

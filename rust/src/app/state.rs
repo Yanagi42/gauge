@@ -77,6 +77,9 @@ impl AppState {
         self.fresh_only = p.fresh_only;
         self.date_scope = DateScope::from_u8(p.date_scope);
         self.pill_items = p.pill_items;
+        if self.demo_mode || self.self_test_mode {
+            return;
+        }
         save_user_prefs(&p);
         broadcast_prefs_sync(sender);
     }
@@ -751,6 +754,9 @@ impl AppState {
 
     pub(crate) fn on_files_debounce_timer(&mut self, hwnd: HWND) {
         self.files_debounce_armed = false;
+        if self.demo_mode {
+            return;
+        }
         let elapsed_ms = self.last_scan_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
         if elapsed_ms < 2_000 {
             let rem = (2_000 - elapsed_ms).max(100);
@@ -781,6 +787,13 @@ impl AppState {
     }
 
     pub(crate) fn refresh_tokens(&mut self, force: bool) {
+        if self.demo_mode {
+            if force {
+                self.redraw_pill();
+                self.invalidate_dashboard();
+            }
+            return;
+        }
         if self.files_debounce_armed {
             let owner = self.timer_owner_hwnd();
             if !owner.0.is_null() {
@@ -817,6 +830,10 @@ impl AppState {
     }
 
     pub(crate) fn handle_toggle_pin(&mut self, sender: HWND, cid: &str) {
+        if self.demo_mode {
+            self.notify_banner("演示模式不写入磁盘", false);
+            return;
+        }
         match self.scanner.toggle_session_pin(cid) {
             Ok(now_pinned) => {
                 self.refresh_tokens(true);
@@ -1069,6 +1086,13 @@ impl AppState {
     }
 
     pub(crate) fn save_pricing_from_editor(&mut self) {
+        if self.demo_mode {
+            if let Some(view) = &mut self.dash_view {
+                view.set_pricing_status("演示模式不写入 pricing.json", false);
+            }
+            self.invalidate_dashboard();
+            return;
+        }
         let vals = self.pricing_edits.read_values();
         let model = vals[0].trim().to_string();
         if model.is_empty() {
@@ -1168,6 +1192,13 @@ impl AppState {
     }
 
     pub(crate) fn reset_pricing_from_editor(&mut self) {
+        if self.demo_mode {
+            if let Some(view) = &mut self.dash_view {
+                view.set_pricing_status("演示模式不写入 pricing.json", false);
+            }
+            self.invalidate_dashboard();
+            return;
+        }
         let target = self
             .dash_view
             .as_ref()
@@ -1234,6 +1265,13 @@ impl AppState {
     }
 
     pub(crate) fn save_budget_from_editor(&mut self) {
+        if self.demo_mode {
+            if let Some(view) = &mut self.dash_view {
+                view.set_pricing_status("演示模式不写入 budget.json", false);
+            }
+            self.invalidate_dashboard();
+            return;
+        }
         let vals = self.pricing_edits.read_values();
         let parse_usd = |raw: &str| -> std::result::Result<f64, ()> {
             let t = raw.trim().trim_start_matches('$').trim();
@@ -1333,6 +1371,13 @@ impl AppState {
     }
 
     pub(crate) fn clear_budget_from_editor(&mut self) {
+        if self.demo_mode {
+            if let Some(view) = &mut self.dash_view {
+                view.set_pricing_status("演示模式不写入 budget.json", false);
+            }
+            self.invalidate_dashboard();
+            return;
+        }
         let cfg = quota::BudgetConfig::default();
         match self.scanner.save_budget(cfg) {
             Ok(()) => {

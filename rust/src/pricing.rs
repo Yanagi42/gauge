@@ -1,9 +1,11 @@
-//! API cost pricing catalog (USD per 1M tokens) with optional local `pricing.json` overrides.
+//! API cost pricing catalog (USD per 1M tokens) with optional local `pricing.json` overrides
+//! and offline LiteLLM `model_prices_and_context_window.json` import.
 //!
 //! Safety guarantee:
-//!   - Never touches `~/.gemini/antigravity-cli` (strictly read-only on all agy data).
-//!   - Reads optional `pricing.json` next to the executable (or `--pricing <path>`), hot-reloading
-//!     on `(mtime, size)` change.
+//!   - Strictly zero network requests: never downloads price tables online.
+//!   - Never touches `~/.gemini/antigravity-cli`, `~/.claude`, `~/.codex`, or `~/.grok`.
+//!   - Reads optional `pricing.json` and offline `model_prices_and_context_window.json` next to
+//!     the executable (or `--pricing` / `--litellm-pricing`), hot-reloading on `(mtime, size)`.
 //!   - Only writes to that local `pricing.json` when the user explicitly saves or resets a custom
 //!     model price inside the dashboard Pricing editor.
 
@@ -14,6 +16,45 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+/// Cost calculation strategy (`ccusage`-compatible semantics):
+///   - `Auto` (default): prefer native log `costUSD` / `cost_usd` when present; fall back to local catalog.
+///   - `Calculate`: always recalculate from local pricing catalog (ignoring native log cost fields).
+///   - `Display`: display only native log `costUSD` / `cost_usd`; turns without native cost are marked unpriced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CostCalcMode {
+    #[default]
+    Auto,
+    Calculate,
+    Display,
+}
+
+impl CostCalcMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "calculate" | "calc" => Some(Self::Calculate),
+            "display" | "native" => Some(Self::Display),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Calculate => "calculate",
+            Self::Display => "display",
+        }
+    }
+
+    pub fn label_cn(self) -> &'static str {
+        match self {
+            Self::Auto => "自动(原生优先)",
+            Self::Calculate => "本地重算",
+            Self::Display => "仅原生费用",
+        }
+    }
+}
 
 /// USD price per 1,000,000 tokens.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -108,6 +149,8 @@ impl CostBreakdown {
 pub enum PriceSource {
     CustomExact,
     CustomPrefix,
+    LiteLlmExact,
+    LiteLlmPrefix,
     Builtin,
     Unpriced,
 }
@@ -117,6 +160,8 @@ impl PriceSource {
         match self {
             PriceSource::CustomExact => "自定义(精确)",
             PriceSource::CustomPrefix => "自定义(前缀)",
+            PriceSource::LiteLlmExact => "LiteLLM(精确)",
+            PriceSource::LiteLlmPrefix => "LiteLLM(前缀)",
             PriceSource::Builtin => "内置默认",
             PriceSource::Unpriced => "未定价",
         }
@@ -124,6 +169,10 @@ impl PriceSource {
 
     pub fn is_custom(self) -> bool {
         matches!(self, PriceSource::CustomExact | PriceSource::CustomPrefix)
+    }
+
+    pub fn is_litellm(self) -> bool {
+        matches!(self, PriceSource::LiteLlmExact | PriceSource::LiteLlmPrefix)
     }
 }
 
@@ -623,6 +672,170 @@ const BUILTIN_SPECS: &[BuiltinSpec] = &[
         intro_rate: None,
         note: "",
     },
+    // --- DeepSeek family (most-specific prefixes first) ---
+    BuiltinSpec {
+        display: "deepseek-v4-pro",
+        prefixes: &["deepseek-v4-pro"],
+        base: ModelRate::new(0.66, 0.022, 0.66, 1.98),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "deepseek-flash",
+        prefixes: &["deepseek-flash"],
+        base: ModelRate::new(0.15, 0.003, 0.15, 0.60),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "deepseek-reasoner",
+        prefixes: &["deepseek-reasoner", "deepseek-r1"],
+        base: ModelRate::new(0.55, 0.14, 0.55, 2.19),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "deepseek-chat",
+        prefixes: &["deepseek-chat", "deepseek-v3"],
+        base: ModelRate::new(0.28, 0.028, 0.28, 0.42),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    // --- Alibaba Qwen family (most-specific prefixes first) ---
+    BuiltinSpec {
+        display: "qwen3-coder-flash",
+        prefixes: &["qwen3-coder-flash"],
+        base: ModelRate::new(0.30, 0.03, 0.30, 1.50),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "qwen3-coder",
+        prefixes: &["qwen3-coder"],
+        base: ModelRate::new(0.30, 0.03, 0.30, 1.20),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "qwen3-max",
+        prefixes: &["qwen3-8-max", "qwen3-max", "qwen-max"],
+        base: ModelRate::new(2.00, 0.25, 2.00, 6.00),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "qwen-plus",
+        prefixes: &["qwen3-8-flash", "qwen3-flash", "qwen-plus", "qwen-turbo", "qwen-flash"],
+        base: ModelRate::new(0.15, 0.016, 0.15, 0.47),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    // --- Zhipu / Z.AI GLM family (most-specific prefixes first) ---
+    BuiltinSpec {
+        display: "glm-5.3-flash",
+        prefixes: &["glm-5-3-flash"],
+        base: ModelRate::new(0.15, 0.03, 0.15, 0.50),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "glm-5.4",
+        prefixes: &["glm-5-4", "glm-5-3"],
+        base: ModelRate::new(1.40, 0.26, 1.40, 4.40),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "glm-4.7-flashx",
+        prefixes: &["glm-4-7-flashx", "glm-4-7-flash"],
+        base: ModelRate::new(0.07, 0.01, 0.07, 0.40),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "glm-4.5-air",
+        prefixes: &["glm-4-5-air", "glm-4-air"],
+        base: ModelRate::new(0.20, 0.03, 0.20, 1.10),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "glm-4.7",
+        prefixes: &["glm-4-7", "glm-4-6", "glm-4-5"],
+        base: ModelRate::new(0.60, 0.11, 0.60, 2.20),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    // --- Moonshot Kimi family (most-specific prefixes first) ---
+    BuiltinSpec {
+        display: "kimi-k3",
+        prefixes: &["kimi-k3"],
+        base: ModelRate::new(3.00, 0.30, 3.00, 15.00),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "kimi-k2.7-code",
+        prefixes: &["kimi-k2-7-code", "kimi-k2-5", "kimi-k2-code"],
+        base: ModelRate::new(0.95, 0.19, 0.95, 4.00),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "kimi-k2",
+        prefixes: &["kimi-k2"],
+        base: ModelRate::new(0.60, 0.15, 0.60, 2.50),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
 ];
 
 #[derive(Debug, Clone)]
@@ -658,6 +871,8 @@ struct FileSig {
 enum ResolvedRule {
     CustomExact(usize),
     CustomPrefix(usize),
+    LiteLlmExact(usize),
+    LiteLlmPrefix(usize),
     Builtin(usize),
     Unpriced,
 }
@@ -669,6 +884,9 @@ pub struct PricingCatalog {
     override_path: Option<PathBuf>,
     override_sig: Option<FileSig>,
     custom_rules: Vec<CustomRateRule>,
+    litellm_path: Option<PathBuf>,
+    litellm_sig: Option<FileSig>,
+    litellm_rules: Vec<CustomRateRule>,
     rate_cache: RefCell<HashMap<String, ResolvedRule>>,
 }
 
@@ -678,6 +896,9 @@ impl Clone for PricingCatalog {
             override_path: self.override_path.clone(),
             override_sig: self.override_sig,
             custom_rules: self.custom_rules.clone(),
+            litellm_path: self.litellm_path.clone(),
+            litellm_sig: self.litellm_sig,
+            litellm_rules: self.litellm_rules.clone(),
             rate_cache: RefCell::new(HashMap::new()),
         }
     }
@@ -685,7 +906,7 @@ impl Clone for PricingCatalog {
 
 impl Default for PricingCatalog {
     fn default() -> Self {
-        Self::new(Self::default_override_path())
+        Self::new(Self::default_override_path()).with_litellm_path(Self::default_litellm_path())
     }
 }
 
@@ -695,10 +916,28 @@ impl PricingCatalog {
             override_path,
             override_sig: None,
             custom_rules: Vec::new(),
+            litellm_path: None,
+            litellm_sig: None,
+            litellm_rules: Vec::new(),
             rate_cache: RefCell::new(HashMap::new()),
         };
         cat.refresh();
         cat
+    }
+
+    /// Attaches an optional offline LiteLLM `model_prices_and_context_window.json` file.
+    /// Priority order: custom `pricing.json` > offline LiteLLM > built-in defaults.
+    pub fn with_litellm_path(mut self, path: Option<PathBuf>) -> Self {
+        self.set_litellm_path(path);
+        self
+    }
+
+    pub fn set_litellm_path(&mut self, path: Option<PathBuf>) {
+        self.litellm_path = path;
+        self.litellm_sig = None;
+        self.litellm_rules.clear();
+        self.rate_cache.borrow_mut().clear();
+        self.refresh();
     }
 
     pub fn default_override_path() -> Option<PathBuf> {
@@ -710,37 +949,78 @@ impl PricingCatalog {
         None
     }
 
+    pub fn default_litellm_path() -> Option<PathBuf> {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                return Some(dir.join("model_prices_and_context_window.json"));
+            }
+        }
+        None
+    }
+
     pub fn override_path(&self) -> Option<&Path> {
         self.override_path.as_deref()
+    }
+
+    pub fn litellm_path(&self) -> Option<&Path> {
+        self.litellm_path.as_deref()
     }
 
     pub fn custom_rules_count(&self) -> usize {
         self.custom_rules.len()
     }
 
-    /// Re-checks `pricing.json` mtime/size and reloads strictly read-only if changed.
-    /// Returns `true` if effective pricing rules changed.
+    pub fn litellm_rules_count(&self) -> usize {
+        self.litellm_rules.len()
+    }
+
+    /// Re-checks `pricing.json` and offline `model_prices_and_context_window.json` mtime/size
+    /// and reloads strictly read-only if changed. Returns `true` if effective pricing rules changed.
     pub fn refresh(&mut self) -> bool {
-        let Some(path) = self.override_path.as_deref() else {
-            return false;
-        };
-        let sig = regular_file_sig(path);
-        if sig == self.override_sig {
-            return false;
-        }
-        self.override_sig = sig;
-        self.rate_cache.borrow_mut().clear();
-        match sig {
-            None => {
-                let had = !self.custom_rules.is_empty();
-                self.custom_rules.clear();
-                had
+        let mut changed = false;
+
+        if let Some(path) = self.override_path.clone() {
+            let sig = regular_file_sig(&path);
+            if sig != self.override_sig {
+                self.override_sig = sig;
+                match sig {
+                    None => {
+                        if !self.custom_rules.is_empty() {
+                            self.custom_rules.clear();
+                            changed = true;
+                        }
+                    }
+                    Some(_) => {
+                        self.custom_rules = load_custom_rules(&path);
+                        changed = true;
+                    }
+                }
             }
-            Some(_) => {
-                self.custom_rules = load_custom_rules(path);
-                true
+        }
+
+        if let Some(path) = self.litellm_path.clone() {
+            let sig = regular_file_sig(&path);
+            if sig != self.litellm_sig {
+                self.litellm_sig = sig;
+                match sig {
+                    None => {
+                        if !self.litellm_rules.is_empty() {
+                            self.litellm_rules.clear();
+                            changed = true;
+                        }
+                    }
+                    Some(_) => {
+                        self.litellm_rules = load_litellm_rules(&path);
+                        changed = true;
+                    }
+                }
             }
         }
+
+        if changed {
+            self.rate_cache.borrow_mut().clear();
+        }
+        changed
     }
 
     /// Saves or updates a custom model price rule in the local `pricing.json` file.
@@ -877,10 +1157,38 @@ impl PricingCatalog {
             return ResolvedRule::CustomPrefix(idx);
         }
 
-        // 3. Built-in public API catalog.
+        // 3. Offline LiteLLM catalog exact match, then longest-prefix match.
+        if let Some((idx, _)) = self
+            .litellm_rules
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.exact_key == exact)
+        {
+            return ResolvedRule::LiteLlmExact(idx);
+        }
+        let mut best_litellm: Option<(usize, usize)> = None;
+        for (idx, rule) in self.litellm_rules.iter().enumerate() {
+            if rule.has_effort_suffix {
+                continue;
+            }
+            if matches_model_prefix(norm, &rule.prefix) {
+                let take = match best_litellm {
+                    None => true,
+                    Some((_, prev_len)) => rule.prefix.len() > prev_len,
+                };
+                if take {
+                    best_litellm = Some((idx, rule.prefix.len()));
+                }
+            }
+        }
+        if let Some((idx, _)) = best_litellm {
+            return ResolvedRule::LiteLlmPrefix(idx);
+        }
+
+        // 4. Built-in public API catalog.
         for (idx, spec) in BUILTIN_SPECS.iter().enumerate() {
             for &p in spec.prefixes {
-                if matches_model_prefix(norm, p) {
+                if matches_model_prefix(&exact, p) || matches_model_prefix(norm, p) {
                     return ResolvedRule::Builtin(idx);
                 }
             }
@@ -911,6 +1219,22 @@ impl PricingCatalog {
                     rule.raw_key.clone(),
                 ))
             }
+            ResolvedRule::LiteLlmExact(idx) => {
+                let rule = &self.litellm_rules[idx];
+                Some((
+                    rule.resolve(total_input_tokens),
+                    PriceSource::LiteLlmExact,
+                    rule.raw_key.clone(),
+                ))
+            }
+            ResolvedRule::LiteLlmPrefix(idx) => {
+                let rule = &self.litellm_rules[idx];
+                Some((
+                    rule.resolve(total_input_tokens),
+                    PriceSource::LiteLlmPrefix,
+                    rule.raw_key.clone(),
+                ))
+            }
             ResolvedRule::Builtin(idx) => {
                 let spec = &BUILTIN_SPECS[idx];
                 Some((
@@ -927,6 +1251,9 @@ impl PricingCatalog {
         match self.resolve_target(model) {
             ResolvedRule::CustomExact(idx) | ResolvedRule::CustomPrefix(idx) => {
                 Some(self.custom_rules[idx].resolve(total_input_tokens))
+            }
+            ResolvedRule::LiteLlmExact(idx) | ResolvedRule::LiteLlmPrefix(idx) => {
+                Some(self.litellm_rules[idx].resolve(total_input_tokens))
             }
             ResolvedRule::Builtin(idx) => Some(BUILTIN_SPECS[idx].resolve(total_input_tokens, date)),
             ResolvedRule::Unpriced => None,
@@ -951,9 +1278,73 @@ impl PricingCatalog {
         }
     }
 
+    /// Builds a [`CostBreakdown`] whose `total_usd()` matches a native log-reported `native_usd`.
+    /// When a catalog rate exists for `model`, distributes `native_usd` proportionally across
+    /// input / cache_read / cache_write / output so breakdown charts remain meaningful while
+    /// preserving the exact native total.
+    #[allow(clippy::too_many_arguments)]
+    pub fn breakdown_from_native_usd(
+        &self,
+        model: &str,
+        input_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        cache_write_1h_tokens: u64,
+        output_tokens: u64,
+        date: Option<NaiveDate>,
+        native_usd: f64,
+    ) -> CostBreakdown {
+        if !native_usd.is_finite() || native_usd < 0.0 {
+            return CostBreakdown::unpriced();
+        }
+        if native_usd == 0.0 {
+            return CostBreakdown::default();
+        }
+        let ctx = input_tokens
+            .saturating_add(cache_read_tokens)
+            .saturating_add(cache_write_tokens);
+        if let Some(rate) = self.resolve_rate(model, ctx, date) {
+            let cw_1h = cache_write_1h_tokens.min(cache_write_tokens);
+            let cw_5m = cache_write_tokens.saturating_sub(cw_1h);
+            let mut calc = rate.calculate(input_tokens, cache_read_tokens, cw_5m, output_tokens);
+            if cw_1h > 0 {
+                calc.cache_write_usd += (cw_1h as f64 / 1_000_000.0) * (rate.input * 2.0);
+            }
+            let calc_tot = calc.total_usd();
+            if calc_tot > 1e-12 {
+                let scale = native_usd / calc_tot;
+                return CostBreakdown {
+                    input_usd: calc.input_usd * scale,
+                    cache_read_usd: calc.cache_read_usd * scale,
+                    cache_write_usd: calc.cache_write_usd * scale,
+                    output_usd: calc.output_usd * scale,
+                    cache_saved_usd: calc.cache_saved_usd * scale,
+                    unpriced_calls: 0,
+                };
+            }
+        }
+        if output_tokens == 0 && input_tokens > 0 {
+            CostBreakdown {
+                input_usd: native_usd,
+                ..Default::default()
+            }
+        } else {
+            CostBreakdown {
+                output_usd: native_usd,
+                ..Default::default()
+            }
+        }
+    }
+
     pub fn rate_label(&self, model: &str, date: Option<NaiveDate>) -> Option<String> {
         let (r, src, _) = self.resolve_detail(model, 0, date)?;
-        let tag = if src.is_custom() { " [自定义]" } else { "" };
+        let tag = if src.is_custom() {
+            " [自定义]"
+        } else if src.is_litellm() {
+            " [LiteLLM]"
+        } else {
+            ""
+        };
         if r.cache_write > 0.0 && (r.cache_write - r.input).abs() > 1e-6 {
             Some(format!(
                 "入{} · 缓读{} · 缓写{} · 出{}/M{}",
@@ -991,11 +1382,15 @@ impl PricingCatalog {
             }
             match self.resolve_detail(model, 0, Some(date)) {
                 Some((rate, src, matched)) => {
-                    let note = BUILTIN_SPECS
-                        .iter()
-                        .find(|s| s.display == matched)
-                        .map(|s| s.note)
-                        .unwrap_or("");
+                    let note = if src.is_litellm() {
+                        "LiteLLM 离线"
+                    } else {
+                        BUILTIN_SPECS
+                            .iter()
+                            .find(|s| s.display == matched)
+                            .map(|s| s.note)
+                            .unwrap_or("")
+                    };
                     rows.push(PricingTableRow {
                         model: model.clone(),
                         source: src,
@@ -1130,6 +1525,10 @@ fn strip_effort_suffix_slice(exact: &str) -> &str {
     for suffix in EFFORT_SUFFIXES {
         if let Some(stripped) = exact.strip_suffix(suffix) {
             if !stripped.is_empty() {
+                // Qwen's model tier names legitimately end in `-max` (e.g. `qwen-max`, `qwen3-max`).
+                if *suffix == "-max" && stripped.starts_with("qwen") {
+                    continue;
+                }
                 return stripped;
             }
         }
@@ -1167,7 +1566,12 @@ fn regular_file_sig(path: &Path) -> Option<FileSig> {
     })
 }
 
+const MAX_PRICING_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
 fn load_custom_rules(path: &Path) -> Vec<CustomRateRule> {
+    if regular_file_sig(path).is_none_or(|s| s.len == 0 || s.len > MAX_PRICING_FILE_BYTES) {
+        return Vec::new();
+    }
     let Ok(mut fh) = File::open(path) else {
         return Vec::new();
     };
@@ -1178,8 +1582,157 @@ fn load_custom_rules(path: &Path) -> Vec<CustomRateRule> {
     parse_custom_rules_json(&text)
 }
 
+fn load_litellm_rules(path: &Path) -> Vec<CustomRateRule> {
+    if regular_file_sig(path).is_none_or(|s| s.len == 0 || s.len > MAX_PRICING_FILE_BYTES) {
+        return Vec::new();
+    }
+    let Ok(mut fh) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut text = String::new();
+    if fh.read_to_string(&mut text).is_err() {
+        return Vec::new();
+    }
+    parse_litellm_rules_json(&text)
+}
+
+fn litellm_key_priority(raw_key: &str) -> u8 {
+    let low = raw_key.trim().to_ascii_lowercase();
+    if !low.contains('/') && !low.contains("anthropic.") {
+        return 0;
+    }
+    for direct in [
+        "anthropic/",
+        "openai/",
+        "gemini/",
+        "google/",
+        "xai/",
+        "deepseek/",
+        "dashscope/",
+        "qwen/",
+        "zai/",
+        "zhipu/",
+        "moonshot/",
+    ] {
+        if low.starts_with(direct) {
+            return 1;
+        }
+    }
+    2
+}
+
+fn parse_litellm_rate_entry(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<(ModelRate, Option<u64>, Option<ModelRate>)> {
+    if let Some(mode) = obj.get("mode").and_then(Value::as_str) {
+        let m = mode.trim().to_ascii_lowercase();
+        if !m.is_empty() && !matches!(m.as_str(), "chat" | "completion" | "responses") {
+            return None;
+        }
+    }
+    let in_per_tok = json_non_neg_f64(obj.get("input_cost_per_token"))?;
+    let out_per_tok = json_non_neg_f64(obj.get("output_cost_per_token"))?;
+    let cr_per_tok = json_non_neg_f64(obj.get("cache_read_input_token_cost")).unwrap_or(0.0);
+    let cw_per_tok =
+        json_non_neg_f64(obj.get("cache_creation_input_token_cost")).unwrap_or(in_per_tok);
+
+    const PER_M: f64 = 1_000_000.0;
+    let base = ModelRate::new(
+        in_per_tok * PER_M,
+        cr_per_tok * PER_M,
+        cw_per_tok * PER_M,
+        out_per_tok * PER_M,
+    );
+
+    let (long_threshold, long_rate) = if let (Some(li), Some(lo)) = (
+        json_non_neg_f64(obj.get("input_cost_per_token_above_200k_tokens")),
+        json_non_neg_f64(obj.get("output_cost_per_token_above_200k_tokens")),
+    ) {
+        let lcr = json_non_neg_f64(obj.get("cache_read_input_token_cost_above_200k_tokens"))
+            .unwrap_or(cr_per_tok);
+        let lcw = json_non_neg_f64(obj.get("cache_creation_input_token_cost_above_200k_tokens"))
+            .unwrap_or(li);
+        (
+            Some(200_000),
+            Some(ModelRate::new(li * PER_M, lcr * PER_M, lcw * PER_M, lo * PER_M)),
+        )
+    } else if let (Some(li), Some(lo)) = (
+        json_non_neg_f64(obj.get("input_cost_per_token_above_128k_tokens")),
+        json_non_neg_f64(obj.get("output_cost_per_token_above_128k_tokens")),
+    ) {
+        let lcr = json_non_neg_f64(obj.get("cache_read_input_token_cost_above_128k_tokens"))
+            .unwrap_or(cr_per_tok);
+        let lcw = json_non_neg_f64(obj.get("cache_creation_input_token_cost_above_128k_tokens"))
+            .unwrap_or(li);
+        (
+            Some(128_000),
+            Some(ModelRate::new(li * PER_M, lcr * PER_M, lcw * PER_M, lo * PER_M)),
+        )
+    } else {
+        (None, None)
+    };
+
+    Some((base, long_threshold, long_rate))
+}
+
+/// Parses an offline LiteLLM `model_prices_and_context_window.json` payload into normalized
+/// rate rules, skipping non-chat modes and preferring canonical direct provider keys over resellers.
+fn parse_litellm_rules_json(text: &str) -> Vec<CustomRateRule> {
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(trimmed) else {
+        return Vec::new();
+    };
+    let map = root
+        .get("models")
+        .and_then(Value::as_object)
+        .unwrap_or(&root);
+
+    let mut best_by_exact: HashMap<String, (u8, CustomRateRule)> = HashMap::new();
+    for (k, v) in map {
+        let raw_k = k.trim();
+        if raw_k.is_empty() || raw_k.eq_ignore_ascii_case("sample_spec") {
+            continue;
+        }
+        let Some(obj) = v.as_object() else { continue };
+        let Some((base, long_threshold, long_rate)) = parse_litellm_rate_entry(obj) else {
+            continue;
+        };
+        let exact_key = canonical_exact_key(raw_k);
+        let prefix = normalize_model_key(raw_k);
+        if prefix.is_empty() {
+            continue;
+        }
+        let has_effort_suffix = exact_key != prefix;
+        let prio = litellm_key_priority(raw_k);
+        let rule = CustomRateRule {
+            raw_key: raw_k.to_string(),
+            exact_key: exact_key.clone(),
+            prefix,
+            has_effort_suffix,
+            base,
+            long_threshold,
+            long_rate,
+        };
+        let replace = match best_by_exact.get(&exact_key) {
+            None => true,
+            Some((prev_prio, prev_rule)) => {
+                prio < *prev_prio
+                    || (prio == *prev_prio && raw_k.len() < prev_rule.raw_key.len())
+            }
+        };
+        if replace {
+            best_by_exact.insert(exact_key, (prio, rule));
+        }
+    }
+
+    let mut rules: Vec<CustomRateRule> = best_by_exact.into_values().map(|(_, r)| r).collect();
+    rules.sort_by(|a, b| a.exact_key.cmp(&b.exact_key));
+    rules
+}
+
 fn parse_custom_rules_json(text: &str) -> Vec<CustomRateRule> {
-    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(text) else {
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(trimmed) else {
         return Vec::new();
     };
     let map = root
@@ -1189,21 +1742,31 @@ fn parse_custom_rules_json(text: &str) -> Vec<CustomRateRule> {
 
     let mut rules = Vec::new();
     for (k, v) in map {
+        let raw_k = k.trim();
+        if raw_k.is_empty() || raw_k.eq_ignore_ascii_case("sample_spec") {
+            continue;
+        }
         let Some(obj) = v.as_object() else { continue };
-        let Some(base) = parse_rate_obj(obj) else { continue };
-        let exact_key = canonical_exact_key(k);
-        let prefix = normalize_model_key(k);
+        let (base, long_threshold, long_rate) = if let Some(b) = parse_rate_obj(obj) {
+            let lt = obj.get("long_context_threshold").and_then(Value::as_u64);
+            let lr = obj
+                .get("long_context")
+                .and_then(Value::as_object)
+                .and_then(parse_rate_obj);
+            (b, lt, lr)
+        } else if let Some(litellm) = parse_litellm_rate_entry(obj) {
+            litellm
+        } else {
+            continue;
+        };
+        let exact_key = canonical_exact_key(raw_k);
+        let prefix = normalize_model_key(raw_k);
         if prefix.is_empty() {
             continue;
         }
         let has_effort_suffix = exact_key != prefix;
-        let long_threshold = obj.get("long_context_threshold").and_then(Value::as_u64);
-        let long_rate = obj
-            .get("long_context")
-            .and_then(Value::as_object)
-            .and_then(parse_rate_obj);
         rules.push(CustomRateRule {
-            raw_key: k.trim().to_string(),
+            raw_key: raw_k.to_string(),
             exact_key,
             prefix,
             has_effort_suffix,
@@ -1464,6 +2027,9 @@ mod tests {
             override_path: None,
             override_sig: None,
             custom_rules: rules,
+            litellm_path: None,
+            litellm_sig: None,
+            litellm_rules: Vec::new(),
             rate_cache: RefCell::new(HashMap::new()),
         };
         let r1 = cat.resolve_rate("gemini-4-neon-xhigh", 10_000, None).unwrap();
@@ -1611,5 +2177,132 @@ mod tests {
             .unwrap();
         assert_eq!(m_bare_anth, "claude-3-5-haiku");
         assert_eq!(r_bare_anth, ModelRate::new(0.80, 0.08, 1.00, 4.00));
+    }
+
+    #[test]
+    fn test_domestic_models_litellm_offline_import_and_priority() {
+        let cat = PricingCatalog::new(None);
+        let domestic_cases: &[(&str, &str, ModelRate)] = &[
+            ("deepseek-v4-pro", "deepseek-v4-pro", ModelRate::new(0.66, 0.022, 0.66, 1.98)),
+            ("deepseek-flash", "deepseek-flash", ModelRate::new(0.15, 0.003, 0.15, 0.60)),
+            ("deepseek-reasoner", "deepseek-reasoner", ModelRate::new(0.55, 0.14, 0.55, 2.19)),
+            ("deepseek-r1-0528", "deepseek-reasoner", ModelRate::new(0.55, 0.14, 0.55, 2.19)),
+            ("deepseek-chat", "deepseek-chat", ModelRate::new(0.28, 0.028, 0.28, 0.42)),
+            ("deepseek-v3.2", "deepseek-chat", ModelRate::new(0.28, 0.028, 0.28, 0.42)),
+            ("qwen3-coder-flash", "qwen3-coder-flash", ModelRate::new(0.30, 0.03, 0.30, 1.50)),
+            ("qwen3-coder-plus", "qwen3-coder", ModelRate::new(0.30, 0.03, 0.30, 1.20)),
+            ("qwen3-max", "qwen3-max", ModelRate::new(2.00, 0.25, 2.00, 6.00)),
+            ("qwen-max", "qwen3-max", ModelRate::new(2.00, 0.25, 2.00, 6.00)),
+            ("qwen-plus", "qwen-plus", ModelRate::new(0.15, 0.016, 0.15, 0.47)),
+            ("glm-5.3-flash", "glm-5.3-flash", ModelRate::new(0.15, 0.03, 0.15, 0.50)),
+            ("glm-5.4", "glm-5.4", ModelRate::new(1.40, 0.26, 1.40, 4.40)),
+            ("glm-4.7-flashx", "glm-4.7-flashx", ModelRate::new(0.07, 0.01, 0.07, 0.40)),
+            ("glm-4.5-air", "glm-4.5-air", ModelRate::new(0.20, 0.03, 0.20, 1.10)),
+            ("glm-4.7", "glm-4.7", ModelRate::new(0.60, 0.11, 0.60, 2.20)),
+            ("kimi-k3", "kimi-k3", ModelRate::new(3.00, 0.30, 3.00, 15.00)),
+            ("kimi-k2.7-code", "kimi-k2.7-code", ModelRate::new(0.95, 0.19, 0.95, 4.00)),
+            ("kimi-k2-0905-preview", "kimi-k2", ModelRate::new(0.60, 0.15, 0.60, 2.50)),
+        ];
+        for &(model, expected_rule, expected_rate) in domestic_cases {
+            let (rate, src, matched) = cat
+                .resolve_detail(model, 50_000, None)
+                .unwrap_or_else(|| panic!("expected builtin rate for {model}"));
+            assert_eq!(src, PriceSource::Builtin, "source for {model}");
+            assert_eq!(matched, expected_rule, "rule for {model}");
+            assert_eq!(rate, expected_rate, "rate for {model}");
+        }
+
+        // Offline LiteLLM JSON import: skips sample_spec & embedding, prefers canonical over reseller,
+        // overrides builtin, while custom pricing.json overrides LiteLLM.
+        let base = std::env::temp_dir().join(format!(
+            "gauge_litellm_pricing_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let litellm_file = base.join("model_prices_and_context_window.json");
+        let custom_file = base.join("pricing.json");
+
+        fs::write(
+            &litellm_file,
+            r#"{
+                "sample_spec": { "input_cost_per_token": 0.0001, "output_cost_per_token": 0.0002, "mode": "chat" },
+                "text-embedding-3-large": { "input_cost_per_token": 1.3e-7, "output_cost_per_token": 0.0, "mode": "embedding" },
+                "openrouter/deepseek/deepseek-chat": { "input_cost_per_token": 9.0e-7, "output_cost_per_token": 9.0e-6, "mode": "chat" },
+                "deepseek-chat": {
+                    "input_cost_per_token": 2.7e-7,
+                    "output_cost_per_token": 1.1e-6,
+                    "cache_read_input_token_cost": 7.0e-8,
+                    "mode": "chat"
+                },
+                "litellm-brand-new": {
+                    "input_cost_per_token": 1.0e-6,
+                    "output_cost_per_token": 4.0e-6,
+                    "cache_read_input_token_cost": 1.0e-7,
+                    "input_cost_per_token_above_200k_tokens": 2.0e-6,
+                    "output_cost_per_token_above_200k_tokens": 8.0e-6,
+                    "mode": "chat"
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            &custom_file,
+            r#"{ "models": { "deepseek-chat": { "input": 0.25, "cache_read": 0.02, "output": 0.40 } } }"#,
+        )
+        .unwrap();
+
+        let cat_ll = PricingCatalog::new(Some(custom_file.clone()))
+            .with_litellm_path(Some(litellm_file.clone()));
+        assert_eq!(cat_ll.litellm_rules_count(), 2);
+
+        // Embedding and sample_spec skipped
+        assert!(cat_ll.resolve_rate("text-embedding-3-large", 1_000, None).is_none());
+        assert!(cat_ll.resolve_rate("sample_spec", 1_000, None).is_none());
+
+        // Custom pricing.json beats LiteLLM
+        let (r_ds, s_ds, _) = cat_ll.resolve_detail("deepseek-chat", 10_000, None).unwrap();
+        assert_eq!(s_ds, PriceSource::CustomExact);
+        assert!((r_ds.input - 0.25).abs() < 1e-6);
+
+        // LiteLLM beats Builtin when not in custom pricing.json
+        let cat_ll_only = PricingCatalog::new(None).with_litellm_path(Some(litellm_file));
+        let (r_ds_ll, s_ds_ll, _) = cat_ll_only.resolve_detail("deepseek-chat", 10_000, None).unwrap();
+        assert_eq!(s_ds_ll, PriceSource::LiteLlmExact);
+        assert!((r_ds_ll.input - 0.27).abs() < 1e-6); // canonical beats openrouter 0.90!
+
+        // LiteLLM long-context tier (>200k) works
+        let (r_new_short, s_new, _) = cat_ll_only
+            .resolve_detail("litellm-brand-new", 50_000, None)
+            .unwrap();
+        let r_new_long = cat_ll_only
+            .resolve_rate("litellm-brand-new", 250_000, None)
+            .unwrap();
+        assert_eq!(s_new, PriceSource::LiteLlmExact);
+        assert!((r_new_short.input - 1.0).abs() < 1e-6);
+        assert!((r_new_long.input - 2.0).abs() < 1e-6);
+
+        // Native cost breakdown preserves exact total_usd while splitting proportionally
+        let native = cat_ll_only.breakdown_from_native_usd(
+            "claude-opus-4-6",
+            100_000,
+            200_000,
+            0,
+            0,
+            20_000,
+            None,
+            0.42,
+        );
+        assert!((native.total_usd() - 0.42).abs() < 1e-9);
+        assert_eq!(native.unpriced_calls, 0);
+        assert!(native.input_usd > 0.0 && native.output_usd > 0.0);
+
+        // CostCalcMode parsing
+        assert_eq!(CostCalcMode::parse("auto"), Some(CostCalcMode::Auto));
+        assert_eq!(CostCalcMode::parse("calculate"), Some(CostCalcMode::Calculate));
+        assert_eq!(CostCalcMode::parse("display"), Some(CostCalcMode::Display));
+        assert_eq!(CostCalcMode::parse("unknown"), None);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

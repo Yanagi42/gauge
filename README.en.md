@@ -10,7 +10,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/Yanagi42/gauge/releases/download/v1.1.0/gauge-v1.1.0-windows-x64.zip"><img src="https://img.shields.io/badge/⬇_Download_Windows_Portable_ZIP-v1.1.0_(1.6_MB)-D96B2C?style=for-the-badge" alt="Download Windows Portable ZIP v1.1.0" /></a>
+  <a href="https://github.com/Yanagi42/gauge/releases/latest"><img src="https://img.shields.io/badge/⬇_Download_Latest_Windows_Portable_ZIP-Latest_Release-D96B2C?style=for-the-badge" alt="Download Latest Windows Portable ZIP" /></a>
 </p>
 
 <p>
@@ -45,16 +45,19 @@
 
 <br />
 
+> [!NOTE]
+> **UI Language**: The Windows desktop GUI (capsule, tray menu, and dashboard panels) is currently in **Simplified Chinese (`简体中文`)**. All CLI flags, JSON/CSV field names, and `gauge-cli` reports are in English.
+
 ## Download & Install
 
 ### Option 1: Portable ZIP (recommended, zero terminal needed)
 
-1. **Download this single file** 👉 **[`gauge-v1.1.0-windows-x64.zip` (~1.6 MB)](https://github.com/Yanagi42/gauge/releases/download/v1.1.0/gauge-v1.1.0-windows-x64.zip)**
-2. Extract to any folder and double-click **`gauge.exe`** (uses built-in Windows DLLs only; no runtime install required).
+1. **Download this single file** 👉 Open **[GitHub Releases (Latest)](https://github.com/Yanagi42/gauge/releases/latest)** and download **`gauge-vX.Y.Z-windows-x64.zip`** (~1.6 MB).
+2. Extract to any folder and double-click **`gauge.exe`** (uses built-in Windows DLLs only; no runtime install required). Want to preview on a fresh machine with no agent logs yet? Run `gauge.exe --demo` for a strictly zero-disk showcase.
 3. If Windows SmartScreen warns on first launch, click **More info → Run anyway** (unsigned open-source build).
 
 > [!NOTE]
-> On the [Releases page](https://github.com/Yanagi42/gauge/releases/latest), `Source code` archives and standalone `.exe` files are optional—regular users only need `gauge-v1.1.0-windows-x64.zip`.
+> On the [Releases page](https://github.com/Yanagi42/gauge/releases/latest), `Source code` archives and standalone `.exe` files are optional—regular users only need the portable `gauge-vX.Y.Z-windows-x64.zip` archive.
 
 ### Option 2: One-line PowerShell install / upgrade (Start Menu shortcut + PATH, no admin)
 
@@ -84,19 +87,24 @@ gauge.exe --dock top-center --top-auto-hide  # Top-center island, collapses to a
 gauge.exe --tray-hover                       # Show capsule only when hovering the tray icon
 gauge.exe --agents claude,codex,grok         # Filter specific agents (or --agy-only)
 gauge.exe --mini --light --cost --redact     # Compact, Warm Paper, USD view, redacted
+gauge.exe --demo                             # Zero-disk demo mode (synthetic multi-agent showcase)
 
-# Antigravity CLI official /statusline bridge (or use 1-click setup inside the dashboard via `B`)
-agy-statusline.exe --install                 # Backs up settings.json; guards third-party configs
+# Zero-credential /statusline bridge for Antigravity CLI & Claude Code
+agy-statusline.exe --install                 # Connect Antigravity CLI (backs up settings.json; guards third-party configs)
+agy-statusline.exe --provider claude --install  # Connect Claude Code native rate_limits statusLine bridge
+agy-statusline.exe --provider claude --print-config  # Print ~/.claude/settings.json snippet for manual merge
 agy-statusline.exe --status                  # Inspect bridge status & active style (pill/bar/compact)
 
-# Native Rust CLI (strictly read-only; tables, JSON/CSV exports & budget exit codes)
+# Native Rust CLI (strictly read-only; tables, JSON/CSV exports, cost modes & budget exit codes)
 gauge-cli --today --human
 gauge-cli --compact
+gauge-cli --cost-mode auto --today           # Cost modes: auto (native costUSD first) | calculate | display
+gauge-cli --litellm-pricing model_prices_and_context_window.json --view pricing
 gauge-cli --view sources --days 7 --human
 gauge-cli --budget-daily 30 --budget-weekly 150 --check-budget  # exit: 0 ok / 10 warn / 20 crit
 ```
 
-**Build from source** (Rust GNU toolchain + MinGW `windres`):
+**Build from source** (supports both Rust GNU + `windres` and Rust MSVC + Windows SDK `rc.exe`):
 
 ```powershell
 cd rust
@@ -115,7 +123,8 @@ copy target\release\agy-statusline.exe ..\agy-statusline.exe
 - **Four coding agents aggregated in one place + one-key terminal resume**: Auto-discovers **Antigravity (CLI / App / IDE)**, **Claude Code**, **OpenAI Codex CLI**, and **Grok Build** (plus read-only Gemini CLI compatibility). Groups subagent trees automatically and resumes any CLI session via `Enter` (`agy --conversation`, `claude --resume`, `codex resume`, `grok --resume`), with automatic Windows Terminal profile discovery.
 - **Strict read-only plain-text access**: Opens only whitelisted JSONL/text logs and verifies canonical handle paths via `GetFinalPathNameByHandleW` against symlink escape. Never opens live SQLite databases (avoiding Windows lock contention on active agent sessions), reads credentials, makes network calls, or injects into host `app.asar` / CDP ports. `gauge-cli.exe` also enforces strictly read-only archive access so it runs safely alongside desktop `gauge.exe`.
 - **Side-channel-safe redaction (`P`)**: Press `P` before sharing screenshots or exports to replace titles, projects, session IDs, and username-bearing paths with stable aliases across the UI, live search box (matching only redacted text), clipboard, and CSV/JSON exports.
-- **Dual Token / USD cost view (`D`) + 1-click official `/statusline` bridge**: Splits uncached input, cache reads, and output into estimated API spend and cache savings, with live pricing overrides and daily/weekly budget alerts. Connect Antigravity CLI's official `/statusline` directly inside the UI (backs up `settings.json`, never overwrites third-party configs) for a compact single-line 3-column terminal bar with live TPS, cache-hit %, context, cross-session quota sync, and daily spend—complete with an in-panel WYSIWYG preview, metric toggles, and 3 distinct styles (`Pill` / `Bar` / `Compact`).
+- **Dual Token / USD cost view (`D`) + zero-credential `/statusline` bridge (Antigravity & Claude Code)**: Reads native log `costUSD` fields with `ccusage`-compatible `--cost-mode` (`auto` / `calculate` / `display`), ships built-in rates for major global & Chinese models (DeepSeek, Qwen, GLM, Kimi), and supports offline import of standard LiteLLM `model_prices_and_context_window.json` merged with `pricing.json`. The same zero-credential, zero-network stdin bridge syncs official rolling quotas (`5h` / `7d` remaining % and reset countdowns) from both Antigravity CLI and Claude Code (`--provider claude`), with backup and third-party config protection.
+- **Honest TPS accounting (zero fabricated TTFT)**: Uses unified 0.1 s precision and thresholds, clearly distinguishing Antigravity end-to-end throughput (prefill + thinking included) from Claude Code multi-chunk streaming decode speed (TTFT deducted).
 - **Flexible top-bar / edge docking, tray-hover & monthly sharded local archive**: Right-click *Dock position* to snap to Top Center (island style), Top Right (clears window buttons), Top Left, Bottom Right, or Bottom Left, or drag near any edge for magnetic snapping. Turn on **Top-edge auto-hide** to collapse into a slim 4 px hover strip, or use `--tray-hover` to pop out from the taskbar tray. Tracks live CPU/RAM and keeps compact turn summaries in monthly shards (`archive/YYYY-MM.json`, dirty-month-only writes with zero idle disk I/O; legacy monolithic `archive.json` migrates automatically with verification and backup to `archive.json.bak`) so wiped upstream folders remain searchable without double-counting.
 
 ## Preview
@@ -236,7 +245,8 @@ All state and user configs stay next to `gauge.exe` (never written into `~/.gemi
 
 - `archive/YYYY-MM.json` — lightweight monthly sharded historical turn archive (dirty-month-only writes, zero idle disk writes; auto-migrates legacy `archive.json` to `archive.json.bak`; disable with `--no-archive`).
 - `budget.json` — daily/weekly USD caps and warn/critical alert percentages (editable in-app under `B`).
-- `statusline_state.json` — PII-stripped Antigravity quota snapshot written atomically by `agy-statusline.exe` with cross-session anti-rollback merging.
+- `statusline_state.json` / `claude_statusline_state.json` — PII-stripped official quota snapshots written atomically by `agy-statusline.exe` for Antigravity CLI and Claude Code with cross-session anti-rollback merging.
+- `model_prices_and_context_window.json` *(optional)* — drop in an offline LiteLLM pricing table for automatic merging (`pricing.json` > offline LiteLLM > built-in defaults; strictly zero network calls).
 - `statusline_config.json` — terminal statusline style (`pill` / `bar` / `compact`) and metric toggles (`show_tps`, `show_cache_hit`, `show_today`), synced directly from the UI without touching `~/.gemini`.
 - `session_meta.json` — pinned session flags.
 - `pricing.json` — hot-reloaded USD / 1M token overrides (exact model name takes precedence over prefix match):

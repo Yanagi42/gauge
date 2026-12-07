@@ -39,10 +39,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, LoadCursorW,
-    RegisterClassExW, SendMessageW, SetForegroundWindow, ShowWindow, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, IDC_ARROW, IDC_HAND, MSG, SW_SHOW, SW_SHOWNOACTIVATE, WM_KEYDOWN, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_OVERLAPPEDWINDOW, WS_POPUP,
+    MessageBoxW, RegisterClassExW, SendMessageW, SetForegroundWindow, ShowWindow, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, IDC_ARROW, IDC_HAND, MB_ICONERROR, MB_OK, MB_TOPMOST, MSG, SW_SHOW,
+    SW_SHOWNOACTIVATE, WM_KEYDOWN, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 use app::controls::{EditTarget, PricingEditControls};
@@ -67,11 +67,119 @@ use stats::{DateScope, IncrementalScanner};
 use telemetry::{
     apply_win11_frame, compact_heap_and_trim_working_set, enable_dpi_awareness,
     load_user_prefs_with_first_run, read_self_private_mb, read_self_working_set_mb,
-    register_session_notifications, register_taskbar_created_msg, save_user_prefs,
-    unregister_session_notifications, window_dpi_scale, ConsoleDisplayPowerGuard, DirWatcher,
-    DockAnchor, FullscreenProbe, SystemTelemetry, TrayIcon, UserPrefs, PILL_ITEM_CPU,
+    register_session_notifications, register_taskbar_created_msg, save_user_prefs, to_wide_null,
+    unregister_session_notifications, wide_pcwstr, window_dpi_scale, ConsoleDisplayPowerGuard,
+    DirWatcher, DockAnchor, FullscreenProbe, SystemTelemetry, TrayIcon, UserPrefs, PILL_ITEM_CPU,
     PILL_ITEM_RAM, PILL_ITEM_TOTAL,
 };
+
+const CRASH_LOG_MAX_BYTES: u64 = 256 * 1024;
+
+fn crash_log_path() -> Option<PathBuf> {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(local).join("Gauge").join("crash.log"));
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("crash.log")))
+}
+
+fn append_crash_log_to(path: &std::path::Path, entry: &str) -> std::result::Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err("refusing to write crash log through symlink".to_string());
+        }
+        if meta.len() >= CRASH_LOG_MAX_BYTES {
+            let rotated = path.with_extension("log.1");
+            if std::fs::symlink_metadata(&rotated)
+                .map(|m| !m.file_type().is_symlink())
+                .unwrap_or(true)
+            {
+                let _ = std::fs::remove_file(&rotated);
+                let _ = std::fs::rename(path, &rotated);
+            }
+        }
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("open crash.log: {e}"))?;
+    f.write_all(entry.as_bytes())
+        .map_err(|e| format!("write crash.log: {e}"))?;
+    let _ = f.flush();
+    Ok(())
+}
+
+fn format_panic_payload(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    };
+    let loc = info
+        .location()
+        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+        .unwrap_or_else(|| "unknown".to_string());
+    let thread = std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .to_string();
+    format!(
+        "[{}] gauge v{} panic (thread={}) at {}: {}\n",
+        Utc::now().to_rfc3339(),
+        env!("CARGO_PKG_VERSION"),
+        thread,
+        loc,
+        payload
+    )
+}
+
+fn install_panic_hook(show_dialog: bool) {
+    std::panic::set_hook(Box::new(move |info| {
+        let entry = format_panic_payload(info);
+        let _ = writeln!(std::io::stderr(), "{entry}");
+        let log_path = crash_log_path();
+        if let Some(ref p) = log_path {
+            let _ = append_crash_log_to(p, &entry);
+        }
+        if show_dialog {
+            let title_w = to_wide_null("Gauge 遇到意外错误");
+            let path_note = log_path
+                .as_ref()
+                .map(|p| format!("\n\n崩溃日志已记录至：\n{}", p.display()))
+                .unwrap_or_default();
+            let body = format!(
+                "Gauge v{} 发生未预期错误并即将退出。{}{}",
+                env!("CARGO_PKG_VERSION"),
+                path_note,
+                "\n\n请携带该日志反馈问题。"
+            );
+            let body_w = to_wide_null(&body);
+            // SAFETY:
+            // Operation: `MessageBoxW` with NULL owner HWND and two NUL-terminated UTF-16 buffers.
+            // Contract (Win32 `MessageBoxW`): `lpText` and `lpCaption` must be valid NUL-terminated
+            // UTF-16 strings for the duration of the synchronous modal dialog call.
+            // Premises: `body_w` and `title_w` are `Vec<u16>` produced by `to_wide_null` (guaranteed
+            // trailing 0) and live across the entire call; `HWND::default()` (NULL) is valid.
+            // Still holds: neither buffer is mutated or dropped before `MessageBoxW` returns.
+            // Postcondition: presents crash alert to the user before process abort.
+            unsafe {
+                let _ = MessageBoxW(
+                    HWND::default(),
+                    wide_pcwstr(&body_w),
+                    wide_pcwstr(&title_w),
+                    MB_OK | MB_ICONERROR | MB_TOPMOST,
+                );
+            }
+        }
+    }));
+}
 
 fn run_app(opts: CliOpts) -> Result<()> {
     if let Some(cli_args) = opts.cli_report_args {
@@ -107,7 +215,7 @@ fn run_app(opts: CliOpts) -> Result<()> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
-    let (mut prefs, is_first_run) = if self_test_any {
+    let (mut prefs, is_first_run) = if self_test_any || opts.demo_mode {
         (UserPrefs::default(), false)
     } else {
         load_user_prefs_with_first_run()
@@ -151,7 +259,7 @@ fn run_app(opts: CliOpts) -> Result<()> {
     }
 
     let auto_open_first_run =
-        is_first_run && !opts.allow_multiple && !self_test_any && !opts.dashboard_only;
+        is_first_run && !opts.allow_multiple && !self_test_any && !opts.demo_mode && !opts.dashboard_only;
     if auto_open_first_run {
         save_user_prefs(&prefs);
     }
@@ -160,8 +268,14 @@ fn run_app(opts: CliOpts) -> Result<()> {
         .pricing_path
         .clone()
         .or_else(pricing::PricingCatalog::default_override_path);
-    let archive_enabled = !opts.no_archive && !self_test_any && !opts.explicit_data_dir;
-    let session_meta_path = if self_test_any {
+    let litellm_pricing = opts
+        .litellm_pricing_path
+        .clone()
+        .or_else(pricing::PricingCatalog::default_litellm_path);
+    let cost_calc_mode = opts.cost_calc_mode;
+    let archive_enabled =
+        !opts.no_archive && !self_test_any && !opts.demo_mode && !opts.explicit_data_dir;
+    let session_meta_path = if self_test_any || opts.demo_mode {
         None
     } else {
         session_meta::SessionMetaStore::default_path()
@@ -170,9 +284,10 @@ fn run_app(opts: CliOpts) -> Result<()> {
     // In `--dashboard-only`, overlap full-turn transcript scanning on a worker thread with
     // Direct2D/DirectWrite initialization + DashFonts prewarm + Win32 window creation on the UI thread!
     // In pill mode, NEVER touch D2D/DirectWrite at all and scan in summary-only mode (drops turn vecs).
-    let scan_thread = if opts.dashboard_only {
+    let scan_thread = if opts.dashboard_only && !opts.demo_mode {
         let data_dirs = opts.data_dirs.clone();
         let pricing_ov = pricing_override.clone();
+        let litellm_ov = litellm_pricing.clone();
         let disc_filter = opts.discovery_filter.clone();
         let meta_path = session_meta_path.clone();
         Some(std::thread::spawn(move || {
@@ -184,6 +299,9 @@ fn run_app(opts: CliOpts) -> Result<()> {
                 archive::UsageArchive::default_path(),
                 archive_enabled,
             )
+            .with_litellm_pricing_path(litellm_ov)
+            .with_cost_calc_mode(cost_calc_mode)
+            .with_claude_statusline_path(quota::ClaudeCodeQuotaProvider::default_path())
             .with_archive_filter(disc_filter)
             .with_session_meta(meta_path);
             let snap = sc.scan();
@@ -306,7 +424,9 @@ fn run_app(opts: CliOpts) -> Result<()> {
             RegisterClassExW(&pill_cls);
         }
 
-        let (scanner, snapshot) = if let Some(handle) = scan_thread {
+        let (scanner, snapshot) = if opts.demo_mode {
+            (IncrementalScanner::new_demo(), stats::build_demo_snapshot())
+        } else if let Some(handle) = scan_thread {
             handle.join().unwrap_or_else(|_| {
                 let mut sc = IncrementalScanner::new_multi(
                     opts.data_dirs.clone(),
@@ -316,6 +436,9 @@ fn run_app(opts: CliOpts) -> Result<()> {
                     archive::UsageArchive::default_path(),
                     archive_enabled,
                 )
+                .with_litellm_pricing_path(litellm_pricing.clone())
+                .with_cost_calc_mode(cost_calc_mode)
+                .with_claude_statusline_path(quota::ClaudeCodeQuotaProvider::default_path())
                 .with_archive_filter(opts.discovery_filter.clone())
                 .with_session_meta(session_meta_path);
                 let snap = sc.scan();
@@ -330,6 +453,9 @@ fn run_app(opts: CliOpts) -> Result<()> {
                 archive::UsageArchive::default_path(),
                 archive_enabled,
             )
+            .with_litellm_pricing_path(litellm_pricing)
+            .with_cost_calc_mode(cost_calc_mode)
+            .with_claude_statusline_path(quota::ClaudeCodeQuotaProvider::default_path())
             .with_archive_filter(opts.discovery_filter.clone())
             .with_session_meta(session_meta_path);
             // Resident pill process never renders per-turn/call detail: drop raw turn vectors!
@@ -474,6 +600,7 @@ fn run_app(opts: CliOpts) -> Result<()> {
             fired_alerts: HashSet::new(),
             last_tray_tip: init_tip,
             self_test_mode: self_test_any,
+            demo_mode: opts.demo_mode,
             cursor_arrow: arrow,
             cursor_hand: hand,
             cached_today_date: today_date,
@@ -596,7 +723,9 @@ fn run_app(opts: CliOpts) -> Result<()> {
             let idle_mb = read_self_private_mb();
             let t_cached = Instant::now();
             with_app(|app| {
-                let _ = app.scanner.scan_if_changed(&mut app.snapshot);
+                if !app.demo_mode {
+                    let _ = app.scanner.scan_if_changed(&mut app.snapshot);
+                }
             });
             let cached_ms = t_cached.elapsed().as_secs_f64() * 1000.0;
 
@@ -663,23 +792,25 @@ fn run_app(opts: CliOpts) -> Result<()> {
                 }
                 app.power_guard = ConsoleDisplayPowerGuard::register(owner_hwnd);
 
-                let exe_dir = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
-                let watched: Vec<(PathBuf, bool)> = app
-                    .scanner
-                    .watched_dirs()
-                    .into_iter()
-                    .map(|dir| {
-                        // Watch companion/config dirs non-recursively so unrelated sibling repos/builds never wake Gauge;
-                        // watch whitelisted agent log trees recursively.
-                        let is_exe_dir = exe_dir.as_ref().is_some_and(|e| e == &dir);
-                        let is_agent_tree = app.snapshot.data_dirs.iter().any(|(_, d)| dir.starts_with(d));
-                        let subtree = is_agent_tree && !is_exe_dir;
-                        (dir, subtree)
-                    })
-                    .collect();
-                app.dir_watcher = DirWatcher::start(watched, owner_hwnd, WM_APP_FILES_CHANGED);
+                if !app.demo_mode {
+                    let exe_dir = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+                    let watched: Vec<(PathBuf, bool)> = app
+                        .scanner
+                        .watched_dirs()
+                        .into_iter()
+                        .map(|dir| {
+                            // Watch companion/config dirs non-recursively so unrelated sibling repos/builds never wake Gauge;
+                            // watch whitelisted agent log trees recursively.
+                            let is_exe_dir = exe_dir.as_ref().is_some_and(|e| e == &dir);
+                            let is_agent_tree = app.snapshot.data_dirs.iter().any(|(_, d)| dir.starts_with(d));
+                            let subtree = is_agent_tree && !is_exe_dir;
+                            (dir, subtree)
+                        })
+                        .collect();
+                    app.dir_watcher = DirWatcher::start(watched, owner_hwnd, WM_APP_FILES_CHANGED);
+                }
             }
             app.sync_timers();
         });
@@ -811,6 +942,12 @@ fn run_app(opts: CliOpts) -> Result<()> {
 
 fn main() {
     let opts = parse_args();
+    let show_panic_dialog = !(opts.self_test
+        || opts.self_test_dash
+        || opts.show_help
+        || opts.show_version
+        || opts.cli_report_args.is_some());
+    install_panic_hook(show_panic_dialog);
     let _ = run_app(opts);
 }
 
@@ -1079,5 +1216,57 @@ mod tests {
             cli_flag.cli_report_args,
             Some(vec!["--view=health".to_string(), "--format".to_string(), "json".to_string()])
         );
+
+        let demo_opts = parse_args_from(["--demo", "--light"], true);
+        assert!(demo_opts.demo_mode);
+        assert!(demo_opts.no_archive);
+        assert!(demo_opts.data_dirs.is_empty(), "demo mode must not scan host dirs");
+        assert_eq!(demo_opts.forward_args, vec!["--demo"]);
+    }
+
+    #[test]
+    fn test_demo_snapshot_is_self_contained_with_multi_agent_and_quotas() {
+        let snap = stats::build_demo_snapshot();
+        assert!(snap.sessions.len() >= 4);
+        assert!(snap.agg.total.total_tokens() > 0);
+        assert!(snap.agg.total.cost.total_usd() > 0.0);
+        assert_eq!(snap.quota_providers.len(), 3);
+        assert!(snap
+            .quota_providers
+            .iter()
+            .any(|p| p.provider == quota::QuotaProviderKind::Antigravity));
+        assert!(snap
+            .quota_providers
+            .iter()
+            .any(|p| p.provider == quota::QuotaProviderKind::ClaudeCode));
+        assert!(snap
+            .quota_providers
+            .iter()
+            .any(|p| p.provider == quota::QuotaProviderKind::Codex));
+        assert!(!snap.archive_enabled);
+        assert!(snap.pricing_path.is_none());
+        assert!(snap.budget_path.is_none());
+        assert!(snap.session_meta_path.is_none());
+    }
+
+    #[test]
+    fn test_crash_log_write_and_rotation_in_temp_dir() {
+        let base = std::env::temp_dir().join(format!("gauge_crash_log_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let log_path = base.join("crash.log");
+
+        append_crash_log_to(&log_path, "first panic line\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap(), "first panic line\n");
+
+        // Trigger rotation at CRASH_LOG_MAX_BYTES (256 KiB)
+        let big = "x".repeat(CRASH_LOG_MAX_BYTES as usize + 32);
+        append_crash_log_to(&log_path, &big).unwrap();
+        append_crash_log_to(&log_path, "after rotation\n").unwrap();
+
+        let rotated = log_path.with_extension("log.1");
+        assert!(rotated.is_file(), "crash.log.1 should exist after rotation");
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap(), "after rotation\n");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

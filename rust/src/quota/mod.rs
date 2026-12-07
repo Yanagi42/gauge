@@ -13,6 +13,7 @@ pub mod antigravity;
 pub mod bridge;
 pub mod budget;
 pub mod calibration;
+pub mod claude;
 pub mod codex;
 pub mod io;
 pub mod types;
@@ -38,6 +39,14 @@ pub use budget::{
     BudgetConfig, BudgetStore,
 };
 pub use calibration::{merge_statusline_quota, merge_statusline_quota_with_burn};
+pub use claude::{
+    default_claude_settings_path, format_claude_statusline_command_value,
+    format_claude_statusline_settings_snippet, inspect_claude_statusline_at,
+    install_claude_statusline_at, is_gauge_managed_claude_statusline_cmd,
+    load_claude_statusline_state, merge_claude_statusline_state, parse_claude_statusline_payload,
+    save_claude_statusline_state, uninstall_claude_statusline_at, ClaudeCodeQuotaProvider,
+    ClaudeRateLimitWindow, ClaudeStatuslineSnapshot,
+};
 pub use codex::{
     CodexCreditsSnapshot, CodexQuotaProvider, CodexRateLimitWindow, CodexRateLimitsSnapshot,
 };

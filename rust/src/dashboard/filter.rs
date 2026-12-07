@@ -14,7 +14,7 @@ use crate::quota::{
 };
 use crate::stats::{
     compute_active_duration_secs, compute_primary_model, filter_snapshot_range, fmt_commas,
-    fmt_compact, fmt_duration_short, fmt_gap, is_compaction_model, iso_week_bounds,
+    fmt_compact, fmt_gap, is_compaction_model, iso_week_bounds,
     turn_tool_ids_from_pool, AgentFamily, AggregatedStats, DateScope, ScanSnapshot, SessionInfo,
     SessionSort, SourceKind, StrId, TokenCounts, TurnRecord,
 };
@@ -1173,18 +1173,18 @@ impl DashboardView {
             .is_some_and(|c| self.matches_call_rows_key(&c.key, sessions));
         if !hit {
             let key = self.make_call_rows_key(sessions);
-            let (rows, sum, speed_out, speed_secs) = self.build_call_rows_and_summary(snapshot);
+            let (rows, sum, speed_out, speed_ds) = self.build_call_rows_and_summary(snapshot);
             *self.call_rows_cache.borrow_mut() = Some(CallRowsCache {
                 key,
                 rows,
                 sum,
                 speed_out,
-                speed_secs,
+                speed_ds,
             });
         }
         let borrow = self.call_rows_cache.borrow();
         let c = borrow.as_ref().expect("call_rows_cache populated");
-        f(&c.rows, c.sum, c.speed_out, c.speed_secs)
+        f(&c.rows, c.sum, c.speed_out, c.speed_ds)
     }
 
     /// Builds the call log for the current date scope, honoring the shared search box and the
@@ -1202,7 +1202,7 @@ impl DashboardView {
         let mut rows = Vec::with_capacity(cap_hint);
         let mut sum = TokenCounts::default();
         let mut speed_out = 0u64;
-        let mut speed_secs = 0u64;
+        let mut speed_ds = 0u64;
 
         let mut push_session_calls = |out_of_scope: bool, si: usize, s: &SessionInfo| {
             let session_hit = q.is_empty() || {
@@ -1236,7 +1236,7 @@ impl DashboardView {
                     );
                     if t.output_tps().is_some() {
                         speed_out += t.output_tokens();
-                        speed_secs += t.gen_secs().unwrap_or(0) as u64;
+                        speed_ds += t.gen_ds().unwrap_or(0) as u64;
                     }
                 }
             }
@@ -1285,7 +1285,7 @@ impl DashboardView {
                 turn(b).total_tokens().cmp(&turn(a).total_tokens()).then_with(|| recent(a, b))
             }),
             CallSort::Duration => rows.sort_by(|a, b| {
-                turn(b).gen_secs().cmp(&turn(a).gen_secs()).then_with(|| recent(a, b))
+                turn(b).gen_ds().cmp(&turn(a).gen_ds()).then_with(|| recent(a, b))
             }),
             CallSort::Input => rows.sort_by(|a, b| {
                 let fresh = |r: &CallRow| turn(r).input_tokens() + turn(r).cache_write_tokens();
@@ -1296,7 +1296,7 @@ impl DashboardView {
             }),
         }
         rows.shrink_to_fit();
-        (rows, sum, speed_out, speed_secs)
+        (rows, sum, speed_out, speed_ds)
     }
 
     #[cfg(test)]
@@ -1404,15 +1404,20 @@ impl DashboardView {
         } else {
             s.join_turn_tools(t, ", ")
         };
-        let speed = match (t.gen_secs(), t.output_tps()) {
-            (Some(g), Some(v)) => format!(
-                "{} · {:.0} tok/s (含首字延迟与思考，秒级时间戳估算)",
-                fmt_duration_short(g as u64),
+        let speed = match (t.gen_ds(), t.output_tps()) {
+            (Some(ds), Some(v)) if t.is_stream_decode_tps() => format!(
+                "{} · {:.0} tok/s (流式解码均速，已扣首字延迟)",
+                crate::stats::fmt_gen_ds_short(ds),
                 v
             ),
-            (Some(g), None) => format!(
-                "{} (过短，不计速度)",
-                fmt_duration_short(g as u64)
+            (Some(ds), Some(v)) => format!(
+                "{} · {:.0} tok/s (端到端均速，含首字等待与思考)",
+                crate::stats::fmt_gen_ds_short(ds),
+                v
+            ),
+            (Some(ds), None) => format!(
+                "{} (过短或输出不足，不计均速)",
+                crate::stats::fmt_gen_ds_short(ds)
             ),
             (None, _) if s.source.agent_family() != AgentFamily::Antigravity => {
                 "- (当前日志无总耗时记录)".to_string()

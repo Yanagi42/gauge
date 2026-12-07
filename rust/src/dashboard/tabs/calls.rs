@@ -11,7 +11,7 @@ use crate::d2d::{
     D2DFactories, DashFonts, Theme,
 };
 use crate::pricing::{fmt_usd_compact, fmt_usd_precise};
-use crate::stats::{fmt_commas, fmt_duration_short, fmt_gap, ScanSnapshot};
+use crate::stats::{fmt_commas, fmt_gap, fmt_gen_ds_short, ScanSnapshot};
 
 use super::super::format::{
     fmt_compact_buf, fmt_cost_buf, fmt_num_buf, format_source_tag, format_turn_thinking,
@@ -60,15 +60,15 @@ impl DashboardView {
         fill_round_rect(rt, top_c, 10.0, theme.surface);
         stroke_round_rect(rt, top_c, 10.0, theme.border, 1.0);
 
-        let (total_rows, init_sel_idx, first_key, sum, speed_out, speed_secs) =
-            self.with_call_rows(Some(snapshot), |rows, sum, speed_out, speed_secs| {
+        let (total_rows, init_sel_idx, first_key, sum, speed_out, speed_ds) =
+            self.with_call_rows(Some(snapshot), |rows, sum, speed_out, speed_ds| {
                 let sel_idx = self.selected_call_index(rows, Some(snapshot));
                 let first_k = if sel_idx.is_none() && !rows.is_empty() {
                     Some(self.call_key(&rows[0], Some(snapshot)))
                 } else {
                     None
                 };
-                (rows.len(), sel_idx, first_k, sum, speed_out, speed_secs)
+                (rows.len(), sel_idx, first_k, sum, speed_out, speed_ds)
             });
         let sel_idx = match init_sel_idx {
             Some(i) => Some(i),
@@ -92,8 +92,12 @@ impl DashboardView {
             fmt_compact_buf(&mut cnt_buf, sum.total_tokens());
             let _ = cnt_buf.write_str(" · ");
             fmt_cost_buf(&mut cnt_buf, &sum.cost, sum.calls, true);
-            if speed_secs > 0 {
-                let _ = write!(cnt_buf, " · 均速 {:.0} tok/s", speed_out as f64 / speed_secs as f64);
+            if speed_ds > 0 {
+                let _ = write!(
+                    cnt_buf,
+                    " · 均速 {:.0} tok/s",
+                    speed_out as f64 / (speed_ds as f64 / 10.0)
+                );
             }
         }
         let cnt_w = (factories.measure_text_width_uncached(cnt_buf.as_str(), &fonts.ui_micro) + 6.0).clamp(44.0, 290.0);
@@ -279,26 +283,34 @@ impl DashboardView {
                         let _ = time_buf.write_str("-");
                     }
                     let mut gen_buf = FmtBuf::new();
-                    match t.gen_secs() {
-                        Some(g) => {
-                            let secs = g as u64;
+                    match t.gen_ds() {
+                        Some(ds) => {
+                            let secs = ds as u64 / 10;
+                            let frac = ds as u64 % 10;
                             if secs < 60 {
-                                let _ = write!(gen_buf, "{secs}s");
-                            } else if secs < 3600 {
-                                let m = secs / 60;
-                                let rem = secs % 60;
-                                if rem == 0 {
-                                    let _ = write!(gen_buf, "{m}m");
+                                if frac == 0 {
+                                    let _ = write!(gen_buf, "{secs}s");
                                 } else {
-                                    let _ = write!(gen_buf, "{m}m{rem}s");
+                                    let _ = write!(gen_buf, "{secs}.{frac}s");
                                 }
                             } else {
-                                let h = secs / 3600;
-                                let m = (secs % 3600) / 60;
-                                if m == 0 {
-                                    let _ = write!(gen_buf, "{h}h");
+                                let whole = ((ds as u64) + 5) / 10;
+                                if whole < 3600 {
+                                    let m = whole / 60;
+                                    let rem = whole % 60;
+                                    if rem == 0 {
+                                        let _ = write!(gen_buf, "{m}m");
+                                    } else {
+                                        let _ = write!(gen_buf, "{m}m{rem}s");
+                                    }
                                 } else {
-                                    let _ = write!(gen_buf, "{h}h{m}m");
+                                    let h = whole / 3600;
+                                    let m = (whole % 3600) / 60;
+                                    if m == 0 {
+                                        let _ = write!(gen_buf, "{h}h");
+                                    } else {
+                                        let _ = write!(gen_buf, "{h}h{m}m");
+                                    }
                                 }
                             }
                         }
@@ -369,11 +381,24 @@ impl DashboardView {
                     )
                 };
                 let mut line_cost = format!("{} · {} · {}", time, t.model_str(), cost);
-                match (t.gen_secs(), t.output_tps()) {
-                    (Some(g), Some(v)) => {
-                        line_cost.push_str(&format!(" · 总耗时 {} · {:.0} tok/s", fmt_duration_short(g as u64), v))
+                match (t.gen_ds(), t.output_tps()) {
+                    (Some(ds), Some(v)) if t.is_stream_decode_tps() => {
+                        line_cost.push_str(&format!(
+                            " · 流式解码 {} · {:.0} tok/s(扣首字)",
+                            fmt_gen_ds_short(ds),
+                            v
+                        ))
                     }
-                    (Some(g), None) => line_cost.push_str(&format!(" · 总耗时 {}", fmt_duration_short(g as u64))),
+                    (Some(ds), Some(v)) => {
+                        line_cost.push_str(&format!(
+                            " · 端到端 {} · {:.0} tok/s(含等待/思考)",
+                            fmt_gen_ds_short(ds),
+                            v
+                        ))
+                    }
+                    (Some(ds), None) => {
+                        line_cost.push_str(&format!(" · 总耗时 {}", fmt_gen_ds_short(ds)))
+                    }
                     (None, _) => {}
                 }
                 if let Some(g) = r.gap_secs().map(fmt_gap).filter(|g| !g.is_empty()) {

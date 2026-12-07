@@ -13,9 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{s, w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR,
-    ERROR_OPERATION_ABORTED, FILETIME, GetLastError, GlobalFree, HANDLE, HWND, LPARAM, POINT,
-    RECT, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
+    ERROR_NOTIFY_ENUM_DIR, ERROR_OPERATION_ABORTED, FILETIME, GetLastError, GlobalFree, HANDLE,
+    HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_CLOAKED,
@@ -44,7 +44,8 @@ use windows::Win32::System::ProcessStatus::{
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
     RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_ENUMERATE_SUB_KEYS, KEY_READ, KEY_SET_VALUE,
-    KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
+    RRF_RT_REG_SZ,
 };
 use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
@@ -1363,7 +1364,9 @@ pub fn is_watched_rel_path_relevant_u16(rel_units: &[u16], subtree: bool) -> boo
     if !subtree {
         // Companion / exe directory: ONLY wake on external companion JSON inputs (never archive.json / *.tmp).
         return u16_eq_ascii_icase(name, b"statusline_state.json")
+            || u16_eq_ascii_icase(name, b"claude_statusline_state.json")
             || u16_eq_ascii_icase(name, b"pricing.json")
+            || u16_eq_ascii_icase(name, b"model_prices_and_context_window.json")
             || u16_eq_ascii_icase(name, b"budget.json")
             || u16_eq_ascii_icase(name, b"session_meta.json");
     }
@@ -2080,13 +2083,60 @@ pub fn wide_pcwstr(buf: &[u16]) -> PCWSTR {
 // ---------- Windows System Tray, Balloon Alerts, Autostart, Fullscreen & File Dialog ----------
 
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const STARTUP_APPROVED_RUN_SUBKEY: PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
 const AUTOSTART_NAME: PCWSTR = w!("Gauge");
 const LEGACY_AUTOSTART_NAME: PCWSTR = w!("AgyGauge");
 
+/// Parses the Windows Task Manager `StartupApproved\Run` binary value.
+/// Windows stores an even first byte (`0x02`, `0x06`, ...) for enabled entries and an odd
+/// first byte (`0x03`, `0x07`, ...) for user-disabled entries. Empty buffers default to enabled.
+pub fn is_startup_approved_enabled(bytes: &[u8]) -> bool {
+    bytes.first().is_none_or(|&b| (b & 0x01) == 0)
+}
+
+fn clear_startup_approved_override() {
+    // SAFETY:
+    // Operation: `RegOpenKeyExW`, `RegDeleteValueW`, and `RegCloseKey` on
+    // `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run`.
+    // Contract (Win32 Registry API): static NUL-terminated subkey/value literals, valid writable
+    // `&mut hkey` out-slot, and `RegCloseKey` called only on an opened handle.
+    // Premises: `STARTUP_APPROVED_RUN_SUBKEY`, `AUTOSTART_NAME`, and `LEGACY_AUTOSTART_NAME` are
+    // `'static` `PCWSTR` literals; `hkey` is closed before returning whenever `RegOpenKeyExW` succeeds.
+    // Still holds: `hkey` is local and not aliased or closed early.
+    // Postcondition: removes any stale Task Manager disable override for `Gauge` / legacy `AgyGauge`
+    // and closes `hkey` without leaking handles.
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            STARTUP_APPROVED_RUN_SUBKEY,
+            0,
+            KEY_WRITE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let _ = RegDeleteValueW(hkey, AUTOSTART_NAME);
+            let _ = RegDeleteValueW(hkey, LEGACY_AUTOSTART_NAME);
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
 pub fn is_autostart_enabled() -> bool {
+    // SAFETY:
+    // Operation: `RegGetValueW` size query on `HKCU\...\Run\Gauge`, followed by bounded
+    // `RegGetValueW` read into a 16-byte stack buffer on `HKCU\...\Explorer\StartupApproved\Run\Gauge`.
+    // Contract (Win32 `RegGetValueW`): static NUL-terminated subkey/value names; when `pvData` is
+    // `Some(ptr)`, `pcbData` must hold the writable byte capacity of `ptr` (16 bytes).
+    // Premises: `RUN_SUBKEY`, `STARTUP_APPROVED_RUN_SUBKEY`, and `AUTOSTART_NAME` are `'static`
+    // UTF-16 literals; `buf` is a live initialized `[u8; 16]` with `approved_sz = 16`.
+    // Still holds: `buf` lives for the entire synchronous call and is read only up to `approved_sz.min(16)`.
+    // Postcondition: returns `true` iff `Run\Gauge` is non-empty and not disabled in `StartupApproved\Run`.
     unsafe {
         let mut sz: u32 = 0;
-        RegGetValueW(
+        let run_present = RegGetValueW(
             HKEY_CURRENT_USER,
             RUN_SUBKEY,
             AUTOSTART_NAME,
@@ -2096,12 +2146,45 @@ pub fn is_autostart_enabled() -> bool {
             Some(&mut sz),
         )
         .is_ok()
-            && sz > 2
+            && sz > 2;
+        if !run_present {
+            return false;
+        }
+
+        let mut buf = [0u8; 16];
+        let mut approved_sz = buf.len() as u32;
+        if RegGetValueW(
+            HKEY_CURRENT_USER,
+            STARTUP_APPROVED_RUN_SUBKEY,
+            AUTOSTART_NAME,
+            RRF_RT_REG_BINARY,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut approved_sz),
+        )
+        .is_ok()
+            && approved_sz > 0
+        {
+            return is_startup_approved_enabled(&buf[..(approved_sz as usize).min(buf.len())]);
+        }
+        true
     }
 }
 
 pub fn set_autostart_enabled(enable: bool) -> bool {
-    unsafe {
+    // SAFETY:
+    // Operation: `RegOpenKeyExW`, `RegSetValueExW` / `RegDeleteValueW`, `slice::from_raw_parts`,
+    // and `RegCloseKey` on `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+    // Contract (Win32 Registry API & `std::slice::from_raw_parts`): `wide` is an initialized
+    // NUL-terminated `Vec<u16>` whose byte length `wide.len() * 2` fits in `isize`, aligned for `u8`,
+    // and valid for reads across `RegSetValueExW`; `hkey` is closed exactly once before returning.
+    // Premises: `RUN_SUBKEY`, `AUTOSTART_NAME`, and `LEGACY_AUTOSTART_NAME` are `'static` UTF-16
+    // literals; `wide` stays live across `RegSetValueExW` with no mutation; `RegCloseKey` runs on
+    // all paths after `RegOpenKeyExW` succeeds.
+    // Still holds: no intervening mutation or aliasing of `wide` or `hkey`.
+    // Postcondition: updates `HKCU\...\Run\Gauge` (treating `ERROR_FILE_NOT_FOUND` on delete as
+    // idempotent success), cleans legacy `AgyGauge`, reconciles `StartupApproved\Run`, and closes `hkey`.
+    let ok = unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_READ | KEY_WRITE, &mut hkey).is_err() {
             return false;
@@ -2120,13 +2203,18 @@ pub fn set_autostart_enabled(enable: bool) -> bool {
                 false
             }
         } else {
-            let removed_new = RegDeleteValueW(hkey, AUTOSTART_NAME).is_ok();
-            let removed_old = RegDeleteValueW(hkey, LEGACY_AUTOSTART_NAME).is_ok();
-            removed_new || removed_old
+            let err_new = RegDeleteValueW(hkey, AUTOSTART_NAME);
+            let err_old = RegDeleteValueW(hkey, LEGACY_AUTOSTART_NAME);
+            (err_new.is_ok() || err_new == ERROR_FILE_NOT_FOUND)
+                && (err_old.is_ok() || err_old == ERROR_FILE_NOT_FOUND)
         };
         let _ = RegCloseKey(hkey);
         ok
+    };
+    if ok {
+        clear_startup_approved_override();
     }
+    ok
 }
 
 pub fn is_other_app_fullscreen() -> bool {
@@ -3365,12 +3453,15 @@ mod tests {
 
         // Companion/exe dir (subtree = false): ONLY companion configs match; archive.json & *.tmp rejected
         assert!(matches("statusline_state.json", false));
+        assert!(matches("claude_statusline_state.json", false));
         assert!(matches("pricing.json", false));
+        assert!(matches("model_prices_and_context_window.json", false));
         assert!(matches("budget.json", false));
         assert!(matches("session_meta.json", false));
         assert!(!matches("archive.json", false));
         assert!(!matches("archive.json.tmp", false));
         assert!(!matches("statusline_state.json.tmp", false));
+        assert!(!matches("claude_statusline_state.json.tmp", false));
         assert!(!matches("gauge.exe", false));
         assert!(!matches("terminal.json", false));
     }
@@ -3381,6 +3472,15 @@ mod tests {
         assert_eq!(p.terminal_preset, crate::launcher::TerminalPreset::WtPwsh.to_u8());
         assert!(!p.terminal_new_window);
         assert!(p.terminal_keep_open);
+    }
+
+    #[test]
+    fn test_startup_approved_byte_parsing() {
+        assert!(is_startup_approved_enabled(&[]));
+        assert!(is_startup_approved_enabled(&[0x02, 0x00, 0x00, 0x00]));
+        assert!(is_startup_approved_enabled(&[0x06, 0x00, 0x00, 0x00]));
+        assert!(!is_startup_approved_enabled(&[0x03, 0x00, 0x00, 0x00]));
+        assert!(!is_startup_approved_enabled(&[0x07, 0x01, 0x02, 0x03]));
     }
 
     #[test]

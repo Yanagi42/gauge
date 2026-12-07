@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::pricing::CostCalcMode;
 use crate::stats::{self, IncrementalScanner};
 use crate::telemetry::DockAnchor;
 
@@ -36,6 +37,8 @@ pub(crate) struct CliOpts {
     pub(crate) explicit_data_dir: bool,
     pub(crate) discovery_filter: stats::SourceDiscoveryFilter,
     pub(crate) pricing_path: Option<PathBuf>,
+    pub(crate) litellm_pricing_path: Option<PathBuf>,
+    pub(crate) cost_calc_mode: CostCalcMode,
     pub(crate) no_archive: bool,
     pub(crate) mini: Option<bool>,
     pub(crate) tray_hover: Option<bool>,
@@ -53,6 +56,7 @@ pub(crate) struct CliOpts {
     pub(crate) self_test: bool,
     pub(crate) self_test_dash: bool,
     pub(crate) self_test_quick: bool,
+    pub(crate) demo_mode: bool,
     pub(crate) show_help: bool,
     pub(crate) show_version: bool,
     pub(crate) cli_report_args: Option<Vec<String>>,
@@ -91,6 +95,7 @@ fn is_cli_report_invocation(raw: &[String]) -> bool {
                 | "--warn-pct"
                 | "--crit-pct"
                 | "--statusline-state"
+                | "--claude-statusline-state"
                 | "--budget"
                 | "--archive"
         ) || a.starts_with("--view=")
@@ -108,6 +113,7 @@ fn is_cli_report_invocation(raw: &[String]) -> bool {
             || a.starts_with("--warn-pct=")
             || a.starts_with("--crit-pct=")
             || a.starts_with("--statusline-state=")
+            || a.starts_with("--claude-statusline-state=")
             || a.starts_with("--budget=")
             || a.starts_with("--archive=")
     })
@@ -123,6 +129,8 @@ where
         explicit_data_dir: false,
         discovery_filter: stats::SourceDiscoveryFilter::All,
         pricing_path: None,
+        litellm_pricing_path: None,
+        cost_calc_mode: CostCalcMode::Auto,
         no_archive: false,
         mini: None,
         tray_hover: None,
@@ -140,6 +148,7 @@ where
         self_test: false,
         self_test_dash: false,
         self_test_quick: false,
+        demo_mode: false,
         show_help: false,
         show_version: false,
         cli_report_args: None,
@@ -174,6 +183,18 @@ where
             if let Some(a) = DockAnchor::from_cli_str(dock) {
                 opts.dock_anchor = Some(a);
             }
+            continue;
+        }
+        if let Some(cm) = arg.strip_prefix("--cost-mode=") {
+            if let Some(mode) = CostCalcMode::parse(cm) {
+                opts.cost_calc_mode = mode;
+                opts.forward_args.push(arg);
+            }
+            continue;
+        }
+        if let Some(lp) = arg.strip_prefix("--litellm-pricing=") {
+            opts.litellm_pricing_path = Some(PathBuf::from(lp));
+            opts.forward_args.push(arg);
             continue;
         }
         match arg.as_str() {
@@ -228,6 +249,11 @@ where
             "--self-test" => opts.self_test = true,
             "--self-test-dash" => opts.self_test_dash = true,
             "--self-test-quick" => opts.self_test_quick = true,
+            "--demo" => {
+                opts.demo_mode = true;
+                opts.no_archive = true;
+                opts.forward_args.push(arg);
+            }
             "--monitor" => {
                 if let Some(v) = args.next() {
                     opts.monitor = v.parse().ok();
@@ -250,6 +276,22 @@ where
                     opts.pricing_path = Some(PathBuf::from(v));
                 }
             }
+            "--litellm-pricing" => {
+                if let Some(v) = args.next() {
+                    opts.forward_args.push(arg);
+                    opts.forward_args.push(v.clone());
+                    opts.litellm_pricing_path = Some(PathBuf::from(v));
+                }
+            }
+            "--cost-mode" => {
+                if let Some(v) = args.next() {
+                    if let Some(mode) = CostCalcMode::parse(&v) {
+                        opts.forward_args.push(arg);
+                        opts.forward_args.push(v);
+                        opts.cost_calc_mode = mode;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -261,7 +303,7 @@ where
     } else {
         stats::SourceDiscoveryFilter::All
     };
-    if discover_if_empty && opts.data_dirs.is_empty() {
+    if discover_if_empty && !opts.demo_mode && opts.data_dirs.is_empty() {
         opts.data_dirs = IncrementalScanner::discover_data_dirs(&opts.discovery_filter);
     }
     opts
@@ -305,6 +347,9 @@ pub(crate) fn print_cli_help() {
   --agents <列表>            按来源过滤（逗号分隔：agy,claude,codex,grok,gemini）\n\
   --data-dir <目录>          指定单个自定义只读日志目录\n\
   --pricing <文件>           指定自定义单价 JSON 路径\n\
+  --litellm-pricing <文件>   指定离线 LiteLLM model_prices_and_context_window.json 路径\n\
+  --cost-mode <模式>         费用口径（auto=原生优先 | calculate=本地重算 | display=仅原生费用）\n\
+  --demo                     零落盘演示模式（不读取本机日志与注册表，适合新机体验）\n\
   --no-archive               禁用同目录 archive/ 按月分片轻量归档",
         env!("CARGO_PKG_VERSION")
     );

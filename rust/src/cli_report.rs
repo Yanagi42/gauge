@@ -18,11 +18,11 @@ use serde_json::{json, Map, Value};
 
 use crate::archive::UsageArchive;
 use crate::pricing::{
-    fmt_cost, fmt_rate_plain, fmt_usd, PricingCatalog, PricingTableRow,
+    fmt_cost, fmt_rate_plain, fmt_usd, CostCalcMode, PricingCatalog, PricingTableRow,
 };
 use crate::quota::{
-    fmt_countdown, select_primary_provider_bucket, BudgetStore, ProviderQuotaSnapshot,
-    QuotaProvenance, StatuslineReader, StatuslineSnapshot,
+    fmt_countdown, select_primary_provider_bucket, BudgetStore, ClaudeCodeQuotaProvider,
+    ProviderQuotaSnapshot, QuotaProvenance, StatuslineReader, StatuslineSnapshot,
 };
 use crate::sources::SourceDiscoveryFilter;
 use crate::stats::{
@@ -142,6 +142,7 @@ pub struct CliReportArgs {
     pub no_archive: bool,
     pub archive_path: Option<PathBuf>,
     pub statusline_state: Option<PathBuf>,
+    pub claude_statusline_state: Option<PathBuf>,
     pub budget_path: Option<PathBuf>,
     pub budget_daily: Option<f64>,
     pub budget_weekly: Option<f64>,
@@ -157,6 +158,8 @@ pub struct CliReportArgs {
     pub session: Option<String>,
     pub workspace: Option<String>,
     pub pricing: Option<PathBuf>,
+    pub litellm_pricing: Option<PathBuf>,
+    pub cost_mode: CostCalcMode,
     pub sort: CliSort,
     pub limit: usize,
     pub human: bool,
@@ -180,6 +183,7 @@ impl Default for CliReportArgs {
             no_archive: false,
             archive_path: None,
             statusline_state: None,
+            claude_statusline_state: None,
             budget_path: None,
             budget_daily: None,
             budget_weekly: None,
@@ -195,6 +199,8 @@ impl Default for CliReportArgs {
             session: None,
             workspace: None,
             pricing: None,
+            litellm_pricing: None,
+            cost_mode: CostCalcMode::Auto,
             sort: CliSort::Time,
             limit: 15,
             human: false,
@@ -307,8 +313,11 @@ where
                     | "--until"
                     | "--archive"
                     | "--statusline-state"
+                    | "--claude-statusline-state"
                     | "--budget"
                     | "--pricing"
+                    | "--litellm-pricing"
+                    | "--cost-mode"
                     | "--model"
                     | "--session"
                     | "--workspace"
@@ -388,8 +397,17 @@ where
             }
             "--archive" => args.archive_path = Some(PathBuf::from(val)),
             "--statusline-state" => args.statusline_state = Some(PathBuf::from(val)),
+            "--claude-statusline-state" => args.claude_statusline_state = Some(PathBuf::from(val)),
             "--budget" => args.budget_path = Some(PathBuf::from(val)),
             "--pricing" => args.pricing = Some(PathBuf::from(val)),
+            "--litellm-pricing" => args.litellm_pricing = Some(PathBuf::from(val)),
+            "--cost-mode" => {
+                args.cost_mode = CostCalcMode::parse(val).ok_or_else(|| {
+                    format!(
+                        "Invalid --cost-mode '{val}'. Expected one of: auto, calculate, display."
+                    )
+                })?;
+            }
             "--model" => args.model = Some(val.to_string()),
             "--session" => args.session = Some(val.to_string()),
             "--workspace" => args.workspace = Some(val.to_string()),
@@ -479,7 +497,10 @@ pub fn format_cli_report_help() -> String {
   --no-archive           禁用只读归档回填\n\
   --archive <文件>       指定只读 archive.json 路径\n\
   --pricing <文件>       指定只读 pricing.json 覆盖路径\n\
+  --litellm-pricing <f>  指定只读离线 LiteLLM model_prices_and_context_window.json 路径\n\
+  --cost-mode <模式>     费用口径：auto(原生优先) | calculate(本地重算) | display(仅原生)\n\
   --statusline-state <f> 指定只读 statusline_state.json 路径\n\
+  --claude-statusline-state <f> 指定只读 claude_statusline_state.json 路径\n\
   --budget <文件>        指定只读 budget.json 路径\n\
   --budget-daily <USD>   日预算阈值（覆盖 budget.json）\n\
   --budget-weekly <USD>  周预算阈值（覆盖 budget.json）\n\
@@ -633,10 +654,18 @@ where
         .pricing
         .clone()
         .or_else(PricingCatalog::default_override_path);
+    let litellm_pricing_path = args
+        .litellm_pricing
+        .clone()
+        .or_else(PricingCatalog::default_litellm_path);
     let statusline_path = args
         .statusline_state
         .clone()
         .or_else(StatuslineReader::default_path);
+    let claude_statusline_path = args
+        .claude_statusline_state
+        .clone()
+        .or_else(ClaudeCodeQuotaProvider::default_path);
 
     let mut scanner = IncrementalScanner::new_multi(
         sources,
@@ -646,6 +675,9 @@ where
         archive_path,
         archive_enabled,
     )
+    .with_litellm_pricing_path(litellm_pricing_path.clone())
+    .with_cost_calc_mode(args.cost_mode)
+    .with_claude_statusline_path(claude_statusline_path)
     .with_archive_filter(discovery_filter.clone())
     .with_archive_read_only(true);
 
@@ -670,6 +702,7 @@ where
         let pricing_txt = render_pricing_table(
             &snap.pricing_rows,
             snap.pricing_path.as_deref(),
+            litellm_pricing_path.as_deref(),
             use_color,
             args.redact,
         );
@@ -709,6 +742,7 @@ where
                     &filtered_sessions,
                     &agg,
                     args.sort,
+                    args.cost_mode,
                     &tz_label,
                     include_turns,
                     include_pricing,
@@ -1693,13 +1727,19 @@ fn render_text(
         "  Peak Context     : {}",
         fmt_num(total.peak_context, human)
     ));
+    let mode_tag = if args.cost_mode != CostCalcMode::Auto {
+        format!(" [{}]", args.cost_mode.label_cn())
+    } else {
+        String::new()
+    };
     out.push(format!(
-        "  Estimated Cost   : {} (Input {} / Cache {} / Output {}; Cache Saved: {})",
+        "  Estimated Cost   : {} (Input {} / Cache {} / Output {}; Cache Saved: {}){}",
         fmt_cost(&total.cost, total.calls, human),
         fmt_usd(total.cost.input_plus_write_usd(), human),
         fmt_usd(total.cost.cache_read_usd, human),
         fmt_usd(total.cost.output_usd, human),
         fmt_usd(total.cost.cache_saved_usd, human),
+        mode_tag,
     ));
     if agg.total_active_secs > 0 {
         let tool_total: u64 = agg.by_tool.values().sum();
@@ -2141,6 +2181,9 @@ fn format_quota_overview_line(
     statusline: Option<&StatuslineSnapshot>,
     now_utc: DateTime<Utc>,
 ) -> Option<String> {
+    let mut segments: Vec<String> = Vec::new();
+    let mut seen_providers = std::collections::HashSet::new();
+
     if let Some(sl) = statusline.filter(|s| !s.buckets.is_empty()) {
         let mut parts = Vec::new();
         for b in sl.buckets.iter().filter(|b| !b.disabled).take(3) {
@@ -2155,29 +2198,44 @@ fn format_quota_overview_line(
         }
         if !parts.is_empty() {
             let prov = sl.provenance(now_utc).label_cn();
-            return Some(format!("{} ({prov})", parts.join(", ")));
+            segments.push(format!("{} ({prov})", parts.join(", ")));
+            seen_providers.insert(crate::quota::QuotaProviderKind::Antigravity);
         }
     }
     for p in providers {
+        if seen_providers.contains(&p.provider) {
+            continue;
+        }
         if p.provenance(now_utc) == QuotaProvenance::LocalEstimate {
             continue;
         }
         let mut parts = Vec::new();
         for b in p.buckets.iter().filter(|b| !b.disabled).take(3) {
             if let Some(rp) = b.effective_remaining_pct() {
-                parts.push(format!("{}={:.0}%", b.label, rp));
+                let rem = b
+                    .live_remaining_secs(p.captured_at_utc, now_utc)
+                    .map(|s| format!(" ({})", fmt_countdown(s)))
+                    .unwrap_or_default();
+                parts.push(format!("{}={:.0}%{}", b.label, rp, rem));
             }
         }
         if !parts.is_empty() {
-            return Some(format!("{} ({})", parts.join(", "), p.provider.label_short()));
+            let prov = p.provenance(now_utc).label_cn();
+            segments.push(format!(
+                "{} ({}·{prov})",
+                parts.join(", "),
+                p.provider.label_short()
+            ));
+            seen_providers.insert(p.provider);
         }
     }
-    None
+    (!segments.is_empty()).then(|| segments.join(" | "))
 }
 
 fn render_pricing_table(
     rows_data: &[PricingTableRow],
     override_path: Option<&Path>,
+    litellm_path: Option<&Path>,
     color: bool,
     redact: bool,
 ) -> String {
@@ -2193,6 +2251,16 @@ fn render_pricing_table(
             "Override : {disp} ({})",
             if exists { "loaded" } else { "not created yet" }
         ));
+    }
+    if let Some(p) = litellm_path {
+        if p.is_file() {
+            let disp = if redact {
+                redact_path_display(p)
+            } else {
+                p.display().to_string()
+            };
+            out.push(format!("LiteLLM  : {disp} (loaded offline)"));
+        }
     }
     out.push(String::new());
     let rows: Vec<Vec<String>> = rows_data
@@ -2252,6 +2320,7 @@ fn render_json(
     sessions: &[SessionInfo],
     agg: &AggregatedStats,
     sort_by: CliSort,
+    cost_mode: CostCalcMode,
     tz_label: &str,
     include_turns: bool,
     include_pricing: bool,
@@ -2318,6 +2387,16 @@ fn render_json(
                             "reasoning_tokens": t.reasoning_tokens(),
                             "total_tokens": t.total_tokens(),
                             "cache_hit_rate_pct": (t.cache_hit_rate() * 100.0).round() / 100.0,
+                            "gen_secs": t.gen_secs_f64(),
+                            "output_tps": t.output_tps().map(|v| (v * 10.0).round() / 10.0),
+                            "tps_basis": t.output_tps().map(|_| {
+                                if t.is_stream_decode_tps() {
+                                    "stream_decode"
+                                } else {
+                                    "end_to_end"
+                                }
+                            }),
+                            "native_cost_usd": t.native_cost_usd().map(|v| (v * 1_000_000.0).round() / 1_000_000.0),
                             "cost_usd": (t.cost_total_usd() * 1_000_000.0).round() / 1_000_000.0,
                         })
                     })
@@ -2434,6 +2513,7 @@ fn render_json(
         "data_dir": data_dir_disp,
         "data_dirs": data_dirs_disp,
         "timezone": tz_label,
+        "cost_mode": cost_mode.as_str(),
         "redacted": redactor.is_some(),
         "session_count": sessions.len(),
         "archived_sessions_count": snap.archived_sessions_count,
@@ -2457,6 +2537,42 @@ fn render_json(
         Value::Object(m) => m,
         _ => Map::new(),
     };
+    if !snap.quota_providers.is_empty() {
+        let now_utc = Utc::now();
+        let providers_v: Vec<Value> = snap
+            .quota_providers
+            .iter()
+            .map(|p| {
+                let buckets_v: Vec<Value> = p
+                    .buckets
+                    .iter()
+                    .map(|b| {
+                        json!({
+                            "id": b.id,
+                            "label": b.label,
+                            "remaining_pct": b.effective_remaining_pct(),
+                            "projected": b.is_projected(),
+                            "disabled": b.disabled,
+                            "reset_time_utc": b.reset_time_utc.map(|t| t.to_rfc3339()),
+                            "reset_in_seconds": b.live_remaining_secs(p.captured_at_utc, now_utc),
+                        })
+                    })
+                    .collect();
+                json!({
+                    "provider": p.provider.as_str(),
+                    "label": p.provider.label_full(),
+                    "provenance": p.provenance(now_utc).label_en(),
+                    "captured_at_utc": p.captured_at_utc.to_rfc3339(),
+                    "plan_tier": p.plan_tier,
+                    "model_display": p.model_display,
+                    "source_note": p.source_note,
+                    "credits_summary": p.credits_summary,
+                    "buckets": buckets_v,
+                })
+            })
+            .collect();
+        payload_obj.insert("quota_providers".into(), Value::Array(providers_v));
+    }
     if include_pricing {
         let pricing_v: Vec<Value> = snap
             .pricing_rows
