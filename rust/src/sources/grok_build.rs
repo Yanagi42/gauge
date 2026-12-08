@@ -943,23 +943,24 @@ fn parse_grok_session(
     if let Some(root) = root_obj {
         let mut emitted_from_turns = false;
         if let Some(raw_turns) = root.get("turns").and_then(Value::as_array) {
+            let usage_number = |pos: usize, ut: &serde_json::Map<String, Value>| {
+                let n = obj_u64(ut, "turnNumber");
+                if n == 0 { pos as u64 + 1 } else { n }
+            };
+            let max_usage = raw_turns.iter().enumerate().filter_map(|(pos, tv)| {
+                Some(usage_number(pos, tv.as_object()?))
+            }).max();
+            let one_based = !events.by_turn.contains_key(&0)
+                && max_usage.is_some_and(|n| events.by_turn.contains_key(&n));
             for (turn_pos, tv) in raw_turns.iter().enumerate() {
                 let Some(ut) = tv.as_object() else {
                     continue;
                 };
-                let tn_raw = obj_u64(ut, "turnNumber");
-                let turn_num = if tn_raw > 0 {
-                    tn_raw
-                } else {
-                    (turn_pos as u64) + 1
-                };
+                let turn_num = usage_number(turn_pos, ut);
                 let ended_ts = parse_timestamp_utc(ut.get("endedAt")).or(updated_ts);
 
-                // `events.jsonl` uses 0-based `turn_number` while `usage.json` uses 1-based `turnNumber`.
-                let trace = events
-                    .by_turn
-                    .get(&turn_num.saturating_sub(1))
-                    .or_else(|| events.by_turn.get(&turn_num));
+                let event_number = if one_based { Some(turn_num) } else { turn_num.checked_sub(1) };
+                let trace = event_number.and_then(|n| events.by_turn.get(&n));
 
                 let model_map = parse_model_usage_map(ut);
                 let entries: Vec<(String, UsageModelEntry)> = if !model_map.is_empty() {

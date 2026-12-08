@@ -51,7 +51,10 @@ pub use codex::{
     CodexCreditsSnapshot, CodexQuotaProvider, CodexRateLimitWindow, CodexRateLimitsSnapshot,
 };
 pub(crate) use io::{regular_file_sig, FileSig};
-pub use io::{atomic_write_file_with, atomic_write_json, default_companion_path, fmt_countdown};
+pub use io::{
+    atomic_write_file_with, atomic_write_json, default_companion_path, fmt_countdown,
+    with_state_file_lock,
+};
 pub use types::{
     friendly_bucket_label, select_primary_provider_bucket, ProviderQuotaSnapshot, QuotaBucket,
     QuotaBurnContext, QuotaFamily, QuotaFamilyBurn, QuotaProvenance, QuotaProvider,

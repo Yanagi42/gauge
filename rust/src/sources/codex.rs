@@ -2280,7 +2280,7 @@ fn parse_rollout_from_offset(
                         let output_tokens = raw_turn.output_tokens;
                         let reasoning_tokens = raw_turn.reasoning_output_tokens.min(output_tokens);
 
-                        if input_tokens + cache_read_tokens + output_tokens == 0 {
+                        if input_tokens == 0 && cache_read_tokens == 0 && output_tokens == 0 {
                             continue;
                         }
 

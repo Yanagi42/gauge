@@ -1208,7 +1208,8 @@ pub struct ConsoleDisplayPowerGuard {
 }
 
 #[repr(C)]
-struct GuidRaw {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct GuidRaw {
     data1: u32,
     data2: u16,
     data3: u16,
@@ -1219,7 +1220,6 @@ struct GuidRaw {
 struct PowerBroadcastSettingHeader {
     power_setting: GuidRaw,
     data_length: u32,
-    data: [u8; 4],
 }
 
 // {6FE69556-704A-47A0-8F24-C28D936FDA47} = GUID_CONSOLE_DISPLAY_STATE
@@ -1274,24 +1274,28 @@ impl Drop for ConsoleDisplayPowerGuard {
 
 /// Parses `PBT_POWERSETTINGCHANGE` `lparam` for `GUID_CONSOLE_DISPLAY_STATE`.
 /// Returns `Some(0)` when display is OFF, `Some(1)` when ON, `Some(2)` when dimmed.
-pub fn parse_console_display_state(lparam: LPARAM) -> Option<u32> {
-    if lparam.0 == 0 {
+///
+/// # Safety
+/// A non-null lparam must point to a readable 20-byte POWERBROADCAST_SETTING
+/// prefix followed by at least the number of initialized bytes it declares.
+pub unsafe fn parse_console_display_state(lparam: LPARAM) -> Option<u32> {
+    let p = lparam.0 as *const PowerBroadcastSettingHeader;
+    if p.is_null() {
         return None;
     }
-    unsafe {
-        let hdr = &*(lparam.0 as *const PowerBroadcastSettingHeader);
-        let g = &hdr.power_setting;
-        if g.data1 == GUID_CONSOLE_DISPLAY_STATE_RAW.data1
-            && g.data2 == GUID_CONSOLE_DISPLAY_STATE_RAW.data2
-            && g.data3 == GUID_CONSOLE_DISPLAY_STATE_RAW.data3
-            && g.data4 == GUID_CONSOLE_DISPLAY_STATE_RAW.data4
-            && hdr.data_length >= 4
-        {
-            Some(u32::from_le_bytes(hdr.data))
-        } else {
-            None
-        }
+    let header = unsafe { ptr::read_unaligned(p) };
+    if header.data_length < 4 || header.power_setting != GUID_CONSOLE_DISPLAY_STATE_RAW {
+        return None;
     }
+    let data = unsafe { ptr::read_unaligned(p.add(1).cast::<[u8; 4]>()) };
+    decode_console_display_state(&header.power_setting, &data)
+}
+
+pub fn decode_console_display_state(guid: &GuidRaw, payload: &[u8]) -> Option<u32> {
+    if *guid != GUID_CONSOLE_DISPLAY_STATE_RAW {
+        return None;
+    }
+    Some(u32::from_le_bytes(payload.get(..4)?.try_into().ok()?))
 }
 
 fn u16_eq_ascii_icase(units: &[u16], ascii: &[u8]) -> bool {
@@ -2286,12 +2290,14 @@ pub fn register_taskbar_created_msg() -> u32 {
 fn copy_utf16_fixed<const N: usize>(dst: &mut [u16; N], src: &str) {
     dst.fill(0);
     let mut i = 0usize;
-    for u in src.encode_utf16() {
-        if i + 1 >= N {
+    for ch in src.chars() {
+        let mut buf = [0; 2];
+        let units = ch.encode_utf16(&mut buf);
+        if i + units.len() >= N {
             break;
         }
-        dst[i] = u;
-        i += 1;
+        dst[i..i + units.len()].copy_from_slice(units);
+        i += units.len();
     }
 }
 
@@ -2892,6 +2898,21 @@ pub fn guard_topmost_windowpos(wp: &mut WINDOWPOS, topmost_enabled: bool) -> boo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn display_payload_and_utf16_boundaries() {
+        let payload = 2u32.to_le_bytes();
+        for n in 0..=4 {
+            assert_eq!(decode_console_display_state(&GUID_CONSOLE_DISPLAY_STATE_RAW, &payload[..n]), (n == 4).then_some(2));
+        }
+        let mut other = GUID_CONSOLE_DISPLAY_STATE_RAW;
+        other.data1 ^= 1;
+        assert_eq!(decode_console_display_state(&other, &payload), None);
+        let mut dst = [1u16; 128];
+        let prefix = "a".repeat(126);
+        copy_utf16_fixed(&mut dst, &format!("{prefix}😀"));
+        assert_eq!(String::from_utf16(&dst[..126]).unwrap(), prefix);
+        assert_eq!(&dst[126..], &[0, 0]);
+    }
     use super::*;
 
     #[test]
@@ -3290,16 +3311,25 @@ mod tests {
         assert!(!is_system_overlay_class_u16(&[]));
 
         // Console display power setting parser
-        let pbs = PowerBroadcastSettingHeader {
-            power_setting: GUID_CONSOLE_DISPLAY_STATE_RAW,
-            data_length: 4,
+        #[repr(C)]
+        struct TestPbs {
+            hdr: PowerBroadcastSettingHeader,
+            data: [u8; 4],
+        }
+        let pbs = TestPbs {
+            hdr: PowerBroadcastSettingHeader {
+                power_setting: GUID_CONSOLE_DISPLAY_STATE_RAW,
+                data_length: 4,
+            },
             data: 0u32.to_le_bytes(),
         };
+        // SAFETY: `pbs` is a live `#[repr(C)]` prefix + 4-byte payload matching `data_length == 4`.
         assert_eq!(
-            parse_console_display_state(LPARAM((&pbs as *const PowerBroadcastSettingHeader) as isize)),
+            unsafe { parse_console_display_state(LPARAM((&pbs as *const TestPbs) as isize)) },
             Some(0)
         );
-        assert_eq!(parse_console_display_state(LPARAM(0)), None);
+        // SAFETY: null `LPARAM(0)` is explicitly handled without dereferencing.
+        assert_eq!(unsafe { parse_console_display_state(LPARAM(0)) }, None);
     }
 
     #[test]

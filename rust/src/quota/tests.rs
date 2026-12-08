@@ -1230,5 +1230,52 @@ fn test_claude_statusline_safe_settings_install_uninstall_in_temp_dir() {
     assert!(install_claude_statusline_at(&settings, &exe, false).is_err());
     assert!(uninstall_claude_statusline_at(&settings).is_err());
 
+    // G-06: force-install over third-party followed by uninstall must preserve original pre-install backup.
+    let orig_claude_bytes = fs::read(&settings).unwrap();
+    let forced = install_claude_statusline_at(&settings, &exe, true).unwrap();
+    assert!(forced.replaced_third_party);
+    let pre_install_bak = claude_dir.join("settings.json.gauge.bak");
+    assert_eq!(fs::read(&pre_install_bak).unwrap(), orig_claude_bytes);
+    assert!(uninstall_claude_statusline_at(&settings).unwrap());
+    assert_eq!(
+        fs::read(&pre_install_bak).unwrap(),
+        orig_claude_bytes,
+        "Claude uninstall must not clobber original third-party settings.json.gauge.bak"
+    );
+    assert!(claude_dir.join("settings.json.gauge.uninstall.bak").is_file());
+
+    // Same G-06 check for Antigravity CLI settings.json.
+    let agy_dir = base.join("antigravity-cli");
+    fs::create_dir_all(&agy_dir).unwrap();
+    let agy_settings = agy_dir.join("settings.json");
+    let orig_agy = br#"{"statusLine":{"type":"command","command":"node third-party-agy.mjs"}}"#;
+    fs::write(&agy_settings, orig_agy).unwrap();
+    let forced_agy = install_cli_statusline_at(&agy_settings, &exe, true).unwrap();
+    assert!(forced_agy.replaced_third_party);
+    assert!(uninstall_cli_statusline_at(&agy_settings).unwrap());
+    assert_eq!(
+        fs::read(agy_dir.join("settings.json.gauge.bak")).unwrap(),
+        orig_agy,
+        "Antigravity uninstall must preserve original third-party settings.json.gauge.bak"
+    );
+    assert!(agy_dir.join("settings.json.gauge.uninstall.bak").is_file());
+
+    // E-03: Claude session_summary rounds 119_600 ms cleanly to 2m00s (never 1m60s).
+    let snap_round = ClaudeStatuslineSnapshot {
+        captured_at_utc: Utc::now(),
+        model_id: "claude-opus-4-6".into(),
+        model_display: "Opus 4.6".into(),
+        plan_tier: String::new(),
+        context_used_pct: None,
+        context_window_size: None,
+        session_cost_usd: None,
+        total_api_duration_ms: Some(119_600),
+        total_duration_ms: None,
+        five_hour: None,
+        seven_day: None,
+        extra_windows: Vec::new(),
+    };
+    assert_eq!(snap_round.session_summary().as_deref(), Some("API 2m00s"));
+
     let _ = fs::remove_dir_all(&base);
 }

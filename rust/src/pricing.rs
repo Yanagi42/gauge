@@ -86,6 +86,9 @@ impl ModelRate {
         } else {
             0.0
         };
+        if ![input_usd, cache_read_usd, cache_write_usd, output_usd, cache_saved_usd].iter().all(|x| x.is_finite()) {
+            return CostBreakdown::unpriced();
+        }
         CostBreakdown {
             input_usd,
             cache_read_usd,
@@ -1294,15 +1297,32 @@ impl PricingCatalog {
         date: Option<NaiveDate>,
         native_usd: f64,
     ) -> CostBreakdown {
+        let ctx = input_tokens
+            .saturating_add(cache_read_tokens)
+            .saturating_add(cache_write_tokens);
+        self.breakdown_from_native_usd_with_ctx(model, input_tokens, cache_read_tokens, cache_write_tokens,
+            cache_write_1h_tokens, output_tokens, date, native_usd, ctx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn breakdown_from_native_usd_with_ctx(
+        &self,
+        model: &str,
+        input_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        cache_write_1h_tokens: u64,
+        output_tokens: u64,
+        date: Option<NaiveDate>,
+        native_usd: f64,
+        ctx: u64,
+    ) -> CostBreakdown {
         if !native_usd.is_finite() || native_usd < 0.0 {
             return CostBreakdown::unpriced();
         }
         if native_usd == 0.0 {
             return CostBreakdown::default();
         }
-        let ctx = input_tokens
-            .saturating_add(cache_read_tokens)
-            .saturating_add(cache_write_tokens);
         if let Some(rate) = self.resolve_rate(model, ctx, date) {
             let cw_1h = cache_write_1h_tokens.min(cache_write_tokens);
             let cw_5m = cache_write_tokens.saturating_sub(cw_1h);
@@ -1672,6 +1692,11 @@ fn parse_litellm_rate_entry(
         (None, None)
     };
 
+    if std::iter::once(base).chain(long_rate).any(|rate| {
+        [rate.input, rate.cache_read, rate.cache_write, rate.output].iter().any(|v| !v.is_finite())
+    }) {
+        return None;
+    }
     Some((base, long_threshold, long_rate))
 }
 
@@ -1918,6 +1943,12 @@ pub fn fmt_usd_axis(v: f64, max_v: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn oversized_litellm_rate_is_rejected() {
+        let rules = parse_litellm_rules_json(r#"{"huge":{"input_cost_per_token":1e308,"output_cost_per_token":1}}"#);
+        assert!(rules.is_empty());
+        assert_eq!(ModelRate::new(f64::INFINITY, 0.0, 0.0, 1.0).calculate(0, 0, 0, 1).unpriced_calls, 1);
+    }
     use super::*;
 
     #[test]

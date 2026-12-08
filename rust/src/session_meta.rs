@@ -34,6 +34,7 @@ pub struct SessionMetaStore {
     sig: Option<FileSig>,
     entries: HashMap<String, SessionUserMeta>,
     extra_fields: HashMap<String, Map<String, Value>>,
+    root_extras: Map<String, Value>,
     changed_since_scan: bool,
 }
 
@@ -44,6 +45,7 @@ impl SessionMetaStore {
             sig: None,
             entries: HashMap::new(),
             extra_fields: HashMap::new(),
+            root_extras: Map::new(),
             changed_since_scan: false,
         };
         store.refresh();
@@ -85,20 +87,22 @@ impl SessionMetaStore {
         self.sig = sig;
         match sig {
             None => {
-                let had = !self.entries.is_empty() || !self.extra_fields.is_empty();
+                let had = !self.entries.is_empty() || !self.extra_fields.is_empty() || !self.root_extras.is_empty();
                 self.entries.clear();
                 self.extra_fields.clear();
+                self.root_extras.clear();
                 local_changed || had
             }
             Some(_) => {
                 if let Ok(mut f) = File::open(path) {
                     let mut text = String::new();
                     if f.read_to_string(&mut text).is_ok() {
-                        if let Some((parsed_entries, parsed_extras)) =
+                        if let Some((parsed_entries, parsed_extras, root_extras)) =
                             parse_session_meta_with_extras(&text)
                         {
                             let disk_changed =
-                                self.entries != parsed_entries || self.extra_fields != parsed_extras;
+                                self.entries != parsed_entries || self.extra_fields != parsed_extras || self.root_extras != root_extras;
+                            self.root_extras = root_extras;
                             self.entries = parsed_entries;
                             self.extra_fields = parsed_extras;
                             return local_changed || disk_changed;
@@ -222,10 +226,9 @@ impl SessionMetaStore {
             sessions_map.insert(cid.clone(), Value::Object(obj));
         }
 
-        let root = json!({
-            "schema_version": 1,
-            "sessions": Value::Object(sessions_map),
-        });
+        let mut root = self.root_extras.clone();
+        root.insert("schema_version".into(), json!(1));
+        root.insert("sessions".into(), Value::Object(sessions_map));
         let text = serde_json::to_string_pretty(&root)
             .map_err(|e| format!("序列化 session_meta.json 失败: {e}"))?;
         atomic_write_json(&path, &format!("{text}\n"))?;
@@ -235,18 +238,19 @@ impl SessionMetaStore {
 }
 
 pub fn parse_session_meta_json(text: &str) -> Option<HashMap<String, SessionUserMeta>> {
-    parse_session_meta_with_extras(text).map(|(entries, _)| entries)
+    parse_session_meta_with_extras(text).map(|(entries, _, _)| entries)
 }
 
 fn parse_session_meta_with_extras(
     text: &str,
-) -> Option<(HashMap<String, SessionUserMeta>, HashMap<String, Map<String, Value>>)> {
+) -> Option<(HashMap<String, SessionUserMeta>, HashMap<String, Map<String, Value>>, Map<String, Value>)> {
     let val: Value = serde_json::from_str(text).ok()?;
-    let root = val.as_object()?;
-    let sessions = match root.get("sessions") {
+    let Value::Object(mut root) = val else { return None };
+    root.remove("schema_version");
+    let sessions = match root.remove("sessions") {
         Some(Value::Object(map)) => map,
         Some(_) => return None,
-        None => return Some((HashMap::new(), HashMap::new())),
+        None => return Some((HashMap::new(), HashMap::new(), root)),
     };
 
     let mut entries = HashMap::new();
@@ -281,7 +285,7 @@ fn parse_session_meta_with_extras(
             entries.insert(cid_trim.to_string(), meta);
         }
     }
-    Some((entries, extras))
+    Some((entries, extras, root))
 }
 
 #[cfg(test)]
@@ -363,6 +367,10 @@ mod tests {
 
         let saved_text = fs::read_to_string(&path).unwrap();
         let v: Value = serde_json::from_str(&saved_text).unwrap();
+        assert_eq!(v["future_root_flag"], true);
+        assert!(!store.set_pinned("sess-f", false).unwrap());
+        let unpinned: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(unpinned["future_root_flag"], true);
         let obj = v["sessions"]["sess-f"].as_object().unwrap();
         assert_eq!(obj["pinned"], json!(true));
         assert_eq!(obj["note"], json!("Phase 2 note"));

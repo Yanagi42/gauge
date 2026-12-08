@@ -49,28 +49,12 @@ fn atomic_replace_file(tmp: &Path, dst: &Path) -> Result<(), String> {
             MOVEFILE_REPLACE_EXISTING,
         )
     };
-    if ok.is_ok() {
-        return Ok(());
-    }
-    // Fallback only if cross-volume or transient lock blocks MoveFileExW.
-    fs::copy(tmp, dst).map_err(|e| {
-        let _ = fs::remove_file(tmp);
-        format!("覆盖保存失败: {e}")
-    })?;
-    let _ = fs::remove_file(tmp);
-    Ok(())
+    ok.map_err(|e| format!("覆盖保存失败: {e}"))
 }
 
 #[cfg(not(windows))]
 fn atomic_replace_file(tmp: &Path, dst: &Path) -> Result<(), String> {
-    if fs::rename(tmp, dst).is_err() {
-        fs::copy(tmp, dst).map_err(|e| {
-            let _ = fs::remove_file(tmp);
-            format!("覆盖保存失败: {e}")
-        })?;
-        let _ = fs::remove_file(tmp);
-    }
-    Ok(())
+    fs::rename(tmp, dst).map_err(|e| e.to_string())
 }
 
 /// Streams content into a temp file and atomically replaces `path` (never touches agent dirs).
@@ -78,6 +62,18 @@ pub fn atomic_write_file_with<F>(path: &Path, sync: bool, write_fn: F) -> Result
 where
     F: FnOnce(&mut BufWriter<File>) -> Result<(), String>,
 {
+    atomic_write_with_hooks(path, sync, write_fn, File::sync_all, atomic_replace_file)
+}
+
+fn atomic_write_with_hooks(
+    path: &Path,
+    sync: bool,
+    write_fn: impl FnOnce(&mut BufWriter<File>) -> Result<(), String>,
+    sync_file: impl FnOnce(&File) -> std::io::Result<()>,
+    replace: impl FnOnce(&Path, &Path) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(format!("拒绝写入符号链接: {}", path.display()));
@@ -88,26 +84,50 @@ where
             fs::create_dir_all(parent).map_err(|e| format!("无法创建目录: {e}"))?;
         }
     }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    {
-        let f = File::create(&tmp).map_err(|e| format!("无法创建临时文件: {e}"))?;
-        let mut bw = BufWriter::with_capacity(64 * 1024, f);
-        if let Err(err) = write_fn(&mut bw) {
-            drop(bw);
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
+    let (tmp, file) = loop {
+        let mut name = path.file_name().ok_or("missing file name")?.to_owned();
+        name.push(format!(".tmp.{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let tmp = path.with_file_name(name);
+        match File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
         }
-        bw.flush().map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("写入失败: {e}")
-        })?;
+    };
+    let result = (|| {
+        let mut bw = BufWriter::with_capacity(64 * 1024, file);
+        write_fn(&mut bw)?;
+        let inner = bw.into_inner().map_err(|e| e.to_string())?;
         if sync {
-            if let Ok(inner) = bw.into_inner() {
-                let _ = inner.sync_all();
-            }
+            sync_file(&inner).map_err(|e| e.to_string())?;
         }
+        drop(inner);
+        replace(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
     }
-    atomic_replace_file(&tmp, path)
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_sync_or_replace_preserves_destination() {
+        let path = std::env::temp_dir().join(format!("gauge_io_failure_{}", std::process::id()));
+        fs::write(&path, b"original").unwrap();
+        for fail_sync in [true, false] {
+            let result = atomic_write_with_hooks(&path, true,
+                |w| w.write_all(b"new").map_err(|e| e.to_string()),
+                |_| if fail_sync { Err(std::io::Error::other("sync")) } else { Ok(()) },
+                |_, _| { assert!(!fail_sync); Err("replace".into()) });
+            assert!(result.is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+        }
+        fs::remove_file(path).unwrap();
+    }
 }
 
 /// Atomic file write in the application's own directory (never touches `~/.gemini`).
@@ -116,6 +136,86 @@ pub fn atomic_write_json(path: &Path, text: &str) -> Result<(), String> {
         w.write_all(text.as_bytes())
             .map_err(|e| format!("写入失败: {e}"))
     })
+}
+
+fn state_lock_key_hash(path: &Path) -> u64 {
+    let canonical = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            if let Ok(canon_parent) = fs::canonicalize(parent) {
+                canon_parent.join(name)
+            } else {
+                path.to_path_buf()
+            }
+        }
+        _ => path.to_path_buf(),
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in canonical.to_string_lossy().to_ascii_lowercase().as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Serializes cross-process and cross-thread read-merge-save critical sections for a
+/// companion state file (e.g. `statusline_state.json`, `claude_statusline_state.json`)
+/// without creating extra lock files on disk.
+#[cfg(windows)]
+pub fn with_state_file_lock<R>(path: &Path, f: impl FnOnce() -> R) -> R {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+
+    struct MutexGuard {
+        handle: HANDLE,
+        acquired: bool,
+    }
+    impl Drop for MutexGuard {
+        fn drop(&mut self) {
+            if self.acquired {
+                // SAFETY: `self.handle` is a valid mutex handle owned by this thread via `WaitForSingleObject`.
+                let _ = unsafe { ReleaseMutex(self.handle) };
+            }
+            // SAFETY: `self.handle` was created by `CreateMutexW` and is closed exactly once on drop.
+            let _ = unsafe { CloseHandle(self.handle) };
+        }
+    }
+
+    let name = format!("Local\\GaugeStateLock_{:016x}", state_lock_key_hash(path));
+    let wide: Vec<u16> = std::ffi::OsStr::new(&name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string valid for the synchronous `CreateMutexW` call.
+    let guard = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }
+        .ok()
+        .filter(|h| !h.is_invalid() && !h.0.is_null())
+        .map(|handle| {
+            // SAFETY: `handle` is a live mutex returned by `CreateMutexW`; timeout is bounded to 5s.
+            let wait = unsafe { WaitForSingleObject(handle, 5_000) };
+            let acquired = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
+            MutexGuard { handle, acquired }
+        });
+    let out = f();
+    drop(guard);
+    out
+}
+
+#[cfg(not(windows))]
+pub fn with_state_file_lock<R>(path: &Path, f: impl FnOnce() -> R) -> R {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    static LOCKS: OnceLock<Mutex<HashMap<u64, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = state_lock_key_hash(path);
+    let mu = {
+        let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+    };
+    let _lock = mu.lock().unwrap_or_else(|e| e.into_inner());
+    f()
 }
 
 pub fn fmt_countdown(secs: i64) -> String {

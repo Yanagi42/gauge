@@ -500,22 +500,39 @@ impl SafeFs {
     /// (warm cached path that was stat'd without `canonicalize`), re-verifies symlink status and
     /// canonical root containment on the open handle immediately before returning.
     pub fn open_for_read(&mut self, path: &Path, freshly_canonicalized: bool) -> Option<File> {
+        self.open_for_read_with(path, freshly_canonicalized, |fh, root| {
+            #[cfg(windows)]
+            { verify_handle_inside_canon_root(fh, root) }
+            #[cfg(not(windows))]
+            {
+                let _ = fh;
+                freshly_canonicalized || fs::canonicalize(path).is_ok_and(|p| p.starts_with(root))
+            }
+        })
+    }
+
+    fn open_for_read_with(
+        &mut self, path: &Path, freshly_canonicalized: bool,
+        verify: impl FnOnce(&File, &Path) -> bool,
+    ) -> Option<File> {
         if !self.verified_paths.contains(path) {
             return None;
         }
         if !freshly_canonicalized {
             self.refresh_root();
-            let Some(canon_root) = self.canon_root.clone() else {
-                self.verified_paths.remove(path);
-                return None;
-            };
-            let Some((_, fh)) = open_and_verify_file_under_canon_root(path, &canon_root) else {
-                self.verified_paths.remove(path);
-                return None;
-            };
-            return Some(fh);
         }
-        File::open(path).ok()
+        let result = (|| {
+            let root = self.canon_root.as_deref()?;
+            if !freshly_canonicalized {
+                stat_regular_file_fast(path)?;
+            }
+            let fh = File::open(path).ok()?;
+            verify(&fh, root).then_some(fh)
+        })();
+        if result.is_none() {
+            self.verified_paths.remove(path);
+        }
+        result
     }
 
     /// Opens a verified regular file strictly read-only, re-checking symlink status and canonical
@@ -585,7 +602,7 @@ impl SafeFs {
 
 /// Compact signature of a session's final turn used for lossless `archive.json` change detection
 /// without keeping historical `TurnRecord` arrays in RAM.
-pub type LastTurnArchiveSig = (u64, u64, u64, u64, u64, u64, Option<u32>, u64, usize);
+pub type LastTurnArchiveSig = (u64, u64, u64, u64, u64, u64, Option<u32>, u64, usize, Option<u16>, Option<u64>, bool);
 
 /// Context-size pricing tier matching all built-in long-context thresholds (`100_000` and `200_000`).
 #[inline]
@@ -661,7 +678,7 @@ impl SummaryBucket {
             CostCalcMode::Calculate => self.price(pricing),
             CostCalcMode::Display => {
                 if self.has_native_cost {
-                    pricing.breakdown_from_native_usd(
+                    pricing.breakdown_from_native_usd_with_ctx(
                         &self.price_model,
                         self.input_tokens,
                         self.cache_read_tokens,
@@ -669,7 +686,7 @@ impl SummaryBucket {
                         self.cache_write_1h_tokens,
                         self.output_tokens,
                         self.local_date,
-                        self.native_cost_usd,
+                        self.native_cost_usd, ctx_sample_for_tier(self.ctx_tier, self.peak_context),
                     )
                 } else {
                     CostBreakdown {
@@ -680,7 +697,7 @@ impl SummaryBucket {
             }
             CostCalcMode::Auto => {
                 if self.has_native_cost {
-                    pricing.breakdown_from_native_usd(
+                    pricing.breakdown_from_native_usd_with_ctx(
                         &self.price_model,
                         self.input_tokens,
                         self.cache_read_tokens,
@@ -688,7 +705,7 @@ impl SummaryBucket {
                         self.cache_write_1h_tokens,
                         self.output_tokens,
                         self.local_date,
-                        self.native_cost_usd,
+                        self.native_cost_usd, ctx_sample_for_tier(self.ctx_tier, self.peak_context),
                     )
                 } else {
                     self.price(pricing)
@@ -760,6 +777,9 @@ pub fn last_turn_archive_sig_from(t: &TurnRecord, tools_len: usize) -> LastTurnA
         t.gen_secs(),
         t.thinking_chars(),
         tools_len,
+        t.gen_ds(),
+        t.native_cost_usd().map(|nc| (nc * 1_000_000.0).round() as u64),
+        t.is_stream_decode_tps(),
     )
 }
 
@@ -2376,6 +2396,16 @@ pub fn decode_file_uri(uri: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rejecting_open_handle_evicts_cold_and_warm_paths() {
+        let path = std::env::current_exe().unwrap();
+        let mut safe = SafeFs::new(path.parent().unwrap().to_owned());
+        for cold in [true, false] {
+            safe.is_safe_regular_file(&path).unwrap();
+            assert!(safe.open_for_read_with(&path, cold, |_, _| false).is_none());
+            assert!(!safe.verified_paths.contains(&path));
+        }
+    }
     use super::*;
     use serde_json::json;
 

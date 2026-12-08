@@ -112,19 +112,7 @@ fn compute_meta_hash(
 }
 
 fn last_turn_sig(turns: &[TurnRecord]) -> Option<LastTurnSig> {
-    turns.last().map(|t| {
-        (
-            t.output_tokens(),
-            t.input_tokens(),
-            t.cache_read_tokens(),
-            t.cache_write_tokens(),
-            t.cache_write_1h_tokens(),
-            t.reasoning_tokens(),
-            t.gen_secs(),
-            t.thinking_chars(),
-            t.tool_count(),
-        )
-    })
+    turns.last().map(|t| last_turn_archive_sig_from(t, t.tool_count()))
 }
 
 fn sig_from_session(s: &SessionInfo) -> LiveArchiveSig {
@@ -431,6 +419,26 @@ fn shard_for_session_with_summary(
     ShardId::from_opt_utc(ts)
 }
 
+// Skip session values while extracting the optional schema-v1 write timestamp.
+fn shard_timestamp(bytes: &[u8]) -> Option<DateTime<Utc>> {
+    struct Timestamp;
+    impl<'de> Visitor<'de> for Timestamp {
+        type Value = Option<DateTime<Utc>>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("archive object") }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut timestamp = None;
+            while let Some(KeyStr(k)) = map.next_key()? {
+                if k == "updated_at" {
+                    let OptFlexString(value) = map.next_value()?;
+                    timestamp = value.and_then(|s| s.parse().ok());
+                } else { map.next_value::<IgnoredAny>()?; }
+            }
+            Ok(timestamp)
+        }
+    }
+    serde_json::Deserializer::from_slice(bytes).deserialize_map(Timestamp).ok().flatten()
+}
+
 fn shard_for_archived(a: &ArchivedSession) -> ShardId {
     shard_for_turns(&a.turns)
 }
@@ -470,6 +478,7 @@ pub struct UsageArchive {
     /// Full-turn `persist_dirty_shards` refuses to overwrite any shard in this set (fail-closed)
     /// until recovery succeeds, preventing silent data loss of unrecovered entries.
     unrecovered_shards: HashSet<ShardId>,
+    shard_updated_at: HashMap<ShardId, DateTime<Utc>>,
     /// Vanished live session keys whose recovery from disk failed and must be retried.
     pending_vanished_recovery: HashSet<(AgentFamily, String)>,
     /// Old-month shard keys awaiting safe prune AFTER the moved session was confirmed written to
@@ -502,6 +511,7 @@ impl UsageArchive {
             on_disk_locs: ShardMap::default(),
             dirty_shards: HashSet::new(),
             unrecovered_shards: HashSet::new(),
+            shard_updated_at: HashMap::new(),
             pending_vanished_recovery: HashSet::new(),
             pending_prunes: HashMap::new(),
             legacy_pending_migration: false,
@@ -524,6 +534,7 @@ impl UsageArchive {
             self.on_disk_locs.clear();
             self.dirty_shards.clear();
             self.unrecovered_shards.clear();
+            self.shard_updated_at.clear();
             self.pending_vanished_recovery.clear();
             self.pending_prunes.clear();
             self.legacy_pending_migration = false;
@@ -821,7 +832,7 @@ impl UsageArchive {
         }
         // Clear `unrecovered_shards` for any shard that no longer has a read/parse error
         // AND has no remaining pending vanished keys pointing to it.
-        if !self.unrecovered_shards.is_empty() {
+        if only_keys.is_none() && !self.unrecovered_shards.is_empty() {
             let still_pending_shards: HashSet<ShardId> = self
                 .pending_vanished_recovery
                 .iter()
@@ -831,7 +842,7 @@ impl UsageArchive {
                 })
                 .collect();
             self.unrecovered_shards
-                .retain(|sid| failed_shards.contains(sid) || still_pending_shards.contains(sid));
+                .retain(|sid| !clean_locs.contains(&DiskLoc::Shard(*sid)) || failed_shards.contains(sid) || still_pending_shards.contains(sid));
         }
 
         self.cached_backfill_dirty = true;
@@ -846,102 +857,109 @@ impl UsageArchive {
     /// - For pruned historical keys NOT in `live_keys`, materializes full `ArchivedSession`s for backfill.
     /// - Marks any unreadable/corrupt shard in `unrecovered_shards` so full-turn persist fails closed.
     fn load_initial_filtered(&mut self, live_keys: &HashSet<(AgentFamily, &str)>) {
-        self.loaded = true;
-        let (sources, legacy_exists) = self.archive_read_sources();
-        self.legacy_pending_migration = legacy_exists;
-        for (loc, path) in sources {
-            let Ok(bytes) = std::fs::read(&path) else {
-                if let DiskLoc::Shard(sid) = loc {
-                    self.unrecovered_shards.insert(sid);
-                }
-                continue;
-            };
-            let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-            let mut de = serde_json::Deserializer::from_slice(slice);
-            let mut mismatched: HashSet<(AgentFamily, String)> = HashSet::new();
-            let seed = ArchiveInitialRootSeed {
-                live_keys,
-                loc,
-                archived_only: &mut self.archived_only,
-                live_sigs: &mut self.live_sigs,
-                on_disk_locs: &mut self.on_disk_locs,
-                mismatched: &mut mismatched,
-            };
-            if de::DeserializeSeed::deserialize(seed, &mut de).is_err() {
-                if let DiskLoc::Shard(sid) = loc {
-                    self.unrecovered_shards.insert(sid);
-                }
-                continue;
-            }
-            if !mismatched.is_empty() {
-                let mut de2 = serde_json::Deserializer::from_slice(slice);
-                let seed2 = ArchiveRootSeed {
-                    only_keys: Some(&mismatched),
-                    loc,
-                    out: &mut self.archived_only,
-                    on_disk_locs: &mut self.on_disk_locs,
-                };
-                if de::DeserializeSeed::deserialize(seed2, &mut de2).is_err() {
-                    if let DiskLoc::Shard(sid) = loc {
-                        self.unrecovered_shards.insert(sid);
-                    }
-                }
-            }
-        }
-        self.archived_only.shrink_to_fit();
-        self.cached_backfill_dirty = true;
+        self.load_initial(live_keys, false);
     }
 
-    /// Summary-only initial load: computes ONLY 48-byte `LiveArchiveSig` for live keys and compact
-    /// `ArchivedSessionSummary` (~200 B/session, zero historical `TurnRecord`s) for pruned keys.
     fn load_initial_filtered_summary(&mut self, live_keys: &HashSet<(AgentFamily, &str)>) {
+        self.load_initial(live_keys, true);
+    }
+
+    fn load_initial(&mut self, live_keys: &HashSet<(AgentFamily, &str)>, summary: bool) {
         self.loaded = true;
         let (sources, legacy_exists) = self.archive_read_sources();
         self.legacy_pending_migration = legacy_exists;
         let mut tz_cache = LocalTzCache::new();
         for (loc, path) in sources {
-            let Ok(bytes) = std::fs::read(&path) else {
+            if !self.load_initial_shard(loc, &path, live_keys, summary, &mut tz_cache) {
                 if let DiskLoc::Shard(sid) = loc {
                     self.unrecovered_shards.insert(sid);
-                }
-                continue;
-            };
-            let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-            let mut de = serde_json::Deserializer::from_slice(slice);
-            let mut mismatched: HashSet<(AgentFamily, String)> = HashSet::new();
-            let seed = ArchiveInitialSummaryRootSeed {
-                live_keys,
-                loc,
-                archived_summaries: &mut self.archived_summaries,
-                live_sigs: &mut self.live_sigs,
-                on_disk_locs: &mut self.on_disk_locs,
-                mismatched: &mut mismatched,
-                tz_cache: &mut tz_cache,
-            };
-            if de::DeserializeSeed::deserialize(seed, &mut de).is_err() {
-                if let DiskLoc::Shard(sid) = loc {
-                    self.unrecovered_shards.insert(sid);
-                }
-                continue;
-            }
-            if !mismatched.is_empty() {
-                let mut de2 = serde_json::Deserializer::from_slice(slice);
-                let seed2 = ArchiveSummaryRootSeed {
-                    only_keys: Some(&mismatched),
-                    loc,
-                    out: &mut self.archived_summaries,
-                    on_disk_locs: &mut self.on_disk_locs,
-                    tz_cache: &mut tz_cache,
-                };
-                if de::DeserializeSeed::deserialize(seed2, &mut de2).is_err() {
-                    if let DiskLoc::Shard(sid) = loc {
-                        self.unrecovered_shards.insert(sid);
-                    }
                 }
             }
         }
-        self.archived_summaries.shrink_to_fit();
         self.cached_backfill_dirty = true;
+    }
+
+    fn load_initial_shard(&mut self, loc: DiskLoc, path: &Path,
+        live_keys: &HashSet<(AgentFamily, &str)>, summary: bool, tz_cache: &mut LocalTzCache,
+    ) -> bool {
+        let Ok(bytes) = std::fs::read(path) else { return false };
+        let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        let mut de = serde_json::Deserializer::from_slice(slice);
+        let mut locs = ShardMap::default();
+        let mut sigs = LiveSigMap::default();
+        let mut full = HashMap::new();
+        let mut summaries = HashMap::new();
+        let mut mismatched = HashSet::new();
+        let result = if summary {
+            de::DeserializeSeed::deserialize(ArchiveInitialSummaryRootSeed {
+                live_keys, loc, archived_summaries: &mut summaries, live_sigs: &mut sigs,
+                on_disk_locs: &mut locs, mismatched: &mut mismatched, tz_cache,
+            }, &mut de)
+        } else {
+            de::DeserializeSeed::deserialize(ArchiveInitialRootSeed {
+                live_keys, loc, archived_only: &mut full, live_sigs: &mut sigs,
+                on_disk_locs: &mut locs, mismatched: &mut mismatched,
+            }, &mut de)
+        };
+        if result.is_err() || de.end().is_err() { return false; }
+        if !mismatched.is_empty() {
+            let mut de = serde_json::Deserializer::from_slice(slice);
+            let result = if summary {
+                de::DeserializeSeed::deserialize(ArchiveSummaryRootSeed {
+                    only_keys: Some(&mismatched), loc, out: &mut summaries,
+                    on_disk_locs: &mut locs, tz_cache,
+                }, &mut de)
+            } else {
+                de::DeserializeSeed::deserialize(ArchiveRootSeed {
+                    only_keys: Some(&mismatched), loc, out: &mut full, on_disk_locs: &mut locs,
+                }, &mut de)
+            };
+            if result.is_err() { return false; }
+        }
+        if let DiskLoc::Shard(sid) = loc {
+            if let Some(ts) = shard_timestamp(slice) { self.shard_updated_at.insert(sid, ts); }
+        }
+
+        for (slot, keys) in locs.by_family.into_iter().enumerate() {
+            for (cid, _) in keys {
+                let key = (slot_family(slot), cid);
+                if let (Some(DiskLoc::Shard(old)), DiskLoc::Shard(new)) =
+                    (self.on_disk_locs.get(key.0, &key.1), loc)
+                {
+                    if old != new {
+                        let count = |sigs: &LiveSigMap, full: &HashMap<_, ArchivedSession>,
+                                     summaries: &HashMap<_, ArchivedSessionSummary>| {
+                            sigs.by_family[slot].get(&key.1).map(|s| s.turns_len)
+                                .or_else(|| full.get(&key).map(|a| a.turns.len()))
+                                .or_else(|| summaries.get(&key).map(|a| a.summary.turns_count))
+                                .unwrap_or(0)
+                        };
+                        let old_rank = (self.shard_updated_at.get(&old), count(&self.live_sigs, &self.archived_only, &self.archived_summaries), old);
+                        let new_rank = (self.shard_updated_at.get(&new), count(&sigs, &full, &summaries), new);
+                        let loser = if new_rank > old_rank { old } else { new };
+                        self.pending_prunes.entry(loser).or_default().insert(key.clone());
+                        self.dirty_shards.insert(loser);
+                        if loser == new { continue; }
+                    }
+                }
+                self.on_disk_locs.insert(key.clone(), loc);
+                if let Some(sig) = sigs.by_family[slot].remove(&key.1) {
+                    self.live_sigs.insert(key.clone(), sig);
+                }
+                if let Some(entry) = full.remove(&key) { self.archived_only.insert(key.clone(), entry); }
+                if let Some(entry) = summaries.remove(&key) { self.archived_summaries.insert(key, entry); }
+            }
+        }
+        true
+    }
+
+    fn next_shard_timestamp(&self) -> Result<DateTime<Utc>, String> {
+        let now = Utc::now();
+        if let Some(&latest) = self.shard_updated_at.values().max().filter(|&&ts| ts >= now) {
+            latest.checked_add_signed(chrono::Duration::milliseconds(1)).ok_or_else(|| "archive timestamp exhausted".into())
+        } else {
+            Ok(now)
+        }
     }
 
     /// Recovers specific vanished sessions from their target shard(s) as compact
@@ -1127,7 +1145,8 @@ impl UsageArchive {
             // Recover vanished sessions from their target shard(s) into `archived_only` so zero history is lost.
             let _ = self.load(Some(&vanished_on_disk));
             self.cached_backfill_dirty = true;
-        } else if !self.unrecovered_shards.is_empty() {
+        }
+        if !self.unrecovered_shards.is_empty() {
             self.retry_unrecovered_shards_full(&live_keys);
         }
 
@@ -1451,12 +1470,13 @@ impl UsageArchive {
             .collect();
         ordered_phase1.sort_unstable();
 
-        let updated_at = Utc::now().to_rfc3339();
         let mut any_shard_written = false;
         let mut any_failure = false;
 
         // ---------- Phase 1: Write receiving/updated shards (never pruning old moves yet) ----------
         for shard_id in ordered_phase1 {
+            let ts = self.next_shard_timestamp()?;
+            let updated_at = ts.to_rfc3339();
             let shard_path = shard_id.path_in(&shard_dir);
             let (existing_bytes, existing_spans) =
                 match read_existing_shard_spans_fail_closed(&shard_path) {
@@ -1503,6 +1523,8 @@ impl UsageArchive {
                 let mut key_buf = String::new();
                 for key in &sorted_keys {
                     let (family, cid) = (key.0, key.1.as_str());
+                    if self.pending_prunes.get(&shard_id).is_some_and(|keys| keys.contains(key))
+                        && !live_sig_map.contains_key(key) { continue; }
                     let raw_span = existing_spans.get(key).copied();
                     let is_live_for_shard = live_sig_map.contains_key(key);
                     let need_fresh = is_live_for_shard
@@ -1561,6 +1583,7 @@ impl UsageArchive {
 
             match write_res {
                 Ok(()) => {
+                    self.shard_updated_at.insert(shard_id, ts);
                     any_shard_written = true;
                     for key in shard_persisted_live {
                         self.dirty_live_keys.remove(&key);
@@ -1669,6 +1692,7 @@ impl UsageArchive {
                 continue;
             }
 
+            let updated_at = self.shard_updated_at.get(&old_shard).copied().unwrap_or_else(Utc::now).to_rfc3339();
             let prune_write = atomic_write_file_with(&shard_path, sync_disk, |bw| {
                 write_raw_passthrough_shard(bw, &remaining_keys, &updated_at, |key| {
                     existing_spans
@@ -1731,34 +1755,8 @@ impl UsageArchive {
         let to_retry: Vec<ShardId> = self.unrecovered_shards.iter().copied().collect();
         for sid in to_retry {
             let path = sid.path_in(&shard_dir);
-            let Ok(bytes) = std::fs::read(&path) else {
+            if !self.load_initial_shard(DiskLoc::Shard(sid), &path, live_keys, false, &mut LocalTzCache::new()) {
                 continue;
-            };
-            let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-            let mut de = serde_json::Deserializer::from_slice(slice);
-            let mut mismatched: HashSet<(AgentFamily, String)> = HashSet::new();
-            let seed = ArchiveInitialRootSeed {
-                live_keys,
-                loc: DiskLoc::Shard(sid),
-                archived_only: &mut self.archived_only,
-                live_sigs: &mut self.live_sigs,
-                on_disk_locs: &mut self.on_disk_locs,
-                mismatched: &mut mismatched,
-            };
-            if de::DeserializeSeed::deserialize(seed, &mut de).is_err() {
-                continue;
-            }
-            if !mismatched.is_empty() {
-                let mut de2 = serde_json::Deserializer::from_slice(slice);
-                let seed2 = ArchiveRootSeed {
-                    only_keys: Some(&mismatched),
-                    loc: DiskLoc::Shard(sid),
-                    out: &mut self.archived_only,
-                    on_disk_locs: &mut self.on_disk_locs,
-                };
-                if de::DeserializeSeed::deserialize(seed2, &mut de2).is_err() {
-                    continue;
-                }
             }
             self.unrecovered_shards.remove(&sid);
             self.cached_backfill_dirty = true;
@@ -1819,7 +1817,7 @@ impl UsageArchive {
         let mut by_shard: HashMap<ShardId, Vec<((AgentFamily, &str), ArchiveWriteRef<'_>)>> =
             HashMap::new();
         let mut receiving_shards: HashSet<ShardId> = HashSet::new();
-        let mut outgoing_dests_by_old_shard: HashMap<ShardId, HashSet<ShardId>> = HashMap::new();
+        let mut outgoing_dests_by_old_shard: HashMap<ShardId, Vec<((AgentFamily, String), ShardId)>> = HashMap::new();
 
         for item in live_sessions {
             let s = item.borrow();
@@ -1837,7 +1835,7 @@ impl UsageArchive {
                     outgoing_dests_by_old_shard
                         .entry(old_shard)
                         .or_default()
-                        .insert(target_shard);
+                        .push(((family, cid.to_owned()), target_shard));
                 }
             }
             live_by_key.insert((family, cid), (s, target_shard));
@@ -1878,52 +1876,74 @@ impl UsageArchive {
             )
         });
 
-        let updated_at = Utc::now().to_rfc3339();
-        let mut succeeded_shards: HashSet<ShardId> = HashSet::new();
+        let mut succeeded_shards = HashSet::new();
         let mut any_failure = false;
-
+        let mut sources_to_prune = Vec::new();
         for shard_id in ordered_shards {
-            // Fail-closed: never overwrite or delete a shard with unrecovered disk entries!
             if self.unrecovered_shards.contains(&shard_id) {
                 any_failure = true;
                 continue;
             }
-            // Fail-closed: never prune a source shard unless every cross-month destination succeeded!
-            if let Some(dests) = outgoing_dests_by_old_shard.get(&shard_id) {
-                if dests.iter().any(|d| !succeeded_shards.contains(d)) {
+            let path = shard_id.path_in(&shard_dir);
+            let outgoing = outgoing_dests_by_old_shard.get(&shard_id);
+            let retain: HashSet<_> = outgoing.into_iter().flatten()
+                .filter(|(_, dest)| !succeeded_shards.contains(dest))
+                .map(|(key, _)| key.clone()).collect();
+            if !retain.is_empty() && !receiving_shards.contains(&shard_id) {
+                sources_to_prune.push(shard_id);
+                continue;
+            }
+            let mut retained = HashMap::new();
+            if !retain.is_empty() {
+                let Ok((bytes, _)) = read_existing_shard_spans_fail_closed(&path) else {
+                    any_failure = true;
+                    continue;
+                };
+                let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+                let seed = ArchiveRootSeed {
+                    only_keys: Some(&retain), loc: DiskLoc::Shard(shard_id),
+                    out: &mut retained, on_disk_locs: &mut ShardMap::default(),
+                };
+                if de::DeserializeSeed::deserialize(seed, &mut serde_json::Deserializer::from_slice(slice)).is_err()
+                    || retain.iter().any(|key| !retained.contains_key(key))
+                {
                     any_failure = true;
                     continue;
                 }
             }
-
-            let shard_path = shard_id.path_in(&shard_dir);
-            let mut entries = by_shard.remove(&shard_id).unwrap_or_default();
-            if entries.is_empty() {
-                if crate::sources::stat_regular_file_fast(&shard_path).is_some() {
-                    if std::fs::remove_file(&shard_path).is_err() && shard_path.exists() {
-                        any_failure = true;
-                        continue;
-                    }
-                }
-                self.dirty_shards.remove(&shard_id);
-                succeeded_shards.insert(shard_id);
+            let mut entries = by_shard.get(&shard_id).cloned().unwrap_or_default();
+            entries.extend(retained.iter().map(|((family, cid), a)| ((*family, cid.as_str()), ArchiveWriteRef::Archived(a))));
+            let Ok(ts) = self.next_shard_timestamp() else {
+                any_failure = true;
                 continue;
-            }
-            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            let root_ser = ArchiveRootSerializer {
-                updated_at: &updated_at,
-                entries: &entries,
             };
-            if atomic_write_file_with(&shard_path, sync_disk, |bw| {
-                serde_json::to_writer(bw, &root_ser).map_err(|e| format!("序列化归档失败: {e}"))
-            })
-            .is_err()
-            {
+            if write_full_shard(&path, sync_disk, &mut entries, ts).is_err() {
                 any_failure = true;
                 continue;
             }
-            self.dirty_shards.remove(&shard_id);
+            self.shard_updated_at.insert(shard_id, ts);
             succeeded_shards.insert(shard_id);
+            if retain.is_empty() {
+                self.dirty_shards.remove(&shard_id);
+                self.pending_prunes.remove(&shard_id);
+            } else {
+                sources_to_prune.push(shard_id);
+            }
+        }
+        for sid in sources_to_prune {
+            if outgoing_dests_by_old_shard[&sid].iter().any(|(_, dest)| !succeeded_shards.contains(dest)) {
+                any_failure = true;
+                continue;
+            }
+            let mut entries = by_shard.remove(&sid).unwrap_or_default();
+            let ts = self.shard_updated_at.get(&sid).copied().unwrap_or_else(Utc::now);
+            if write_full_shard(&sid.path_in(&shard_dir), sync_disk, &mut entries, ts).is_err() {
+                any_failure = true;
+                continue;
+            }
+            self.pending_prunes.remove(&sid);
+            self.dirty_shards.remove(&sid);
+            succeeded_shards.insert(sid);
         }
 
         // Update on-disk metadata & evict live duplicates ONLY for shards that succeeded.
@@ -2056,9 +2076,23 @@ fn archived_from_session(s: &SessionInfo) -> ArchivedSession {
 
 // ---------- Streaming Serde Serializer (Schema Version 1) ----------
 
+#[derive(Clone, Copy)]
 enum ArchiveWriteRef<'a> {
     Live(&'a SessionInfo),
     Archived(&'a ArchivedSession),
+}
+
+fn write_full_shard(path: &Path, sync: bool, entries: &mut [((AgentFamily, &str), ArchiveWriteRef<'_>)], ts: DateTime<Utc>) -> Result<(), String> {
+    if entries.is_empty() {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        };
+    }
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let root = ArchiveRootSerializer { updated_at: &ts.to_rfc3339(), entries };
+    atomic_write_file_with(path, sync, |w| serde_json::to_writer(w, &root).map_err(|e| e.to_string()))
 }
 
 struct ArchiveRootSerializer<'a> {
@@ -2547,6 +2581,9 @@ impl<'de> de::DeserializeSeed<'de> for ArchiveTurnSigOnlySeed {
                 let mut tools_len = 0usize;
                 let mut thinking_chars = 0u64;
                 let mut gen_secs: Option<u32> = None;
+                let mut gen_ds = None;
+                let mut native_cost = None;
+                let mut stream_tps = false;
 
                 while let Some(KeyStr(key)) = map.next_key::<KeyStr<'de>>()? {
                     match key.as_ref() {
@@ -2581,6 +2618,18 @@ impl<'de> de::DeserializeSeed<'de> for ArchiveTurnSigOnlySeed {
                             let FlexU64(v) = map.next_value()?;
                             thinking_chars = v;
                         }
+                        "gds" => {
+                            let crate::sources::OptFlexU64(v) = map.next_value()?;
+                            gen_ds = v.map(|n| n.min((u16::MAX - 1) as u64) as u16);
+                        }
+                        "nc" => {
+                            let OptFlexF64(v) = map.next_value()?;
+                            native_cost = v.map(|n| (n * 1_000_000.0).round() as u64);
+                        }
+                        "tsm" => {
+                            let OptFlexBool(v) = map.next_value()?;
+                            stream_tps = v.unwrap_or(false);
+                        }
                         "gen" => {
                             if let crate::sources::OptFlexU64(Some(g)) = map.next_value()? {
                                 gen_secs = Some(g.min(u32::MAX as u64) as u32);
@@ -2592,6 +2641,7 @@ impl<'de> de::DeserializeSeed<'de> for ArchiveTurnSigOnlySeed {
                     }
                 }
 
+                let gen_ds = gen_ds.or_else(|| gen_secs.map(|s| s.saturating_mul(10).min((u16::MAX - 1) as u32) as u16));
                 Ok(Some((
                     output_tokens,
                     input_tokens,
@@ -2602,6 +2652,7 @@ impl<'de> de::DeserializeSeed<'de> for ArchiveTurnSigOnlySeed {
                     gen_secs,
                     thinking_chars,
                     tools_len,
+                    gen_ds, native_cost, stream_tps,
                 )))
             }
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
@@ -3313,8 +3364,9 @@ fn scan_archive_session_value_spans_vec(bytes: &[u8]) -> Option<Vec<(String, usi
     pos += 1;
     skip_json_ws_bytes(bytes, &mut pos);
     if bytes.get(pos) == Some(&b'}') {
-        return Some(Vec::new());
+        return None;
     }
+    serde_json::from_slice::<IgnoredAny>(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)).ok()?;
 
     let mut spans: Vec<(String, usize, usize)> = Vec::new();
     let mut found_sessions = false;
@@ -3335,7 +3387,7 @@ fn scan_archive_session_value_spans_vec(bytes: &[u8]) -> Option<Vec<(String, usi
         if top_key == "sessions" {
             found_sessions = true;
             if bytes.get(pos) != Some(&b'{') {
-                skip_json_value_bytes(bytes, &mut pos)?;
+                return None;
             } else {
                 pos += 1;
                 skip_json_ws_bytes(bytes, &mut pos);
@@ -3379,12 +3431,12 @@ fn scan_archive_session_value_spans_vec(bytes: &[u8]) -> Option<Vec<(String, usi
         skip_json_ws_bytes(bytes, &mut pos);
         match bytes.get(pos)? {
             b',' => pos += 1,
-            b'}' => break,
+            b'}' => { pos += 1; break; }
             _ => return None,
         }
     }
-
-    found_sessions.then_some(spans)
+    skip_json_ws_bytes(bytes, &mut pos);
+    (found_sessions && pos == bytes.len()).then_some(spans)
 }
 
 /// Scans top-level `"sessions": { "<key>": <json_value>, ... }` in raw archive JSON bytes and
@@ -5231,6 +5283,13 @@ mod tests {
         assert!(pill.is_dirty(), "failed persist on empty/corrupt shard must keep dirty flag");
         assert!(std::fs::read(&shard_dec).unwrap().is_empty(), "0-byte existing shard must NOT be overwritten");
 
+        for malformed in [b"{}".as_slice(), br#"{"sessions":[]}trailing"#, br#"{"sessions":[]}"#,
+            br#"{"sessions":{}}trailing"#, br#"{"sessions":{"s":{"v":tru}}}"#] {
+            std::fs::write(&shard_dec, malformed).unwrap();
+            assert!(pill.persist_dirty_shards_streaming_passthrough(&pairs, false, |_, _| Some(archived_from_session(&sess_dec))).is_err());
+            assert!(pill.is_dirty());
+            assert_eq!(std::fs::read(&shard_dec).unwrap(), malformed);
+        }
         std::fs::write(&shard_dec, corrupt_payload).unwrap();
         assert!(!pill.flush_summary(&pairs, false, |_, _| Some(archived_from_session(&sess_dec))));
         assert!(pill.is_dirty());
@@ -5685,6 +5744,188 @@ mod tests {
         assert_eq!(std::fs::read(&legacy_path).unwrap(), orig_bytes);
         assert!(!shard_dir.exists(), "read-only mode must not create archive/ shard directory");
         assert!(!dir.join("archive.json.bak").exists(), "read-only mode must not migrate/backup legacy archive");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_archive_hardening_g03_g09_g10_g11() {
+        let dir = std::env::temp_dir().join(format!(
+            "gauge_archive_hardening_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pricing = PricingCatalog::new(None);
+
+        let mk_sess = |cid: &str, ts_str: &str, out: u64, gen_ds: Option<u16>, nc: Option<f64>, stream_tps: bool| {
+            let ts = DateTime::parse_from_rfc3339(ts_str).unwrap().with_timezone(&Utc);
+            let mut tr = TurnRecord::new(
+                1, Some(ts), intern_str_id("claude-opus-4-6"), false,
+                1000, 2000, 0, 0, out, 0, 0, 0, 0, None, CostBreakdown::default(),
+            );
+            tr.set_gen_ds(gen_ds);
+            tr.set_native_cost_usd(nc);
+            tr.set_stream_decode_tps(stream_tps);
+            SessionInfo {
+                conversation_id: cid.to_string(),
+                title: cid.to_string(),
+                workspace: String::new(),
+                source: SourceKind::ClaudeCode,
+                is_archived: false,
+                is_subagent: false,
+                parent_id: None,
+                parent_title: String::new(),
+                turns: Arc::from([tr]),
+                tool_pool: Arc::from([]),
+                counts: TokenCounts::default(),
+                models: std::collections::BTreeSet::new(),
+                first_time: Some(ts.with_timezone(&Local)),
+                last_time: Some(ts.with_timezone(&Local)),
+                last_file_mtime_utc: Some(ts),
+                is_running_hint: false,
+                primary_model: intern_str("claude-opus-4-6"),
+                active_duration_secs: 10,
+                compaction_count: 0,
+                thinking_turns: 0,
+            }
+        };
+
+        // --- G-03: targeted Feb recovery must NOT clear corrupt Jan protection ---
+        {
+            let sub = dir.join("g03");
+            let arch_path = sub.join("archive.json");
+            let shard_dir = sub.join("archive");
+            let jan = ShardId::Month { year: 2026, month: 1 };
+            let feb = ShardId::Month { year: 2026, month: 2 };
+            let s_feb = mk_sess("feb-s", "2026-02-10T10:00:00Z", 500, None, None, false);
+            let mut seed_arch = UsageArchive::new(Some(arch_path.clone()), true);
+            let _ = seed_arch.sync_and_backfill(&[s_feb.clone()], &pricing, true);
+            assert!(feb.path_in(&shard_dir).is_file());
+
+            let corrupt_jan = b"{not-valid-jan-json";
+            std::fs::write(jan.path_in(&shard_dir), corrupt_jan).unwrap();
+
+            let s_jan_live = mk_sess("jan-live", "2026-01-15T10:00:00Z", 300, None, None, false);
+            let mut arch = UsageArchive::new(Some(arch_path), true);
+            // Initial load with persistence deferred sees corrupt Jan + live Feb.
+            let _ = arch.sync_and_backfill(&[s_jan_live.clone(), s_feb], &pricing, false);
+            assert!(arch.unrecovered_shards.contains(&jan));
+
+            // Now Feb disappears and recovers cleanly via targeted load; Jan must STILL stay blocked!
+            let back = arch.sync_and_backfill(&[s_jan_live], &pricing, true);
+            assert_eq!(back.len(), 1);
+            assert_eq!(back[0].conversation_id, "feb-s");
+            assert!(arch.unrecovered_shards.contains(&jan));
+            assert_eq!(std::fs::read(jan.path_in(&shard_dir)).unwrap(), corrupt_jan);
+        }
+
+        // --- G-10: opposite-direction swap (A: Jan->Feb, B: Feb->Jan) converges in one flush ---
+        {
+            let sub = dir.join("g10");
+            let arch_path = sub.join("archive.json");
+            let shard_dir = sub.join("archive");
+            let jan = ShardId::Month { year: 2026, month: 1 };
+            let feb = ShardId::Month { year: 2026, month: 2 };
+            let a_jan = mk_sess("sess-a", "2026-01-10T10:00:00Z", 100, None, None, false);
+            let b_feb = mk_sess("sess-b", "2026-02-10T10:00:00Z", 200, None, None, false);
+            let mut arch = UsageArchive::new(Some(arch_path.clone()), true);
+            let _ = arch.sync_and_backfill(&[a_jan, b_feb], &pricing, true);
+            assert!(!arch.is_dirty());
+
+            // Swap months in a single sync+flush!
+            let a_feb = mk_sess("sess-a", "2026-02-20T10:00:00Z", 150, None, None, false);
+            let b_jan = mk_sess("sess-b", "2026-01-20T10:00:00Z", 250, None, None, false);
+            let _ = arch.sync_and_backfill(&[a_feb, b_jan], &pricing, true);
+            assert!(!arch.is_dirty(), "opposite-direction swap must converge without deadlock");
+
+            let jan_val: Value = serde_json::from_str(&std::fs::read_to_string(jan.path_in(&shard_dir)).unwrap()).unwrap();
+            let feb_val: Value = serde_json::from_str(&std::fs::read_to_string(feb.path_in(&shard_dir)).unwrap()).unwrap();
+            assert!(jan_val["sessions"].as_object().unwrap().contains_key("claude-code:sess-b"));
+            assert!(!jan_val["sessions"].as_object().unwrap().contains_key("claude-code:sess-a"));
+            assert!(feb_val["sessions"].as_object().unwrap().contains_key("claude-code:sess-a"));
+            assert!(!feb_val["sessions"].as_object().unwrap().contains_key("claude-code:sess-b"));
+        }
+
+        // --- G-09: restart between move phases reconciles forward & backward duplicates ---
+        for summary_mode in [false, true] {
+            for backward in [false, true] {
+                let tag = format!("g09_{}_{}", summary_mode, backward);
+                let sub = dir.join(tag);
+                let arch_path = sub.join("archive.json");
+                let shard_dir = sub.join("archive");
+                std::fs::create_dir_all(&shard_dir).unwrap();
+                let jan = ShardId::Month { year: 2026, month: 1 };
+                let feb = ShardId::Month { year: 2026, month: 2 };
+
+                let (jan_out, jan_ts, feb_out, feb_ts, expected_out, stale_shard) = if backward {
+                    // Backward move Feb -> Jan: Jan written AFTER Feb (newer updated_at).
+                    (999u64, "2026-03-01T00:00:10Z", 111u64, "2026-03-01T00:00:01Z", 999u64, feb)
+                } else {
+                    // Forward move Jan -> Feb: Feb written AFTER Jan (newer updated_at).
+                    (111u64, "2026-03-01T00:00:01Z", 999u64, "2026-03-01T00:00:10Z", 999u64, jan)
+                };
+                std::fs::write(
+                    jan.path_in(&shard_dir),
+                    format!(
+                        r#"{{"schema_version":1,"sessions":{{"claude-code:dup":{{"conversation_id":"dup","source":"claude-code","title":"dup","workspace":"","turns":[{{"step":1,"ts":"2026-01-10T10:00:00Z","m":"claude-opus-4-6","in":100,"cr":0,"out":{jan_out}}}]}}}},"updated_at":"{jan_ts}"}}"#
+                    ),
+                ).unwrap();
+                std::fs::write(
+                    feb.path_in(&shard_dir),
+                    format!(
+                        r#"{{"schema_version":1,"sessions":{{"claude-code:dup":{{"conversation_id":"dup","source":"claude-code","title":"dup","workspace":"","turns":[{{"step":1,"ts":"2026-02-10T10:00:00Z","m":"claude-opus-4-6","in":100,"cr":0,"out":{feb_out}}}]}}}},"updated_at":"{feb_ts}"}}"#
+                    ),
+                ).unwrap();
+
+                let mut arch = UsageArchive::new(Some(arch_path), true);
+                if summary_mode {
+                    arch.set_summary_only(true);
+                    let back = arch.sync_and_backfill_summary(
+                        &[], &pricing, u64::MAX, true, false, &SourceDiscoveryFilter::All, |_, _| None,
+                    );
+                    assert_eq!(back.len(), 1);
+                    assert_eq!(back[0].0.turns[0].output_tokens(), expected_out);
+                } else {
+                    let back = arch.sync_and_backfill(&[], &pricing, true);
+                    assert_eq!(back.len(), 1);
+                    assert_eq!(back[0].turns[0].output_tokens(), expected_out);
+                }
+                assert!(
+                    !stale_shard.path_in(&shard_dir).exists(),
+                    "stale duplicate shard must be pruned on flush"
+                );
+            }
+        }
+
+        // --- G-11: isolated late native_cost, sub-second gen_ds, and stream_decode_tps updates persist ---
+        {
+            let sub = dir.join("g11");
+            let arch_path = sub.join("archive.json");
+            let mut arch = UsageArchive::new(Some(arch_path), true);
+
+            let v0 = mk_sess("late-upd", "2026-04-05T10:00:00Z", 500, Some(51), None, false);
+            let _ = arch.sync_and_backfill(&[v0], &pricing, true);
+            assert!(!arch.is_dirty());
+
+            // 1) Isolated native_cost_usd update
+            let v1 = mk_sess("late-upd", "2026-04-05T10:00:00Z", 500, Some(51), Some(0.25), false);
+            let _ = arch.sync_and_backfill(&[v1], &pricing, true);
+            // 2) Isolated sub-second gen_ds update (5.1s -> 5.2s, same whole gen_secs=5)
+            let v2 = mk_sess("late-upd", "2026-04-05T10:00:00Z", 500, Some(52), Some(0.25), false);
+            let _ = arch.sync_and_backfill(&[v2], &pricing, true);
+            // 3) Isolated stream_decode_tps flag update
+            let v3 = mk_sess("late-upd", "2026-04-05T10:00:00Z", 500, Some(52), Some(0.25), true);
+            let _ = arch.sync_and_backfill(&[v3], &pricing, true);
+
+            // Discard live source and verify backfilled turn matches all three updates!
+            let back = arch.sync_and_backfill(&[], &pricing, true);
+            assert_eq!(back.len(), 1);
+            let t = &back[0].turns[0];
+            assert_eq!(t.gen_ds(), Some(52));
+            assert!((t.native_cost_usd().unwrap() - 0.25).abs() < 1e-5);
+            assert!(t.is_stream_decode_tps());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

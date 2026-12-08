@@ -179,7 +179,7 @@ pub(crate) fn handle_uninstall_statusline_bridge_safe(hwnd: HWND) {
     };
     let title_w = to_wide_null("取消 Gauge /statusline 接入");
     let body = format!(
-        "将从 {} 中移除 Gauge 接入的 statusLine 项（先备份为 settings.json.gauge.bak），其他配置保持不变。\n\n确认取消接入吗？",
+        "将从 {} 中移除 Gauge 接入的 statusLine 项（先备份为 settings.json.gauge.uninstall.bak），其他配置保持不变。\n\n确认取消接入吗？",
         settings_path.display()
     );
     let body_w = to_wide_null(&body);
@@ -200,7 +200,7 @@ pub(crate) fn handle_uninstall_statusline_bridge_safe(hwnd: HWND) {
             view.refresh_statusline_bridge_state();
             match res {
                 Ok(true) => {
-                    let msg = "已取消 Gauge /statusline 接入（原文件已备份为 settings.json.gauge.bak）";
+                    let msg = "已取消 Gauge /statusline 接入（卸载前配置已备份为 settings.json.gauge.uninstall.bak）";
                     view.set_pricing_status(msg, false);
                     view.set_banner_status(msg, false);
                 }

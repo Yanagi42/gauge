@@ -413,7 +413,8 @@ pub(crate) unsafe extern "system" fn pill_wndproc(hwnd: HWND, msg: u32, wparam: 
                     app.refresh_tokens(false);
                 }
                 PBT_POWERSETTINGCHANGE => {
-                    if let Some(state) = parse_console_display_state(lparam) {
+                    // SAFETY: Windows supplies the POWERBROADCAST_SETTING for this notification.
+                    if let Some(state) = unsafe { parse_console_display_state(lparam) } {
                         if state == 0 {
                             app.display_off = true;
                             app.sync_timers();

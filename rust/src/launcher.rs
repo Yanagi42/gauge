@@ -1517,7 +1517,15 @@ fn user_home_dir() -> PathBuf {
 
 /// Wraps text in PowerShell single-quoted literal syntax (`'` escaped as `''`).
 pub fn ps_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+    let mut quoted = String::from("'");
+    for ch in s.chars() {
+        if matches!(ch, '\'' | '‘' | '’' | '‚' | '‛') {
+            quoted.push(ch);
+        }
+        quoted.push(ch);
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// Wraps text in POSIX sh/bash single-quoted literal syntax (`'` escaped as `'\''`).

@@ -3508,7 +3508,7 @@ fn apply_parsed_agy_line_record(
         .or(parsed.cache_creation_input_tokens)
         .unwrap_or(0);
     let output_tokens = parsed.output_tokens;
-    if input_tokens + cache_read_tokens + cache_write_tokens + output_tokens == 0 {
+    if input_tokens == 0 && cache_read_tokens == 0 && cache_write_tokens == 0 && output_tokens == 0 {
         return None;
     }
 
@@ -4266,7 +4266,7 @@ fn scan_single_transcript_for_window(
             .or(parsed.cache_creation_tokens)
             .or(parsed.cache_creation_input_tokens)
             .unwrap_or(0);
-        if parsed.input_tokens + parsed.cache_read_tokens + cw + parsed.output_tokens == 0 {
+        if parsed.input_tokens == 0 && parsed.cache_read_tokens == 0 && cw == 0 && parsed.output_tokens == 0 {
             return;
         }
         let is_checkpoint = parsed.step_type == AgyStepType::Checkpoint;
@@ -4351,8 +4351,9 @@ fn scan_single_transcript_for_window(
                 continue;
             }
             let tot =
-                t.input_tokens + t.cache_read_tokens + t.cache_write_tokens + t.output_tokens;
-            *by_m.entry(t.model).or_insert(0) += tot;
+                t.input_tokens.saturating_add(t.cache_read_tokens).saturating_add(t.cache_write_tokens).saturating_add(t.output_tokens);
+            let count = by_m.entry(t.model).or_default();
+            *count = count.saturating_add(tot);
         }
         by_m.into_iter()
             .max_by_key(|&(_, tok)| tok)

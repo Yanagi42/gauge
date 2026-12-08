@@ -165,8 +165,9 @@ impl ClaudeStatuslineSnapshot {
         if let Some(api_ms) = self.total_api_duration_ms.filter(|&ms| ms >= 1000) {
             let secs = api_ms as f64 / 1000.0;
             if secs >= 60.0 {
-                let m = (secs / 60.0).floor() as u64;
-                let s = (secs % 60.0).round() as u64;
+                let total_secs = api_ms / 1000 + u64::from(api_ms % 1000 >= 500);
+                let m = total_secs / 60;
+                let s = total_secs % 60;
                 parts.push(format!("API {m}m{s:02}s"));
             } else {
                 parts.push(format!("API {secs:.1}s"));
@@ -1109,7 +1110,7 @@ pub fn uninstall_claude_statusline_at(settings_path: &Path) -> Result<bool, Stri
         return Err("当前 statusLine 并非由 Gauge 接入，已保护未移除".into());
     }
     if let Some(cli_dir) = settings_path.parent() {
-        let bak = cli_dir.join("settings.json.gauge.bak");
+        let bak = cli_dir.join("settings.json.gauge.uninstall.bak");
         let _ = atomic_write_file_with(&bak, true, |w| {
             w.write_all(raw.as_bytes()).map_err(|e| format!("{e}"))
         });

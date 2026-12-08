@@ -588,24 +588,24 @@ impl TokenCounts {
         output: u64,
         cost: CostBreakdown,
     ) {
-        self.calls += 1;
-        self.input_tokens += input;
-        self.cache_read_tokens += cache_read;
-        self.cache_write_tokens += cache_write;
-        self.output_tokens += output;
+        self.calls = self.calls.saturating_add(1);
+        self.input_tokens = self.input_tokens.saturating_add(input);
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(cache_read);
+        self.cache_write_tokens = self.cache_write_tokens.saturating_add(cache_write);
+        self.output_tokens = self.output_tokens.saturating_add(output);
         self.cost.merge(&cost);
-        let ctx = input + cache_read + cache_write;
+        let ctx = input.saturating_add(cache_read).saturating_add(cache_write);
         if ctx > self.peak_context {
             self.peak_context = ctx;
         }
     }
 
     pub fn merge(&mut self, other: &TokenCounts) {
-        self.calls += other.calls;
-        self.input_tokens += other.input_tokens;
-        self.cache_read_tokens += other.cache_read_tokens;
-        self.cache_write_tokens += other.cache_write_tokens;
-        self.output_tokens += other.output_tokens;
+        self.calls = self.calls.saturating_add(other.calls);
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(other.cache_read_tokens);
+        self.cache_write_tokens = self.cache_write_tokens.saturating_add(other.cache_write_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.cost.merge(&other.cost);
         if other.peak_context > self.peak_context {
             self.peak_context = other.peak_context;
@@ -870,12 +870,12 @@ impl TurnRecord {
 
     #[inline]
     pub fn native_cost_usd(&self) -> Option<f64> {
-        self.has_native_cost().then_some(self.native_cost_usd as f64)
+        self.has_native_cost().then_some(self.native_cost_usd as f64).filter(|v| v.is_finite() && *v >= 0.0)
     }
 
     #[inline]
     pub fn set_native_cost_usd(&mut self, usd: Option<f64>) {
-        if let Some(v) = usd.filter(|x| x.is_finite() && *x >= 0.0) {
+        if let Some(v) = usd.filter(|x| x.is_finite() && *x >= 0.0 && (*x as f32).is_finite()) {
             self.native_cost_usd = v as f32;
             self.set_flag(TURN_FLAG_HAS_NATIVE_COST, true);
         } else {
@@ -4575,6 +4575,13 @@ pub fn build_demo_snapshot() -> ScanSnapshot {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn token_counts_saturate() {
+        let mut counts = TokenCounts::default();
+        counts.add_call(u64::MAX, 1, 0, 1);
+        counts.merge(&counts.clone());
+        assert_eq!((counts.input_tokens, counts.peak_context, counts.output_tokens), (u64::MAX, u64::MAX, 2));
+    }
     use super::*;
     use crate::sources::decode_file_uri;
     use std::fs;

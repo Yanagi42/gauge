@@ -1870,19 +1870,17 @@ fn parse_claude_from_offset(
             // so duplicate trailing lines during tool execution do not corrupt decode TPS.
             if let Some(ts) = parsed.timestamp_utc {
                 if output_tokens > 0 {
-                    match acc.stream_first_ts {
-                        None => {
-                            acc.stream_first_ts = Some(ts);
-                            acc.stream_first_out = output_tokens;
-                            acc.stream_last_ts = Some(ts);
-                            acc.stream_last_out = output_tokens;
-                        }
-                        Some(first_ts) => {
-                            if output_tokens > acc.stream_last_out && ts >= first_ts {
-                                acc.stream_last_ts = Some(ts);
-                                acc.stream_last_out = output_tokens;
-                            }
-                        }
+                    if acc.stream_first_ts.is_none() || output_tokens < acc.stream_first_out
+                        || (output_tokens == acc.stream_first_out && Some(ts) < acc.stream_first_ts)
+                    {
+                        acc.stream_first_ts = Some(ts);
+                        acc.stream_first_out = output_tokens;
+                    }
+                    if output_tokens > acc.stream_last_out
+                        || (output_tokens == acc.stream_last_out && Some(ts) < acc.stream_last_ts)
+                    {
+                        acc.stream_last_ts = Some(ts);
+                        acc.stream_last_out = output_tokens;
                     }
                 }
             }

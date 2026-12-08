@@ -555,7 +555,7 @@ pub fn uninstall_cli_statusline_at(settings_path: &Path) -> Result<bool, String>
     }
 
     if let Some(cli_dir) = settings_path.parent() {
-        let bak = cli_dir.join("settings.json.gauge.bak");
+        let bak = cli_dir.join("settings.json.gauge.uninstall.bak");
         let _ = atomic_write_file_with(&bak, true, |w| {
             w.write_all(raw.as_bytes()).map_err(|e| format!("{e}"))
         });

@@ -45,7 +45,7 @@ use super::{
 pub(crate) unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
-        WM_GETMINMAXINFO => {
+        WM_GETMINMAXINFO if lparam.0 != 0 => {
             let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
             let scale = window_dpi_scale(hwnd);
             mmi.ptMinTrackSize.x = (840.0 * scale).round() as i32;
@@ -744,7 +744,8 @@ pub(crate) unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: 
                             app.refresh_tokens(false);
                         }
                         PBT_POWERSETTINGCHANGE => {
-                            if let Some(state) = parse_console_display_state(lparam) {
+                            // SAFETY: Windows supplies the POWERBROADCAST_SETTING for this notification.
+                            if let Some(state) = unsafe { parse_console_display_state(lparam) } {
                                 if state == 0 {
                                     app.display_off = true;
                                     app.sync_timers();

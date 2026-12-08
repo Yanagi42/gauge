@@ -150,11 +150,8 @@ impl PricingEditControls {
             return;
         }
         unsafe {
-            if !self.font.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(self.font.0));
-            }
             let height = -((13.5 * dpi / 96.0).round() as i32).max(11);
-            self.font = CreateFontW(
+            let font = CreateFontW(
                 height,
                 0,
                 0,
@@ -170,11 +167,18 @@ impl PricingEditControls {
                 (DEFAULT_PITCH.0 | FF_MODERN.0) as u32,
                 w!("Consolas"),
             );
-            self.font_dpi = dpi_i;
+            if font.0.is_null() {
+                return;
+            }
             for h in self.all_hwnds() {
                 if !h.0.is_null() {
-                    let _ = SendMessageW(h, WM_SETFONT, WPARAM(self.font.0 as usize), LPARAM(1));
+                    let _ = SendMessageW(h, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
                 }
+            }
+            let old = std::mem::replace(&mut self.font, font);
+            self.font_dpi = dpi_i;
+            if !old.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(old.0));
             }
         }
     }

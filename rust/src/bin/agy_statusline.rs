@@ -27,9 +27,9 @@ use gauge::quota::{
     merge_claude_statusline_state, merge_statusline_quota_with_burn,
     parse_claude_statusline_payload, parse_statusline_payload_with_meta,
     resolve_agy_statusline_exe_path, save_claude_statusline_state, save_statusline_state,
-    uninstall_claude_statusline_at, uninstall_cli_statusline_at, ClaudeCodeQuotaProvider,
-    ClaudeStatuslineSnapshot, CliStatuslineStatus, StatuslineConfig, StatuslineSnapshot,
-    StatuslineStdinMeta, StatuslineStyle,
+    uninstall_claude_statusline_at, uninstall_cli_statusline_at, with_state_file_lock,
+    ClaudeCodeQuotaProvider, ClaudeStatuslineSnapshot, CliStatuslineStatus, QuotaBurnContext,
+    StatuslineConfig, StatuslineSnapshot, StatuslineStdinMeta, StatuslineStyle,
 };
 use gauge::stats::{
     scan_antigravity_statusline_metrics_for_quota, IncrementalScanner, StatuslineLocalMetrics,
@@ -1201,26 +1201,13 @@ fn main() {
             None
         };
         let target_state = state_path.or_else(ClaudeCodeQuotaProvider::default_path);
-        let existing_state = target_state.as_deref().and_then(load_claude_statusline_state);
-        let mut effective = match (parsed.as_ref(), existing_state.as_ref()) {
-            (Some(inc), prev) => Some(merge_claude_statusline_state(inc, prev, now)),
-            (None, Some(prev)) => Some(prev.clone()),
-            (None, None) => None,
-        };
-        if redact {
-            if let Some(ref mut s) = effective {
-                s.plan_tier.clear();
-                s.session_cost_usd = None;
-            }
-        }
-        if !no_save && parsed.is_some() {
-            let incoming_has_win = parsed.as_ref().is_some_and(|s| s.has_any_window());
-            if incoming_has_win || existing_state.is_none() {
-                if let (Some(path), Some(snap)) = (target_state.as_deref(), effective.as_ref()) {
-                    let _ = save_claude_statusline_state(path, snap);
-                }
-            }
-        }
+        let effective = update_claude_statusline_state(
+            target_state.as_deref(),
+            parsed.as_ref(),
+            redact,
+            no_save,
+            now,
+        );
         let line = render_claude_statusline(effective.as_ref(), cfg, redact, now);
         println!("{line}");
         return;
@@ -1238,7 +1225,6 @@ fn main() {
     let target_state = state_path.or_else(gauge::quota::StatuslineReader::default_path);
     let existing_state = target_state.as_deref().and_then(load_statusline_state);
     let incoming_had_buckets = parsed_snap.as_ref().is_some_and(|s| !s.buckets.is_empty());
-    let should_save = !no_save && (incoming_had_buckets || existing_state.is_none());
 
     let need_quota_burn = incoming_had_buckets
         || existing_state
@@ -1246,6 +1232,7 @@ fn main() {
             .is_some_and(|s| !s.buckets.is_empty());
     let need_scan =
         !skip_scan && (cfg.show_today || cfg.show_tps || cfg.show_cache_hit || need_quota_burn);
+    // Keep transcript scanning strictly OUTSIDE the state-file lock.
     let local_metrics = if need_scan {
         let pricing = PricingCatalog::new(PricingCatalog::default_override_path());
         scan_antigravity_statusline_metrics_for_quota(
@@ -1261,15 +1248,13 @@ fn main() {
     };
 
     let burn_ctx_opt = need_scan.then_some(&local_metrics.burn_ctx);
-    let mut effective_snap = parsed_snap
-        .as_ref()
-        .map(|inc| merge_statusline_quota_with_burn(inc, existing_state.as_ref(), burn_ctx_opt));
-
-    if should_save {
-        if let (Some(path), Some(snap)) = (target_state.as_deref(), effective_snap.as_ref()) {
-            let _ = save_statusline_state(path, snap);
-        }
-    }
+    let mut effective_snap = update_antigravity_statusline_state(
+        target_state.as_deref(),
+        parsed_snap.as_ref(),
+        existing_state.as_ref(),
+        burn_ctx_opt,
+        no_save,
+    );
 
     if let (Some(snap), Some(bctx)) = (effective_snap.as_mut(), burn_ctx_opt) {
         snap.apply_local_projection(|day_key, fam| bctx.query_since_day(day_key, fam), now);
@@ -1277,6 +1262,69 @@ fn main() {
 
     let line = render_statusline(effective_snap.as_ref(), &stdin_meta, &local_metrics, cfg);
     println!("{line}");
+}
+
+fn update_claude_statusline_state(
+    target_state: Option<&std::path::Path>,
+    parsed: Option<&ClaudeStatuslineSnapshot>,
+    redact: bool,
+    no_save: bool,
+    now: DateTime<Utc>,
+) -> Option<ClaudeStatuslineSnapshot> {
+    let apply = |existing_state: Option<ClaudeStatuslineSnapshot>| {
+        let mut effective = match (parsed, existing_state.as_ref()) {
+            (Some(inc), prev) => Some(merge_claude_statusline_state(inc, prev, now)),
+            (None, Some(prev)) => Some(prev.clone()),
+            (None, None) => None,
+        };
+        if redact {
+            if let Some(ref mut s) = effective {
+                s.plan_tier.clear();
+                s.session_cost_usd = None;
+            }
+        }
+        (effective, existing_state.is_none())
+    };
+    if let (Some(path), Some(inc)) = (target_state, parsed) {
+        if !no_save {
+            return with_state_file_lock(path, || {
+                let latest = load_claude_statusline_state(path);
+                let (effective, had_no_existing) = apply(latest);
+                if inc.has_any_window() || had_no_existing {
+                    if let Some(snap) = effective.as_ref() {
+                        let _ = save_claude_statusline_state(path, snap);
+                    }
+                }
+                effective
+            });
+        }
+    }
+    let existing = target_state.and_then(load_claude_statusline_state);
+    apply(existing).0
+}
+
+fn update_antigravity_statusline_state(
+    target_state: Option<&std::path::Path>,
+    parsed_snap: Option<&StatuslineSnapshot>,
+    preloaded_existing: Option<&StatuslineSnapshot>,
+    burn_ctx_opt: Option<&QuotaBurnContext>,
+    no_save: bool,
+) -> Option<StatuslineSnapshot> {
+    let inc = parsed_snap?;
+    let incoming_had_buckets = !inc.buckets.is_empty();
+    if let Some(path) = target_state {
+        if !no_save {
+            return with_state_file_lock(path, || {
+                let latest = load_statusline_state(path);
+                let merged = merge_statusline_quota_with_burn(inc, latest.as_ref(), burn_ctx_opt);
+                if incoming_had_buckets || latest.is_none() {
+                    let _ = save_statusline_state(path, &merged);
+                }
+                Some(merged)
+            });
+        }
+    }
+    Some(merge_statusline_quota_with_burn(inc, preloaded_existing, burn_ctx_opt))
 }
 
 #[cfg(test)]
@@ -1696,5 +1744,107 @@ mod tests {
             now,
         );
         assert!(empty_line.contains("Claude"));
+    }
+
+    #[test]
+    fn test_concurrent_statusline_updates_never_rollback_quota() {
+        use std::sync::{Arc, Barrier};
+
+        let base = std::env::temp_dir().join(format!(
+            "gauge_statusline_lock_race_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let claude_path = base.join("claude_statusline_state.json");
+        let agy_path = base.join("statusline_state.json");
+
+        let now = Utc::now();
+        let reset = now + Duration::hours(3);
+        let mk_claude = |used: f64| ClaudeStatuslineSnapshot {
+            captured_at_utc: now,
+            model_id: "claude-opus-4-6".into(),
+            model_display: "Opus 4.6".into(),
+            plan_tier: "Pro".into(),
+            context_used_pct: Some(25.0),
+            context_window_size: Some(200_000),
+            session_cost_usd: Some(1.0),
+            total_api_duration_ms: Some(2000),
+            total_duration_ms: Some(3000),
+            five_hour: Some(gauge::quota::ClaudeRateLimitWindow {
+                used_percentage: used,
+                resets_at_utc: Some(reset),
+            }),
+            seven_day: None,
+            extra_windows: Vec::new(),
+        };
+
+        // Run multiple synchronized rounds so both commit orders are exercised.
+        for _ in 0..6 {
+            save_claude_statusline_state(&claude_path, &mk_claude(10.0)).unwrap();
+            let barrier = Arc::new(Barrier::new(2));
+            let b1 = Arc::clone(&barrier);
+            let b2 = Arc::clone(&barrier);
+            let p1 = claude_path.clone();
+            let p2 = claude_path.clone();
+            let s80 = mk_claude(80.0);
+            let s20 = mk_claude(20.0);
+
+            let t1 = std::thread::spawn(move || {
+                b1.wait();
+                let _ = update_claude_statusline_state(Some(&p1), Some(&s80), false, false, now);
+            });
+            let t2 = std::thread::spawn(move || {
+                b2.wait();
+                let _ = update_claude_statusline_state(Some(&p2), Some(&s20), false, false, now);
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            let final_state = load_claude_statusline_state(&claude_path).expect("saved state");
+            assert!(
+                (final_state.five_hour.unwrap().used_percentage - 80.0).abs() < 1e-6,
+                "concurrent commit must never roll back 80% -> 20%"
+            );
+        }
+
+        // Same race guard for Antigravity statusline_state.json (remaining_fraction 0.20 vs 0.80 -> 0.20 wins).
+        let mk_agy = |rem: f64| {
+            let raw = format!(
+                r#"{{"plan_tier":"Pro","quota":{{"gemini-5h":{{"remaining_fraction":{rem},"reset_time":"{}"}}}}}}"#,
+                reset.to_rfc3339()
+            );
+            parse_statusline_payload_with_meta(&raw, now).unwrap().0
+        };
+        for _ in 0..4 {
+            save_statusline_state(&agy_path, &mk_agy(0.90)).unwrap();
+            let barrier = Arc::new(Barrier::new(2));
+            let b1 = Arc::clone(&barrier);
+            let b2 = Arc::clone(&barrier);
+            let p1 = agy_path.clone();
+            let p2 = agy_path.clone();
+            let s20 = mk_agy(0.20);
+            let s80 = mk_agy(0.80);
+
+            let t1 = std::thread::spawn(move || {
+                b1.wait();
+                let _ = update_antigravity_statusline_state(Some(&p1), Some(&s20), None, None, false);
+            });
+            let t2 = std::thread::spawn(move || {
+                b2.wait();
+                let _ = update_antigravity_statusline_state(Some(&p2), Some(&s80), None, None, false);
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            let final_state = load_statusline_state(&agy_path).expect("saved agy state");
+            let rem = final_state.buckets[0].remaining_fraction.unwrap();
+            assert!(
+                (rem - 0.20).abs() < 1e-4,
+                "concurrent AGY commit must keep tighter 0.20 remaining, got {rem}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
