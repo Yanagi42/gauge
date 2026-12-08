@@ -128,6 +128,14 @@ mod tests {
         }
         fs::remove_file(path).unwrap();
     }
+
+    #[test]
+    fn state_lock_key_hash_matches_bare_relative_and_absolute_path() {
+        let cwd = std::env::current_dir().unwrap();
+        let rel = Path::new("gauge_lock_hash_probe.json");
+        let abs = cwd.join(rel);
+        assert_eq!(state_lock_key_hash(rel), state_lock_key_hash(&abs));
+    }
 }
 
 /// Atomic file write in the application's own directory (never touches `~/.gemini`).
@@ -139,15 +147,22 @@ pub fn atomic_write_json(path: &Path, text: &str) -> Result<(), String> {
 }
 
 fn state_lock_key_hash(path: &Path) -> u64 {
-    let canonical = match (path.parent(), path.file_name()) {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let canonical = match (abs.parent(), abs.file_name()) {
         (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
             if let Ok(canon_parent) = fs::canonicalize(parent) {
                 canon_parent.join(name)
             } else {
-                path.to_path_buf()
+                abs
             }
         }
-        _ => path.to_path_buf(),
+        _ => abs,
     };
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in canonical.to_string_lossy().to_ascii_lowercase().as_bytes() {
@@ -160,8 +175,10 @@ fn state_lock_key_hash(path: &Path) -> u64 {
 /// Serializes cross-process and cross-thread read-merge-save critical sections for a
 /// companion state file (e.g. `statusline_state.json`, `claude_statusline_state.json`)
 /// without creating extra lock files on disk.
+/// Returns `None` without executing `f` if mutex creation or acquisition fails/times out
+/// so an unlocked writer never overwrites a newer state snapshot.
 #[cfg(windows)]
-pub fn with_state_file_lock<R>(path: &Path, f: impl FnOnce() -> R) -> R {
+pub fn try_with_state_file_lock<R>(path: &Path, f: impl FnOnce() -> R) -> Option<R> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
@@ -188,22 +205,23 @@ pub fn with_state_file_lock<R>(path: &Path, f: impl FnOnce() -> R) -> R {
         .chain(std::iter::once(0))
         .collect();
     // SAFETY: `wide` is a NUL-terminated UTF-16 string valid for the synchronous `CreateMutexW` call.
-    let guard = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }
+    let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }
         .ok()
-        .filter(|h| !h.is_invalid() && !h.0.is_null())
-        .map(|handle| {
-            // SAFETY: `handle` is a live mutex returned by `CreateMutexW`; timeout is bounded to 5s.
-            let wait = unsafe { WaitForSingleObject(handle, 5_000) };
-            let acquired = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
-            MutexGuard { handle, acquired }
-        });
+        .filter(|h| !h.is_invalid() && !h.0.is_null())?;
+    // SAFETY: `handle` is a live mutex returned by `CreateMutexW`; timeout is bounded to 5s.
+    let wait = unsafe { WaitForSingleObject(handle, 5_000) };
+    let acquired = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
+    let guard = MutexGuard { handle, acquired };
+    if !guard.acquired {
+        return None;
+    }
     let out = f();
     drop(guard);
-    out
+    Some(out)
 }
 
 #[cfg(not(windows))]
-pub fn with_state_file_lock<R>(path: &Path, f: impl FnOnce() -> R) -> R {
+pub fn try_with_state_file_lock<R>(path: &Path, f: impl FnOnce() -> R) -> Option<R> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
 
@@ -215,7 +233,11 @@ pub fn with_state_file_lock<R>(path: &Path, f: impl FnOnce() -> R) -> R {
         Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
     };
     let _lock = mu.lock().unwrap_or_else(|e| e.into_inner());
-    f()
+    Some(f())
+}
+
+pub fn with_state_file_lock<R>(path: &Path, f: impl FnOnce() -> R) -> Option<R> {
+    try_with_state_file_lock(path, f)
 }
 
 pub fn fmt_countdown(secs: i64) -> String {

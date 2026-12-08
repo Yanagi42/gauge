@@ -623,6 +623,17 @@ impl UsageArchive {
         let raw_spans = scan_archive_session_value_spans_vec(&legacy_bytes)
             .ok_or_else(|| "旧归档 JSON 结构无效，跳过迁移并保留原文件".to_string())?;
 
+        // W3-1: Check ALL existing monthly shards first so legacy migration never imports
+        // an older legacy copy into a newly timestamped shard when another month already
+        // holds a newer copy of the same canonical session key.
+        let mut already_in_shard: HashMap<(AgentFamily, String), ShardId> = HashMap::new();
+        for (existing_sid, existing_path) in discover_shard_files(&shard_dir) {
+            let (_, existing_spans) = read_existing_shard_spans_fail_closed(&existing_path)?;
+            for k in existing_spans.into_keys() {
+                already_in_shard.insert(k, existing_sid);
+            }
+        }
+
         let mut by_shard: BTreeMap<ShardId, HashMap<(AgentFamily, String), (usize, usize)>> =
             BTreeMap::new();
         let mut expected_keys: HashMap<(AgentFamily, String), ShardId> =
@@ -639,6 +650,10 @@ impl UsageArchive {
             .map_err(|e| format!("解析旧归档会话元数据失败: {e}"))?;
             if let Some((actual_key, shard_id, turns_count)) = meta {
                 if turns_count == 0 {
+                    continue;
+                }
+                if let Some(&existing_sid) = already_in_shard.get(&actual_key) {
+                    expected_keys.insert(actual_key, existing_sid);
                     continue;
                 }
                 expected_keys.insert(actual_key.clone(), shard_id);
@@ -706,7 +721,7 @@ impl UsageArchive {
             }
         }
         for key in expected_keys.keys() {
-            if !verified_keys.contains(key) {
+            if !already_in_shard.contains_key(key) && !verified_keys.contains(key) {
                 return Err(format!(
                     "旧归档迁移校验失败（缺失会话 {}:{}），已保留原 archive.json",
                     key.0.as_str(),
@@ -772,16 +787,48 @@ impl UsageArchive {
             .collect()
     }
 
+    /// Partitions targeted recovery keys by their authoritative `on_disk_locs` so a shard
+    /// containing a stale unpruned duplicate cannot overwrite a session whose winning copy lives
+    /// in an earlier-enumerated shard.
+    fn partition_keys_by_loc(
+        &self,
+        wanted: &HashSet<(AgentFamily, String)>,
+    ) -> (HashMap<DiskLoc, HashSet<(AgentFamily, String)>>, HashSet<(AgentFamily, String)>) {
+        let mut by_loc: HashMap<DiskLoc, HashSet<(AgentFamily, String)>> = HashMap::new();
+        let mut unknown: HashSet<(AgentFamily, String)> = HashSet::new();
+        for key in wanted {
+            match self.on_disk_locs.get(key.0, &key.1) {
+                Some(loc) => {
+                    by_loc.entry(loc).or_default().insert(key.clone());
+                }
+                None => {
+                    unknown.insert(key.clone());
+                }
+            }
+        }
+        (by_loc, unknown)
+    }
+
     /// Parses archive shard(s) via `serde_json::from_slice` with zero-copy borrowed `&str` keys.
     /// When `only_keys` is `Some`, reads only the shard(s) holding the vanished keys.
     /// Any shard that fails to read or parse is recorded in `unrecovered_shards` (fail-closed).
     fn load(&mut self, only_keys: Option<&HashSet<(AgentFamily, String)>>) -> bool {
         let sources = self.target_sources_for_keys(only_keys);
+        let partitioned = only_keys.map(|w| self.partition_keys_by_loc(w));
         let mut failed_shards: HashSet<ShardId> = HashSet::new();
         let mut clean_locs: HashSet<DiskLoc> = HashSet::new();
         let mut any_failed = false;
 
         for (loc, path) in sources {
+            let scoped_keys: Option<HashSet<(AgentFamily, String)>> =
+                partitioned.as_ref().map(|(by_loc, unknown)| {
+                    let mut ks = by_loc.get(&loc).cloned().unwrap_or_default();
+                    ks.extend(unknown.iter().cloned());
+                    ks
+                });
+            if scoped_keys.as_ref().is_some_and(HashSet::is_empty) {
+                continue;
+            }
             let Ok(bytes) = std::fs::read(&path) else {
                 any_failed = true;
                 if let DiskLoc::Shard(sid) = loc {
@@ -792,7 +839,7 @@ impl UsageArchive {
             let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
             let mut de = serde_json::Deserializer::from_slice(slice);
             let seed = ArchiveRootSeed {
-                only_keys,
+                only_keys: scoped_keys.as_ref(),
                 loc,
                 out: &mut self.archived_only,
                 on_disk_locs: &mut self.on_disk_locs,
@@ -966,9 +1013,15 @@ impl UsageArchive {
     /// `ArchivedSessionSummary` without allocating historical `TurnRecord` arrays.
     fn load_summaries_only(&mut self, only_keys: &HashSet<(AgentFamily, String)>) -> bool {
         let sources = self.target_sources_for_keys(Some(only_keys));
+        let (by_loc, unknown) = self.partition_keys_by_loc(only_keys);
         let mut tz_cache = LocalTzCache::new();
         let mut any_failed = false;
         for (loc, path) in sources {
+            let mut scoped_keys = by_loc.get(&loc).cloned().unwrap_or_default();
+            scoped_keys.extend(unknown.iter().cloned());
+            if scoped_keys.is_empty() {
+                continue;
+            }
             let Ok(bytes) = std::fs::read(&path) else {
                 any_failed = true;
                 continue;
@@ -976,7 +1029,7 @@ impl UsageArchive {
             let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
             let mut de = serde_json::Deserializer::from_slice(slice);
             let seed = ArchiveSummaryRootSeed {
-                only_keys: Some(only_keys),
+                only_keys: Some(&scoped_keys),
                 loc,
                 out: &mut self.archived_summaries,
                 on_disk_locs: &mut self.on_disk_locs,
@@ -1523,8 +1576,11 @@ impl UsageArchive {
                 let mut key_buf = String::new();
                 for key in &sorted_keys {
                     let (family, cid) = (key.0, key.1.as_str());
-                    if self.pending_prunes.get(&shard_id).is_some_and(|keys| keys.contains(key))
-                        && !live_sig_map.contains_key(key) { continue; }
+                    let is_known_loser =
+                        self.pending_prunes.get(&shard_id).is_some_and(|keys| keys.contains(key));
+                    if is_known_loser && !live_sig_map.contains_key(key) {
+                        continue;
+                    }
                     let raw_span = existing_spans.get(key).copied();
                     let is_live_for_shard = live_sig_map.contains_key(key);
                     let need_fresh = is_live_for_shard
@@ -1541,6 +1597,12 @@ impl UsageArchive {
                     } else {
                         None
                     };
+
+                    // W3-2: Never copy a known losing duplicate into a newly timestamped shard
+                    // when reloading the live session failed (would promote stale history on restart).
+                    if fresh_arch.is_none() && is_known_loser && raw_span.is_some() {
+                        return Err("刷新失败，拒绝将过期副本提升为新时间戳分片".to_string());
+                    }
 
                     if fresh_arch.is_none() && raw_span.is_none() {
                         continue;
@@ -1855,7 +1917,12 @@ impl UsageArchive {
             if live_by_key.contains_key(&key_ref) {
                 continue;
             }
-            let target_shard = shard_for_archived(a);
+            // W3-5: Keep archived-only entries in their recorded on-disk shard (e.g. sessions whose
+            // turns lack timestamps but were persisted under a month via `last_time` fallback).
+            let target_shard = match self.on_disk_locs.get(k.0, &k.1) {
+                Some(DiskLoc::Shard(sid)) => sid,
+                _ => shard_for_archived(a),
+            };
             if self.dirty_shards.contains(&target_shard) {
                 by_shard
                     .entry(target_shard)
@@ -3440,7 +3507,8 @@ fn scan_archive_session_value_spans_vec(bytes: &[u8]) -> Option<Vec<(String, usi
 }
 
 /// Scans top-level `"sessions": { "<key>": <json_value>, ... }` in raw archive JSON bytes and
-/// returns the exact `(start, end)` byte span of each session's raw JSON value object.
+/// returns the exact `(start, end)` byte span of each session's raw JSON value object keyed by
+/// the payload's canonical `(AgentFamily, conversation_id)` identity (matching load/reconcile).
 /// Enables zero-deserialization verbatim pass-through merging of unchanged historical sessions.
 fn scan_archive_session_value_spans(
     bytes: &[u8],
@@ -3448,8 +3516,23 @@ fn scan_archive_session_value_spans(
     let raw = scan_archive_session_value_spans_vec(bytes)?;
     let mut spans = HashMap::with_capacity(raw.len());
     for (raw_key, val_start, val_end) in raw {
-        let (fam, cid) = parse_archive_raw_key(&raw_key);
-        spans.insert((fam, cid.to_string()), (val_start, val_end));
+        // W3-4: Resolve payload's canonical `(AgentFamily, conversation_id)` identity so pruning
+        // never mismatches when a raw JSON object key differs from the embedded `conversation_id`/`source`.
+        let mut de = serde_json::Deserializer::from_slice(&bytes[val_start..val_end]);
+        let canonical_key = de::DeserializeSeed::deserialize(
+            ArchiveSessionMetaOnlySeed {
+                raw_key: raw_key.as_str(),
+            },
+            &mut de,
+        )
+        .ok()
+        .flatten()
+        .map(|(k, _, _)| k)
+        .unwrap_or_else(|| {
+            let (fam, cid) = parse_archive_raw_key(&raw_key);
+            (fam, cid.to_string())
+        });
+        spans.insert(canonical_key, (val_start, val_end));
     }
     Some(spans)
 }
@@ -5925,6 +6008,137 @@ mod tests {
             assert_eq!(t.gen_ds(), Some(52));
             assert!((t.native_cost_usd().unwrap() - 0.25).abs() < 1e-5);
             assert!(t.is_stream_decode_tps());
+        }
+
+        // --- W3-1: legacy migration skips key already present in a newer monthly shard ---
+        {
+            let sub = dir.join("w3_1");
+            let legacy_path = sub.join("archive.json");
+            let shard_dir = sub.join("archive");
+            std::fs::create_dir_all(&shard_dir).unwrap();
+            let jan = ShardId::Month { year: 2026, month: 1 };
+            let feb = ShardId::Month { year: 2026, month: 2 };
+            // Existing Feb shard has 2-turn newer version; legacy archive.json has older 1-turn Jan copy.
+            std::fs::write(
+                feb.path_in(&shard_dir),
+                r#"{"schema_version":1,"sessions":{"s1":{"source":"cli","title":"s1","workspace":"","turns":[{"step":1,"ts":"2026-01-10T10:00:00Z","m":"gemini-4-neon","in":100,"cr":0,"out":100},{"step":2,"ts":"2026-02-10T10:00:00Z","m":"gemini-4-neon","in":100,"cr":0,"out":200}]}},"updated_at":"2026-02-10T10:00:00Z"}"#,
+            ).unwrap();
+            std::fs::write(
+                &legacy_path,
+                r#"{"schema_version":1,"sessions":{"s1":{"source":"cli","title":"s1","workspace":"","turns":[{"step":1,"ts":"2026-01-10T10:00:00Z","m":"gemini-4-neon","in":100,"cr":0,"out":100}]}}}"#,
+            ).unwrap();
+            let mut arch = UsageArchive::new(Some(legacy_path), true);
+            let back = arch.sync_and_backfill(&[], &pricing, true);
+            assert_eq!(back.len(), 1);
+            assert_eq!(back[0].turns.len(), 2, "newer Feb copy must survive legacy migration");
+            assert!(!jan.path_in(&shard_dir).exists(), "stale Jan copy must not be imported");
+        }
+
+        // --- W3-3: recovering two vanished sessions respects per-loc winning shard ---
+        {
+            let sub = dir.join("w3_3");
+            let arch_path = sub.join("archive.json");
+            let shard_dir = sub.join("archive");
+            std::fs::create_dir_all(&shard_dir).unwrap();
+            let jan = ShardId::Month { year: 2026, month: 1 };
+            let feb = ShardId::Month { year: 2026, month: 2 };
+            std::fs::write(
+                jan.path_in(&shard_dir),
+                r#"{"schema_version":1,"sessions":{"claude-code:a":{"conversation_id":"a","source":"claude-code","title":"a","workspace":"","turns":[{"step":1,"ts":"2026-01-10T10:00:00Z","m":"claude-opus-4-6","in":100,"cr":0,"out":999}]}},"updated_at":"2026-03-01T00:00:10Z"}"#,
+            ).unwrap();
+            std::fs::write(
+                feb.path_in(&shard_dir),
+                r#"{"schema_version":1,"sessions":{"claude-code:a":{"conversation_id":"a","source":"claude-code","title":"a","workspace":"","turns":[{"step":1,"ts":"2026-02-10T10:00:00Z","m":"claude-opus-4-6","in":100,"cr":0,"out":111}]},"claude-code:b":{"conversation_id":"b","source":"claude-code","title":"b","workspace":"","turns":[{"step":1,"ts":"2026-02-10T10:00:00Z","m":"claude-opus-4-6","in":100,"cr":0,"out":222}]}},"updated_at":"2026-03-01T00:00:01Z"}"#,
+            ).unwrap();
+            let s_a = mk_sess("a", "2026-01-10T10:00:00Z", 999, None, None, false);
+            let s_b = mk_sess("b", "2026-02-10T10:00:00Z", 222, None, None, false);
+            let mut arch = UsageArchive::new(Some(arch_path), true);
+            let _ = arch.sync_and_backfill(&[s_a, s_b], &pricing, false);
+            // Both vanish before duplicate cleanup runs: recovering {a, b} must keep Jan's 999 for `a`!
+            let back = arch.sync_and_backfill(&[], &pricing, false);
+            let rec_a = back.iter().find(|s| s.conversation_id == "a").expect("recovered a");
+            assert_eq!(rec_a.turns[0].output_tokens(), 999);
+            assert!(back.iter().any(|s| s.conversation_id == "b"));
+        }
+
+        // --- W3-4: span index uses canonical payload identity (not raw key alias) ---
+        {
+            let shard_bytes = br#"{"schema_version":1,"sessions":{"legacy-a":{"conversation_id":"a","source":"claude-code","title":"a","workspace":"","turns":[{"step":1,"ts":"2026-01-10T10:00:00Z","m":"claude-opus-4-6","in":10,"cr":0,"out":10}]},"a":{"conversation_id":"b","source":"claude-code","title":"b","workspace":"","turns":[{"step":1,"ts":"2026-01-10T10:00:00Z","m":"claude-opus-4-6","in":10,"cr":0,"out":20}]}},"updated_at":"2026-03-01T00:00:01Z"}"#;
+            let spans = scan_archive_session_value_spans(shard_bytes).expect("valid shard");
+            let span_a = spans.get(&(AgentFamily::ClaudeCode, "a".to_string())).expect("canonical a");
+            let span_b = spans.get(&(AgentFamily::ClaudeCode, "b".to_string())).expect("canonical b");
+            assert!(std::str::from_utf8(&shard_bytes[span_a.0..span_a.1]).unwrap().contains("\"out\":10"));
+            assert!(std::str::from_utf8(&shard_bytes[span_b.0..span_b.1]).unwrap().contains("\"out\":20"));
+        }
+
+        // --- W3-5: full-mode rewrite keeps archived session with timestamp-less turns in its disk shard ---
+        {
+            let sub = dir.join("w3_5");
+            let arch_path = sub.join("archive.json");
+            let shard_dir = sub.join("archive");
+            std::fs::create_dir_all(&shard_dir).unwrap();
+            let feb = ShardId::Month { year: 2026, month: 2 };
+            std::fs::write(
+                feb.path_in(&shard_dir),
+                r#"{"schema_version":1,"sessions":{"claude-code:noturn-ts":{"conversation_id":"noturn-ts","source":"claude-code","title":"no-ts","workspace":"","turns":[{"step":1,"m":"claude-opus-4-6","in":100,"cr":0,"out":777}]}},"updated_at":"2026-02-20T00:00:00Z"}"#,
+            ).unwrap();
+            let s_other = mk_sess("feb-live", "2026-02-21T00:00:00Z", 50, None, None, false);
+            let mut arch = UsageArchive::new(Some(arch_path), true);
+            let back = arch.sync_and_backfill(&[s_other], &pricing, true);
+            assert_eq!(back.len(), 1);
+            assert_eq!(back[0].conversation_id, "noturn-ts");
+            let feb_val: Value = serde_json::from_str(&std::fs::read_to_string(feb.path_in(&shard_dir)).unwrap()).unwrap();
+            assert!(
+                feb_val["sessions"].as_object().unwrap().contains_key("claude-code:noturn-ts"),
+                "neighboring timestamp-less archived session must survive Feb rewrite"
+            );
+        }
+
+        // --- W3-2: failed summary reload must NOT promote stale losing duplicate into newly timestamped shard ---
+        {
+            let sub = dir.join("w3_2");
+            let arch_path = sub.join("archive.json");
+            let shard_dir = sub.join("archive");
+            std::fs::create_dir_all(&shard_dir).unwrap();
+            let jan = ShardId::Month { year: 2026, month: 1 };
+            let feb = ShardId::Month { year: 2026, month: 2 };
+            let jan_bytes = br#"{"schema_version":1,"sessions":{"claude-code:dup":{"conversation_id":"dup","source":"claude-code","title":"dup","workspace":"","turns":[{"step":1,"ts":"2026-01-10T10:00:00Z","m":"claude-opus-4-6","in":100,"cr":0,"out":999}]}},"updated_at":"2026-03-01T00:00:10Z"}"#;
+            let feb_bytes = br#"{"schema_version":1,"sessions":{"claude-code:dup":{"conversation_id":"dup","source":"claude-code","title":"dup","workspace":"","turns":[{"step":1,"ts":"2026-02-10T10:00:00Z","m":"claude-opus-4-6","in":100,"cr":0,"out":111}]}},"updated_at":"2026-03-01T00:00:01Z"}"#;
+            std::fs::write(jan.path_in(&shard_dir), jan_bytes).unwrap();
+            std::fs::write(feb.path_in(&shard_dir), feb_bytes).unwrap();
+
+            // Live `dup` now targets Feb alongside another dirty Feb session `other`; loading `dup` fails (`None`).
+            let s_dup_feb = mk_sess("dup", "2026-02-20T10:00:00Z", 555, None, None, false);
+            let s_other_feb = mk_sess("other", "2026-02-21T10:00:00Z", 50, None, None, false);
+            let mut tz = LocalTzCache::new();
+            let sum_dup = SessionSummaryData::from_turns(&s_dup_feb.turns, &mut tz);
+            let sum_other = SessionSummaryData::from_turns(&s_other_feb.turns, &mut tz);
+            let mut arch = UsageArchive::new(Some(arch_path), true);
+            arch.set_summary_only(true);
+            let pairs = [
+                (&s_dup_feb, Some(&sum_dup)),
+                (&s_other_feb, Some(&sum_other)),
+            ];
+            let _ = arch.sync_and_backfill_summary(
+                &pairs,
+                &pricing,
+                u64::MAX,
+                true,
+                false,
+                &SourceDiscoveryFilter::All,
+                |_fam, cid| {
+                    if cid == "other" {
+                        Some(archived_from_session(&s_other_feb))
+                    } else {
+                        None
+                    }
+                },
+            );
+            assert_eq!(
+                std::fs::read(feb.path_in(&shard_dir)).unwrap(),
+                feb_bytes,
+                "Feb shard must not be rewritten/restamped when a known losing duplicate failed reload"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);

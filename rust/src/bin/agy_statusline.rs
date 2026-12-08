@@ -1287,7 +1287,7 @@ fn update_claude_statusline_state(
     };
     if let (Some(path), Some(inc)) = (target_state, parsed) {
         if !no_save {
-            return with_state_file_lock(path, || {
+            if let Some(effective) = with_state_file_lock(path, || {
                 let latest = load_claude_statusline_state(path);
                 let (effective, had_no_existing) = apply(latest);
                 if inc.has_any_window() || had_no_existing {
@@ -1296,7 +1296,9 @@ fn update_claude_statusline_state(
                     }
                 }
                 effective
-            });
+            }) {
+                return effective;
+            }
         }
     }
     let existing = target_state.and_then(load_claude_statusline_state);
@@ -1314,14 +1316,16 @@ fn update_antigravity_statusline_state(
     let incoming_had_buckets = !inc.buckets.is_empty();
     if let Some(path) = target_state {
         if !no_save {
-            return with_state_file_lock(path, || {
+            if let Some(merged) = with_state_file_lock(path, || {
                 let latest = load_statusline_state(path);
                 let merged = merge_statusline_quota_with_burn(inc, latest.as_ref(), burn_ctx_opt);
                 if incoming_had_buckets || latest.is_none() {
                     let _ = save_statusline_state(path, &merged);
                 }
-                Some(merged)
-            });
+                merged
+            }) {
+                return Some(merged);
+            }
         }
     }
     Some(merge_statusline_quota_with_burn(inc, preloaded_existing, burn_ctx_opt))
