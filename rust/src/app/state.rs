@@ -2,26 +2,29 @@
 //! telemetry ticks, session actions, and pricing/budget/date inline editor workflows.
 
 use chrono::{Local, NaiveDate, Timelike, Utc};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetCursorPos, IsWindowVisible, KillTimer, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
+    FindWindowW, GetCursorPos, IsWindowVisible, KillTimer, PostMessageW, ShowWindow, SW_HIDE,
+    SW_SHOWNOACTIVATE,
 };
 
 use crate::commands::{
     TIMER_FILES_DEBOUNCE, TIMER_PILL_SURFACE_IDLE, TIMER_SEARCH_DEBOUNCE, TIMER_TELEMETRY,
-    TIMER_TOKENS, TIMER_TOP_AUTO_HIDE, TIMER_TRAY_HOVER,
+    TIMER_TOKENS, TIMER_TOP_AUTO_HIDE, TIMER_TRAY_HOVER, WM_APP_SCAN_DONE,
 };
 use crate::d2d::theme_for;
 use crate::dashboard::{DashboardView, Tab, TelemetryRepaintMode};
 use crate::launcher;
 use crate::pricing::ModelRate;
 use crate::quota;
-use crate::stats::{self, DateScope, ScanDelta, ScanHints, ScanSnapshot};
+use crate::stats::{self, DateScope, IncrementalScanner, ScanDelta, ScanHints, ScanPatch, ScanSnapshot};
 use crate::telemetry::{
     apply_pill_topmost, broadcast_prefs_sync, compact_heap_and_trim_working_set,
     copy_text_to_clipboard, get_work_area, is_cursor_in_top_auto_hide_zone, is_pill_top_docked,
@@ -31,6 +34,231 @@ use crate::telemetry::{
 
 use super::window::broadcast_meta_sync;
 use super::AppState;
+
+const ASYNC_PENDING_HINT_CAP: usize = 64;
+
+pub(crate) enum PendingAsyncScan {
+    Hints {
+        hints: ScanHints,
+        date_rolled: bool,
+    },
+    Full {
+        force: bool,
+        reload_session_meta: bool,
+        date_rolled: bool,
+    },
+}
+
+impl PendingAsyncScan {
+    fn merge(&mut self, incoming: PendingAsyncScan) {
+        match (self, incoming) {
+            (
+                PendingAsyncScan::Full {
+                    force: f1,
+                    reload_session_meta: r1,
+                    date_rolled: d1,
+                },
+                PendingAsyncScan::Full {
+                    force: f2,
+                    reload_session_meta: r2,
+                    date_rolled: d2,
+                },
+            ) => {
+                *f1 |= f2;
+                *r1 |= r2;
+                *d1 |= d2;
+            }
+            (
+                PendingAsyncScan::Full {
+                    date_rolled: d1, ..
+                },
+                PendingAsyncScan::Hints {
+                    date_rolled: d2, ..
+                },
+            ) => {
+                *d1 |= d2;
+            }
+            (
+                slot @ PendingAsyncScan::Hints { .. },
+                PendingAsyncScan::Full {
+                    force,
+                    reload_session_meta,
+                    date_rolled,
+                },
+            ) => {
+                let prev_dr = match slot {
+                    PendingAsyncScan::Hints { date_rolled: d, .. } => *d,
+                    PendingAsyncScan::Full { date_rolled: d, .. } => *d,
+                };
+                *slot = PendingAsyncScan::Full {
+                    force,
+                    reload_session_meta,
+                    date_rolled: prev_dr | date_rolled,
+                };
+            }
+            (
+                PendingAsyncScan::Hints {
+                    hints: h1,
+                    date_rolled: d1,
+                },
+                PendingAsyncScan::Hints {
+                    hints: h2,
+                    date_rolled: d2,
+                },
+            ) => {
+                *d1 |= d2;
+                h1.has_companion_change |= h2.has_companion_change;
+                if h1.overflow || h2.overflow {
+                    h1.overflow = true;
+                    h1.paths.clear();
+                } else {
+                    for p in h2.paths {
+                        if !h1.paths.iter().any(|e| e == &p) {
+                            if h1.paths.len() >= ASYNC_PENDING_HINT_CAP {
+                                h1.overflow = true;
+                                h1.paths.clear();
+                                break;
+                            }
+                            h1.paths.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum AsyncScanJob {
+    Hints(ScanHints),
+    Full { reload_session_meta: bool },
+}
+
+struct AsyncScanRequest {
+    scanner: IncrementalScanner,
+    job: AsyncScanJob,
+    force: bool,
+    date_rolled: bool,
+}
+
+struct AsyncScanResponse {
+    scanner: IncrementalScanner,
+    delta: ScanDelta,
+    patch: ScanPatch,
+    force: bool,
+    date_rolled: bool,
+}
+
+/// Single persistent background scanner thread so periodic scans and debounced monthly archive
+/// persistence never block the Win32 UI message pump (`GetMessageW` / `WndProc`).
+pub(crate) struct AsyncScanWorker {
+    req_tx: Option<mpsc::Sender<Box<AsyncScanRequest>>>,
+    resp_rx: mpsc::Receiver<Box<AsyncScanResponse>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl AsyncScanWorker {
+    fn start(notify_hwnd: HWND) -> Option<Self> {
+        if notify_hwnd.0.is_null() {
+            return None;
+        }
+        let (req_tx, req_rx) = mpsc::channel::<Box<AsyncScanRequest>>();
+        let (resp_tx, resp_rx) = mpsc::channel::<Box<AsyncScanResponse>>();
+        let hwnd_raw = notify_hwnd.0 as isize;
+        let join = std::thread::Builder::new()
+            .name("gauge-scan".to_string())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let target_hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+                while let Ok(req) = req_rx.recv() {
+                    let AsyncScanRequest {
+                        mut scanner,
+                        job,
+                        force,
+                        date_rolled,
+                    } = *req;
+                    let (delta, patch) = match std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| match job {
+                            AsyncScanJob::Hints(hints) => {
+                                scanner.scan_with_hints_detached(&hints)
+                            }
+                            AsyncScanJob::Full { reload_session_meta } => {
+                                if reload_session_meta {
+                                    scanner.reload_session_meta();
+                                }
+                                scanner.scan_if_changed_detached()
+                            }
+                        }),
+                    ) {
+                        Ok(res) => res,
+                        Err(_) => (
+                            ScanDelta::default(),
+                            ScanPatch::Idle {
+                                expired_running: Vec::new(),
+                                scan_ms: 0.0,
+                            },
+                        ),
+                    };
+                    let send_ok = resp_tx
+                        .send(Box::new(AsyncScanResponse {
+                            scanner,
+                            delta,
+                            patch,
+                            force,
+                            date_rolled,
+                        }))
+                        .is_ok();
+                    if send_ok {
+                        // SAFETY:
+                        // Operation: `PostMessageW` posts custom pointer-free `WM_APP_SCAN_DONE`
+                        // (`WPARAM(0)`, `LPARAM(0)`) to the UI thread window.
+                        // Contract (Win32 `PostMessageW`): thread-safe across threads; `target_hwnd`
+                        // is verified non-null on worker creation and `AsyncScanWorker::drop` joins
+                        // this thread before `WM_DESTROY` finishes (even if racing, Win32 safely
+                        // rejects invalid HWNDs with an error without UB).
+                        unsafe {
+                            let _ = PostMessageW(
+                                target_hwnd,
+                                WM_APP_SCAN_DONE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            req_tx: Some(req_tx),
+            resp_rx,
+            join: Some(join),
+        })
+    }
+
+    fn send(&self, req: Box<AsyncScanRequest>) -> std::result::Result<(), Box<AsyncScanRequest>> {
+        if let Some(tx) = &self.req_tx {
+            tx.send(req).map_err(|e| e.0)
+        } else {
+            Err(req)
+        }
+    }
+
+    fn try_recv(&self) -> Option<Box<AsyncScanResponse>> {
+        self.resp_rx.try_recv().ok()
+    }
+
+    fn recv_blocking(&self) -> Option<Box<AsyncScanResponse>> {
+        self.resp_rx.recv().ok()
+    }
+}
+
+impl Drop for AsyncScanWorker {
+    fn drop(&mut self) {
+        self.req_tx.take();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
 
 impl AppState {
     pub(crate) fn to_prefs(&self) -> UserPrefs {
@@ -633,14 +861,16 @@ impl AppState {
         // safely stay at 30s/60s when DirWatcher is healthy.
         if now.duration_since(self.last_running_expire_check) >= Duration::from_secs(10) {
             self.last_running_expire_check = now;
-            if self.scanner.expire_running_hints_only(&mut self.snapshot) {
-                self.refresh_running_session_cache();
-                self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
-                if let Some(view) = &mut self.dash_view {
-                    view.mark_data_dirty();
+            if let Some(scanner) = self.scanner.as_mut() {
+                if scanner.expire_running_hints_only(&mut self.snapshot) {
+                    self.refresh_running_session_cache();
+                    self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
+                    if let Some(view) = &mut self.dash_view {
+                        view.mark_data_dirty();
+                    }
+                    self.invalidate_dashboard();
+                    need_pill_redraw = true;
                 }
-                self.invalidate_dashboard();
-                need_pill_redraw = true;
             }
         }
 
@@ -752,6 +982,190 @@ impl AppState {
         self.sync_timers();
     }
 
+    /// Reclaims `self.scanner` if a background scan is currently in-flight.
+    /// When `apply_ui` is true, dispatches full UI/tray/timer side effects via `apply_scan_delta`
+    /// (set `apply_ui = false` on shutdown/suspend or when an immediate sync scan will follow).
+    fn reclaim_scanner_blocking(&mut self, apply_ui: bool) {
+        if self.scanner.is_some() {
+            return;
+        }
+        let resp = self
+            .scan_worker
+            .as_ref()
+            .and_then(AsyncScanWorker::recv_blocking);
+        if let Some(resp) = resp {
+            self.scanner = Some(resp.scanner);
+            resp.patch.apply_to(&mut self.snapshot);
+            if apply_ui {
+                self.apply_scan_delta(resp.delta, resp.force, resp.date_rolled);
+            } else {
+                self.last_scan_at = Instant::now();
+                if resp.delta.changed || resp.delta.running_changed {
+                    self.refresh_running_session_cache();
+                    self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
+                    if let Some(view) = &mut self.dash_view {
+                        view.mark_data_dirty();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ensures `self.scanner` is back on the UI thread without panicking inside `WndProc`.
+    pub(crate) fn try_scanner_mut_blocking(
+        &mut self,
+        apply_ui: bool,
+    ) -> Option<&mut IncrementalScanner> {
+        self.reclaim_scanner_blocking(apply_ui);
+        self.scanner.as_mut()
+    }
+
+    /// Flushes debounced archive changes safely (reclaiming the scanner if a background scan is
+    /// in flight). Use on suspend/endsession/shutdown.
+    pub(crate) fn flush_archive_blocking(&mut self) {
+        if let Some(sc) = self.try_scanner_mut_blocking(false) {
+            sc.flush_archive();
+        }
+    }
+
+    /// Stops the background scan worker thread cleanly and flushes any pending archive writes.
+    pub(crate) fn shutdown_scanner_and_flush(&mut self) {
+        self.pending_async_scan = None;
+        self.flush_archive_blocking();
+        self.scan_worker.take();
+    }
+
+    /// Non-blocking drain of a completed background scan response.
+    /// Recovers cleanly even if a `WM_APP_SCAN_DONE` wakeup was dropped or skipped during a
+    /// re-entrant `with_app` borrow, preventing `self.scanner` from stalling at `None`.
+    fn try_reclaim_finished_async_scan(&mut self) -> bool {
+        let Some(resp) = self.scan_worker.as_ref().and_then(AsyncScanWorker::try_recv) else {
+            return false;
+        };
+        self.scanner = Some(resp.scanner);
+        resp.patch.apply_to(&mut self.snapshot);
+        self.apply_scan_delta(resp.delta, resp.force, resp.date_rolled);
+        true
+    }
+
+    fn dispatch_or_queue_async_scan(&mut self, mut pending: PendingAsyncScan) {
+        if self.self_test_mode {
+            self.execute_pending_sync(pending);
+            return;
+        }
+        let owner = self.timer_owner_hwnd();
+        if owner.0.is_null() {
+            self.execute_pending_sync(pending);
+            return;
+        }
+        if self.scanner.is_none() {
+            let _ = self.try_reclaim_finished_async_scan();
+        }
+        if self.scanner.is_none() {
+            if let Some(existing) = &mut self.pending_async_scan {
+                existing.merge(pending);
+            } else {
+                self.pending_async_scan = Some(pending);
+            }
+            return;
+        }
+        if let Some(queued) = self.pending_async_scan.take() {
+            pending.merge(queued);
+        }
+        if self.scan_worker.is_none() {
+            self.scan_worker = AsyncScanWorker::start(owner);
+        }
+        if self.scan_worker.is_none() {
+            self.execute_pending_sync(pending);
+            return;
+        }
+        let Some(scanner) = self.scanner.take() else {
+            return;
+        };
+        let (job, force, date_rolled) = match pending {
+            PendingAsyncScan::Hints { hints, date_rolled } => {
+                (AsyncScanJob::Hints(hints), false, date_rolled)
+            }
+            PendingAsyncScan::Full {
+                force,
+                reload_session_meta,
+                date_rolled,
+            } => (
+                AsyncScanJob::Full {
+                    reload_session_meta,
+                },
+                force,
+                date_rolled,
+            ),
+        };
+        let req = Box::new(AsyncScanRequest {
+            scanner,
+            job,
+            force,
+            date_rolled,
+        });
+        if let Err(returned) = self.scan_worker.as_ref().unwrap().send(req) {
+            // Worker channel closed unexpectedly: restore scanner and fall back synchronously.
+            self.scanner = Some(returned.scanner);
+            self.scan_worker = None;
+            let fallback = match returned.job {
+                AsyncScanJob::Hints(hints) => PendingAsyncScan::Hints {
+                    hints,
+                    date_rolled: returned.date_rolled,
+                },
+                AsyncScanJob::Full {
+                    reload_session_meta,
+                } => PendingAsyncScan::Full {
+                    force: returned.force,
+                    reload_session_meta,
+                    date_rolled: returned.date_rolled,
+                },
+            };
+            self.execute_pending_sync(fallback);
+        }
+    }
+
+    fn execute_pending_sync(&mut self, mut pending: PendingAsyncScan) {
+        // Reclaim any in-flight scan and fold any queued async scan so nothing is stranded or lost.
+        self.reclaim_scanner_blocking(false);
+        if let Some(queued) = self.pending_async_scan.take() {
+            pending.merge(queued);
+        }
+        let Some(sc) = self.scanner.as_mut() else {
+            return;
+        };
+        match pending {
+            PendingAsyncScan::Hints { hints, date_rolled } => {
+                let (delta, patch) = sc.scan_with_hints_detached(&hints);
+                patch.apply_to(&mut self.snapshot);
+                self.apply_scan_delta(delta, false, date_rolled);
+            }
+            PendingAsyncScan::Full {
+                force,
+                reload_session_meta,
+                date_rolled,
+            } => {
+                if reload_session_meta {
+                    sc.reload_session_meta();
+                }
+                let (delta, patch) = sc.scan_if_changed_detached();
+                patch.apply_to(&mut self.snapshot);
+                self.apply_scan_delta(delta, force, date_rolled);
+            }
+        }
+    }
+
+    pub(crate) fn on_async_scan_done(&mut self) {
+        let _ = self.try_reclaim_finished_async_scan();
+        // Even if a synchronous reclaim already drained `resp_rx` before `WM_APP_SCAN_DONE`
+        // arrived, still drain any coalesced `pending_async_scan` while `self.scanner` is idle.
+        if self.scanner.is_some() {
+            if let Some(next) = self.pending_async_scan.take() {
+                self.dispatch_or_queue_async_scan(next);
+            }
+        }
+    }
+
     pub(crate) fn on_files_debounce_timer(&mut self, hwnd: HWND) {
         self.files_debounce_armed = false;
         if self.demo_mode {
@@ -782,11 +1196,25 @@ impl AppState {
             has_companion_change: watcher_hints.has_companion_change,
         };
         let date_rolled = self.ensure_today_key();
-        let delta = self.scanner.scan_with_hints(&mut self.snapshot, &scan_hints);
-        self.apply_scan_delta(delta, false, date_rolled);
+        self.dispatch_or_queue_async_scan(PendingAsyncScan::Hints {
+            hints: scan_hints,
+            date_rolled,
+        });
     }
 
     pub(crate) fn refresh_tokens(&mut self, force: bool) {
+        self.refresh_tokens_impl(force, false, false);
+    }
+
+    pub(crate) fn refresh_tokens_with_meta_reload(&mut self) {
+        self.refresh_tokens_impl(true, true, false);
+    }
+
+    pub(crate) fn refresh_tokens_sync(&mut self, force: bool) {
+        self.refresh_tokens_impl(force, false, true);
+    }
+
+    fn refresh_tokens_impl(&mut self, force: bool, reload_session_meta: bool, sync_now: bool) {
         if self.demo_mode {
             if force {
                 self.redraw_pill();
@@ -809,8 +1237,16 @@ impl AppState {
             let _ = w.drain_hints();
         }
         let date_rolled = self.ensure_today_key();
-        let delta = self.scanner.scan_if_changed(&mut self.snapshot);
-        self.apply_scan_delta(delta, force, date_rolled);
+        let job = PendingAsyncScan::Full {
+            force,
+            reload_session_meta,
+            date_rolled,
+        };
+        if sync_now {
+            self.execute_pending_sync(job);
+        } else {
+            self.dispatch_or_queue_async_scan(job);
+        }
     }
 
     pub(crate) fn lookup_session(&self, cid: &str) -> Option<stats::SessionInfo> {
@@ -834,9 +1270,12 @@ impl AppState {
             self.notify_banner("演示模式不写入磁盘", false);
             return;
         }
-        match self.scanner.toggle_session_pin(cid) {
+        let Some(sc) = self.try_scanner_mut_blocking(true) else {
+            return;
+        };
+        match sc.toggle_session_pin(cid) {
             Ok(now_pinned) => {
-                self.refresh_tokens(true);
+                self.refresh_tokens_sync(true);
                 broadcast_meta_sync(sender);
                 self.notify_banner(
                     if now_pinned { "已置顶该会话" } else { "已取消置顶" },
@@ -1160,9 +1599,12 @@ impl AppState {
         };
 
         let rate = ModelRate::new(input, cache_read, cache_write, output);
-        match self.scanner.upsert_pricing_rule(&model, rate) {
+        let Some(sc) = self.try_scanner_mut_blocking(true) else {
+            return;
+        };
+        match sc.upsert_pricing_rule(&model, rate) {
             Ok(()) => {
-                self.refresh_tokens(true);
+                self.refresh_tokens_sync(true);
                 let matched_idx = self
                     .snapshot
                     .pricing_rows
@@ -1210,13 +1652,16 @@ impl AppState {
         let Some(key) = target else {
             return;
         };
-        match self.scanner.remove_pricing_rule(&key) {
+        let Some(sc) = self.try_scanner_mut_blocking(true) else {
+            return;
+        };
+        match sc.remove_pricing_rule(&key) {
             Ok(true) => {
                 let prev_sel = self
                     .dash_view
                     .as_ref()
                     .and_then(|v| v.pricing_selected_model.clone());
-                self.refresh_tokens(true);
+                self.refresh_tokens_sync(true);
                 let next_idx = prev_sel
                     .as_deref()
                     .and_then(|s| {
@@ -1347,11 +1792,14 @@ impl AppState {
             quota_warn_rem_pct: self.snapshot.budget.quota_warn_rem_pct,
             quota_crit_rem_pct: self.snapshot.budget.quota_crit_rem_pct,
         };
-        match self.scanner.save_budget(cfg) {
+        let Some(sc) = self.try_scanner_mut_blocking(true) else {
+            return;
+        };
+        match sc.save_budget(cfg) {
             Ok(()) => {
                 self.fired_alerts.clear();
                 self.last_tray_alert_sig = None;
-                self.refresh_tokens(true);
+                self.refresh_tokens_sync(true);
                 self.load_budget_into_editor();
                 if let Some(view) = &mut self.dash_view {
                     view.set_pricing_status("已保存预算阈值至本地 budget.json，胶囊与提醒已生效", false);
@@ -1379,11 +1827,14 @@ impl AppState {
             return;
         }
         let cfg = quota::BudgetConfig::default();
-        match self.scanner.save_budget(cfg) {
+        let Some(sc) = self.try_scanner_mut_blocking(true) else {
+            return;
+        };
+        match sc.save_budget(cfg) {
             Ok(()) => {
                 self.fired_alerts.clear();
                 self.last_tray_alert_sig = None;
-                self.refresh_tokens(true);
+                self.refresh_tokens_sync(true);
                 self.load_budget_into_editor();
                 if let Some(view) = &mut self.dash_view {
                     view.set_pricing_status("已清空预算限制（配额低余量提醒仍保持默认）", false);
@@ -1528,6 +1979,129 @@ impl AppState {
             if !self.pricing_edits.date_initialized {
                 self.pricing_edits.set_date_texts(vals);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_pending_async_scan_merge_coalescing_upgrade_and_cap() {
+        // 1) Hints + Hints: deduplicates paths, ORs companion/date_rolled, and overflows past cap.
+        let mut p = PendingAsyncScan::Hints {
+            hints: ScanHints {
+                paths: vec![PathBuf::from("a.jsonl"), PathBuf::from("b.jsonl")],
+                overflow: false,
+                has_companion_change: false,
+            },
+            date_rolled: false,
+        };
+        p.merge(PendingAsyncScan::Hints {
+            hints: ScanHints {
+                paths: vec![PathBuf::from("b.jsonl"), PathBuf::from("c.jsonl")],
+                overflow: false,
+                has_companion_change: true,
+            },
+            date_rolled: true,
+        });
+        match &p {
+            PendingAsyncScan::Hints { hints, date_rolled } => {
+                assert_eq!(hints.paths.len(), 3);
+                assert!(!hints.overflow);
+                assert!(hints.has_companion_change);
+                assert!(*date_rolled);
+            }
+            _ => panic!("expected Hints variant"),
+        }
+
+        // Adding enough unique paths to exceed ASYNC_PENDING_HINT_CAP sets overflow & clears paths.
+        let many: Vec<PathBuf> = (0..ASYNC_PENDING_HINT_CAP)
+            .map(|i| PathBuf::from(format!("f{i}.jsonl")))
+            .collect();
+        p.merge(PendingAsyncScan::Hints {
+            hints: ScanHints {
+                paths: many,
+                overflow: false,
+                has_companion_change: false,
+            },
+            date_rolled: false,
+        });
+        match &p {
+            PendingAsyncScan::Hints { hints, date_rolled } => {
+                assert!(hints.overflow);
+                assert!(hints.paths.is_empty());
+                assert!(hints.has_companion_change);
+                assert!(*date_rolled);
+            }
+            _ => panic!("expected overflowed Hints variant"),
+        }
+
+        // 2) Hints -> Full upgrade preserves prior `date_rolled`.
+        p.merge(PendingAsyncScan::Full {
+            force: false,
+            reload_session_meta: true,
+            date_rolled: false,
+        });
+        match &p {
+            PendingAsyncScan::Full {
+                force,
+                reload_session_meta,
+                date_rolled,
+            } => {
+                assert!(!*force);
+                assert!(*reload_session_meta);
+                assert!(*date_rolled);
+            }
+            _ => panic!("expected upgraded Full variant"),
+        }
+
+        // 3) Full + Hints stays Full and ORs `date_rolled`.
+        let mut f = PendingAsyncScan::Full {
+            force: false,
+            reload_session_meta: false,
+            date_rolled: false,
+        };
+        f.merge(PendingAsyncScan::Hints {
+            hints: ScanHints {
+                paths: vec![PathBuf::from("x.jsonl")],
+                overflow: false,
+                has_companion_change: true,
+            },
+            date_rolled: true,
+        });
+        match &f {
+            PendingAsyncScan::Full {
+                force,
+                reload_session_meta,
+                date_rolled,
+            } => {
+                assert!(!*force);
+                assert!(!*reload_session_meta);
+                assert!(*date_rolled);
+            }
+            _ => panic!("expected Full variant"),
+        }
+
+        // 4) Full + Full ORs all flags.
+        f.merge(PendingAsyncScan::Full {
+            force: true,
+            reload_session_meta: true,
+            date_rolled: false,
+        });
+        match f {
+            PendingAsyncScan::Full {
+                force,
+                reload_session_meta,
+                date_rolled,
+            } => {
+                assert!(force);
+                assert!(reload_session_meta);
+                assert!(date_rolled);
+            }
+            _ => panic!("expected Full variant"),
         }
     }
 }

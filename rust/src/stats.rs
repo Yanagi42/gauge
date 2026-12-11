@@ -29,7 +29,8 @@ use crate::sources::{
 
 pub use crate::sources::antigravity::{
     parse_pbtxt_title, scan_antigravity_statusline_metrics,
-    scan_antigravity_statusline_metrics_for_quota, scan_antigravity_today_totals,
+    scan_antigravity_statusline_metrics_for_quota,
+    scan_antigravity_statusline_metrics_for_quota_cached, scan_antigravity_today_totals,
     SessionLiveMetrics, StatuslineLocalMetrics,
 };
 pub use crate::sources::{
@@ -1735,6 +1736,105 @@ pub struct ScanDelta {
     pub files_reparsed: usize,
 }
 
+/// Boxed incremental companion/expiry payload for [`ScanPatch::Incremental`] so the enum stays compact.
+pub struct IncrementalScanPatch {
+    pub expired_running: Vec<(AgentFamily, String)>,
+    pub date_rolled_pricing: Option<(HashMap<String, String>, Vec<PricingTableRow>)>,
+    pub statusline_changed: bool,
+    pub statusline: Option<(Option<StatuslineSnapshot>, Vec<ProviderQuotaSnapshot>)>,
+    pub budget_changed: bool,
+    pub budget: Option<BudgetConfig>,
+    pub session_meta_changed: bool,
+    pub session_meta: Option<HashMap<String, SessionUserMeta>>,
+    pub files_cached: usize,
+    pub scan_ms: f64,
+}
+
+/// Detached scan result produced by a background worker thread so the Win32 UI thread
+/// never blocks on transcript parsing or archive persistence while keeping `ScanSnapshot`
+/// continuously available for painting.
+pub enum ScanPatch {
+    Full(Box<ScanSnapshot>),
+    Idle {
+        expired_running: Vec<(AgentFamily, String)>,
+        scan_ms: f64,
+    },
+    Incremental(Box<IncrementalScanPatch>),
+}
+
+impl ScanPatch {
+    pub fn apply_to(self, current: &mut ScanSnapshot) {
+        match self {
+            ScanPatch::Full(snap) => {
+                *current = *snap;
+            }
+            ScanPatch::Idle {
+                expired_running,
+                scan_ms,
+            } => {
+                clear_expired_running_in_snapshot(current, &expired_running);
+                current.files_reparsed = 0;
+                current.scan_ms = scan_ms;
+            }
+            ScanPatch::Incremental(inc) => {
+                let IncrementalScanPatch {
+                    expired_running,
+                    date_rolled_pricing,
+                    statusline_changed,
+                    statusline,
+                    budget_changed,
+                    budget,
+                    session_meta_changed,
+                    session_meta,
+                    files_cached,
+                    scan_ms,
+                } = *inc;
+                clear_expired_running_in_snapshot(current, &expired_running);
+                if let Some((labels, rows)) = date_rolled_pricing {
+                    current.model_rate_labels = labels;
+                    current.pricing_rows = rows;
+                }
+                current.statusline_changed = statusline_changed;
+                if let Some((sl, providers)) = statusline {
+                    current.quota_providers = providers;
+                    current.statusline = sl;
+                }
+                current.budget_changed = budget_changed;
+                if let Some(b) = budget {
+                    current.budget = b;
+                }
+                current.session_meta_changed = session_meta_changed;
+                if let Some(sm) = session_meta {
+                    current.session_meta = sm;
+                }
+                current.pricing_changed = false;
+                current.files_cached = files_cached;
+                current.files_reparsed = 0;
+                current.scan_ms = scan_ms;
+            }
+        }
+    }
+}
+
+fn clear_expired_running_in_snapshot(
+    current: &mut ScanSnapshot,
+    expired: &[(AgentFamily, String)],
+) {
+    if expired.is_empty() {
+        return;
+    }
+    for (family, cid) in expired {
+        for s in &mut current.sessions {
+            if s.is_running_hint
+                && s.source.agent_family() == *family
+                && s.conversation_id == *cid
+            {
+                s.is_running_hint = false;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CachedPricedSession {
     pricing_gen: u64,
@@ -2126,10 +2226,18 @@ impl IncrementalScanner {
     /// - On targeted agent paths: invokes `SourceAdapter::poll_hinted` so single-file appends only
     ///   stat & tail the 1 modified file instead of walking all 220+ sessions.
     pub fn scan_with_hints(&mut self, current: &mut ScanSnapshot, hints: &ScanHints) -> ScanDelta {
+        let (delta, patch) = self.scan_with_hints_detached(hints);
+        patch.apply_to(current);
+        delta
+    }
+
+    /// Background-safe variant of `scan_with_hints` that computes a `ScanPatch` without borrowing
+    /// the UI thread's `ScanSnapshot`.
+    pub fn scan_with_hints_detached(&mut self, hints: &ScanHints) -> (ScanDelta, ScanPatch) {
         let started = Instant::now();
         let scan_now_utc = Utc::now();
         if !self.has_scanned || hints.overflow {
-            return self.scan_if_changed(current);
+            return self.scan_if_changed_detached();
         }
         if !hints.has_companion_change
             && hints.paths.is_empty()
@@ -2137,14 +2245,20 @@ impl IncrementalScanner {
             && !self.budget_dirty
         {
             self.maybe_flush_debounced_archive();
-            let running_changed = self.refresh_running_hints_in_place(scan_now_utc, Some(current));
-            current.files_reparsed = 0;
-            current.scan_ms = started.elapsed().as_secs_f64() * 1000.0;
-            return ScanDelta {
-                changed: false,
-                running_changed,
-                files_reparsed: 0,
-            };
+            let expired_running = self.refresh_running_hints_collect(scan_now_utc);
+            let running_changed = !expired_running.is_empty();
+            let scan_ms = started.elapsed().as_secs_f64() * 1000.0;
+            return (
+                ScanDelta {
+                    changed: false,
+                    running_changed,
+                    files_reparsed: 0,
+                },
+                ScanPatch::Idle {
+                    expired_running,
+                    scan_ms,
+                },
+            );
         }
 
         let mut check_companion =
@@ -2176,7 +2290,7 @@ impl IncrementalScanner {
                 }
             }
             if !matched_adapter {
-                return self.scan_if_changed(current);
+                return self.scan_if_changed_detached();
             }
         }
 
@@ -2220,24 +2334,22 @@ impl IncrementalScanner {
         self.last_files_cached = files_cached;
 
         if any_adapter_changed || pricing_changed {
-            let prev_running: HashSet<(AgentFamily, String)> = current
-                .sessions
+            let prev_running: HashSet<(AgentFamily, String)> = self
+                .active_running
                 .iter()
-                .filter(|s| s.is_running_hint)
-                .map(|s| (s.source.agent_family(), s.conversation_id.clone()))
+                .map(|e| (e.family, e.cid.clone()))
                 .collect();
 
             self.rebuild_sessions_and_agg(scan_now_utc);
 
             let new_running: HashSet<(AgentFamily, String)> = self
-                .last_full_sessions
+                .active_running
                 .iter()
-                .filter(|s| s.is_running_hint)
-                .map(|s| (s.source.agent_family(), s.conversation_id.clone()))
+                .map(|e| (e.family, e.cid.clone()))
                 .collect();
             let running_changed = prev_running != new_running;
 
-            *current = self.build_snapshot(
+            let snap = self.build_snapshot(
                 started,
                 pricing_changed,
                 statusline_changed,
@@ -2245,66 +2357,90 @@ impl IncrementalScanner {
                 session_meta_changed,
                 files_reparsed,
             );
-            return ScanDelta {
-                changed: true,
-                running_changed,
-                files_reparsed,
-            };
+            return (
+                ScanDelta {
+                    changed: true,
+                    running_changed,
+                    files_reparsed,
+                },
+                ScanPatch::Full(Box::new(snap)),
+            );
         }
 
         // Fast companion-only or unchanged-hint path: zero session/agg rebuilds!
         self.maybe_flush_debounced_archive();
-        let running_changed = self.refresh_running_hints_in_place(scan_now_utc, Some(current));
+        let expired_running = self.refresh_running_hints_collect(scan_now_utc);
+        let running_changed = !expired_running.is_empty();
 
         let today_local = Local::now().date_naive();
         let date_rolled = self.cached_pricing_date != Some(today_local);
-        if date_rolled {
+        let date_rolled_pricing = if date_rolled {
             self.refresh_pricing_tables(today_local);
-            current.model_rate_labels = self.cached_model_rate_labels.clone();
-            current.pricing_rows = self.cached_pricing_rows.clone();
-        }
+            Some((
+                self.cached_model_rate_labels.clone(),
+                self.cached_pricing_rows.clone(),
+            ))
+        } else {
+            None
+        };
 
-        current.statusline_changed = statusline_changed;
-        if statusline_changed {
+        let statusline = if statusline_changed {
             let sl = self.build_projected_statusline(scan_now_utc);
-            current.quota_providers = self.build_provider_quotas(sl.as_ref(), scan_now_utc);
-            current.statusline = sl;
-        }
-        current.budget_changed = budget_changed;
-        if budget_changed {
-            current.budget = self.budget.config();
-        }
-        current.session_meta_changed = session_meta_changed;
-        if session_meta_changed {
-            current.session_meta = self.session_meta.entries().clone();
-        }
-        current.pricing_changed = false;
-        current.files_cached = files_cached;
-        current.files_reparsed = 0;
-        current.scan_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let providers = self.build_provider_quotas(sl.as_ref(), scan_now_utc);
+            Some((sl, providers))
+        } else {
+            None
+        };
+        let budget = budget_changed.then(|| self.budget.config());
+        let session_meta = session_meta_changed.then(|| self.session_meta.entries().clone());
+        let scan_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-        ScanDelta {
-            changed: statusline_changed || budget_changed || session_meta_changed || date_rolled,
-            running_changed,
-            files_reparsed: 0,
-        }
+        (
+            ScanDelta {
+                changed: statusline_changed || budget_changed || session_meta_changed || date_rolled,
+                running_changed,
+                files_reparsed: 0,
+            },
+            ScanPatch::Incremental(Box::new(IncrementalScanPatch {
+                expired_running,
+                date_rolled_pricing,
+                statusline_changed,
+                statusline,
+                budget_changed,
+                budget,
+                session_meta_changed,
+                session_meta,
+                files_cached,
+                scan_ms,
+            })),
+        )
     }
 
     /// Polls all sources incrementally and updates `current` in place when anything changed.
     /// When no files or configs changed, performs zero `SessionInfo` / `TurnRecord` / `AggregatedStats`
     /// allocations and only expires active `is_running_hint` badges or flushes a due debounced archive.
     pub fn scan_if_changed(&mut self, current: &mut ScanSnapshot) -> ScanDelta {
+        let (delta, patch) = self.scan_if_changed_detached();
+        patch.apply_to(current);
+        delta
+    }
+
+    /// Background-safe variant of `scan_if_changed` that computes a `ScanPatch` without borrowing
+    /// the UI thread's `ScanSnapshot`.
+    pub fn scan_if_changed_detached(&mut self) -> (ScanDelta, ScanPatch) {
         let started = Instant::now();
         let scan_now_utc = Utc::now();
         if !self.has_scanned {
             let snap = self.scan();
             let reparsed = snap.files_reparsed;
-            *current = snap;
-            return ScanDelta {
-                changed: true,
-                running_changed: true,
-                files_reparsed: reparsed,
-            };
+            return (
+                ScanDelta {
+                    changed: true,
+                    running_changed: true,
+                    files_reparsed: reparsed,
+                },
+                ScanPatch::Full(Box::new(snap)),
+            );
         }
 
         let pricing_changed = self.pricing.refresh() || std::mem::take(&mut self.pricing_dirty);
@@ -2321,24 +2457,22 @@ impl IncrementalScanner {
             self.poll_adapters(scan_now_utc, pricing_changed);
 
         if any_adapter_changed || pricing_changed {
-            let prev_running: HashSet<(AgentFamily, String)> = current
-                .sessions
+            let prev_running: HashSet<(AgentFamily, String)> = self
+                .active_running
                 .iter()
-                .filter(|s| s.is_running_hint)
-                .map(|s| (s.source.agent_family(), s.conversation_id.clone()))
+                .map(|e| (e.family, e.cid.clone()))
                 .collect();
 
             self.rebuild_sessions_and_agg(scan_now_utc);
 
             let new_running: HashSet<(AgentFamily, String)> = self
-                .last_full_sessions
+                .active_running
                 .iter()
-                .filter(|s| s.is_running_hint)
-                .map(|s| (s.source.agent_family(), s.conversation_id.clone()))
+                .map(|e| (e.family, e.cid.clone()))
                 .collect();
             let running_changed = prev_running != new_running;
 
-            *current = self.build_snapshot(
+            let snap = self.build_snapshot(
                 started,
                 pricing_changed,
                 statusline_changed,
@@ -2346,49 +2480,63 @@ impl IncrementalScanner {
                 session_meta_changed,
                 files_reparsed,
             );
-            return ScanDelta {
-                changed: true,
-                running_changed,
-                files_reparsed,
-            };
+            return (
+                ScanDelta {
+                    changed: true,
+                    running_changed,
+                    files_reparsed,
+                },
+                ScanPatch::Full(Box::new(snap)),
+            );
         }
 
         // Fast idle path: zero adapter changes and zero pricing changes.
         self.maybe_flush_debounced_archive();
-        let running_changed = self.refresh_running_hints_in_place(scan_now_utc, Some(current));
+        let expired_running = self.refresh_running_hints_collect(scan_now_utc);
+        let running_changed = !expired_running.is_empty();
 
         let today_local = Local::now().date_naive();
         let date_rolled = self.cached_pricing_date != Some(today_local);
-        if date_rolled {
+        let date_rolled_pricing = if date_rolled {
             self.refresh_pricing_tables(today_local);
-            current.model_rate_labels = self.cached_model_rate_labels.clone();
-            current.pricing_rows = self.cached_pricing_rows.clone();
-        }
+            Some((
+                self.cached_model_rate_labels.clone(),
+                self.cached_pricing_rows.clone(),
+            ))
+        } else {
+            None
+        };
 
-        current.statusline_changed = statusline_changed;
-        if statusline_changed {
+        let statusline = if statusline_changed {
             let sl = self.build_projected_statusline(scan_now_utc);
-            current.quota_providers = self.build_provider_quotas(sl.as_ref(), scan_now_utc);
-            current.statusline = sl;
-        }
-        current.budget_changed = budget_changed;
-        if budget_changed {
-            current.budget = self.budget.config();
-        }
-        current.session_meta_changed = session_meta_changed;
-        if session_meta_changed {
-            current.session_meta = self.session_meta.entries().clone();
-        }
-        current.pricing_changed = false;
-        current.files_cached = files_cached;
-        current.files_reparsed = 0;
-        current.scan_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let providers = self.build_provider_quotas(sl.as_ref(), scan_now_utc);
+            Some((sl, providers))
+        } else {
+            None
+        };
+        let budget = budget_changed.then(|| self.budget.config());
+        let session_meta = session_meta_changed.then(|| self.session_meta.entries().clone());
+        let scan_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-        ScanDelta {
-            changed: statusline_changed || budget_changed || session_meta_changed || date_rolled,
-            running_changed,
-            files_reparsed: 0,
-        }
+        (
+            ScanDelta {
+                changed: statusline_changed || budget_changed || session_meta_changed || date_rolled,
+                running_changed,
+                files_reparsed: 0,
+            },
+            ScanPatch::Incremental(Box::new(IncrementalScanPatch {
+                expired_running,
+                date_rolled_pricing,
+                statusline_changed,
+                statusline,
+                budget_changed,
+                budget,
+                session_meta_changed,
+                session_meta,
+                files_cached,
+                scan_ms,
+            })),
+        )
     }
 
     pub fn scan(&mut self) -> ScanSnapshot {
@@ -3104,13 +3252,12 @@ impl IncrementalScanner {
         }
     }
 
-    fn refresh_running_hints_in_place(
+    fn refresh_running_hints_collect(
         &mut self,
         scan_now_utc: DateTime<Utc>,
-        mut current: Option<&mut ScanSnapshot>,
-    ) -> bool {
+    ) -> Vec<(AgentFamily, String)> {
         if self.active_running.is_empty() {
-            return false;
+            return Vec::new();
         }
         let mut expired: Vec<(AgentFamily, String)> = Vec::new();
         self.active_running.retain(|entry| {
@@ -3122,7 +3269,7 @@ impl IncrementalScanner {
             still_running
         });
         if expired.is_empty() {
-            return false;
+            return expired;
         }
         for (family, cid) in &expired {
             for s in &mut self.last_full_sessions {
@@ -3133,16 +3280,21 @@ impl IncrementalScanner {
                     Arc::make_mut(s).is_running_hint = false;
                 }
             }
-            if let Some(snap) = current.as_deref_mut() {
-                for s in &mut snap.sessions {
-                    if s.is_running_hint
-                        && s.source.agent_family() == *family
-                        && s.conversation_id == *cid
-                    {
-                        s.is_running_hint = false;
-                    }
-                }
-            }
+        }
+        expired
+    }
+
+    fn refresh_running_hints_in_place(
+        &mut self,
+        scan_now_utc: DateTime<Utc>,
+        current: Option<&mut ScanSnapshot>,
+    ) -> bool {
+        let expired = self.refresh_running_hints_collect(scan_now_utc);
+        if expired.is_empty() {
+            return false;
+        }
+        if let Some(snap) = current {
+            clear_expired_running_in_snapshot(snap, &expired);
         }
         true
     }
@@ -4741,7 +4893,7 @@ mod tests {
         let mut s = SessionInfo {
             conversation_id: "abc".into(),
             title: "t".into(),
-            workspace: "C:/Users/qingz/agent-home/".into(),
+            workspace: "C:/Users/alice/agent-home/".into(),
             source: SourceKind::Cli,
             is_archived: false,
             is_subagent: false,
@@ -5028,7 +5180,7 @@ mod tests {
         fs::write(
             cache.join("conversation_metadata.json"),
             format!(
-                r#"{{"conversations":{{"{parent_id}":{{"summary":{{"Title":"Subvault Review","WorkspaceURIs":["file:///C:/Users/qingz/agent-home"]}}}},"{child_id}":{{"is_internal":true}}}}}}"#
+                r#"{{"conversations":{{"{parent_id}":{{"summary":{{"Title":"Subvault Review","WorkspaceURIs":["file:///C:/Users/alice/agent-home"]}}}},"{child_id}":{{"is_internal":true}}}}}}"#
             ),
         )
         .unwrap();
@@ -5066,14 +5218,14 @@ mod tests {
         assert!(child.is_subagent);
         assert_eq!(child.parent_id.as_deref(), Some(parent_id));
         assert_eq!(child.parent_title, "Subvault Review");
-        assert_eq!(child.workspace, "C:/Users/qingz/agent-home");
+        assert_eq!(child.workspace, "C:/Users/alice/agent-home");
         assert_eq!(child.title, "You are executing Wave 2 · Track A for SubVault.");
         // Child's tokens are aggregated under the inherited parent workspace, not "(未知工作区)"
         assert!(!snap.agg.by_workspace.contains_key("(未知工作区)"));
         assert_eq!(
             snap.agg
                 .by_workspace
-                .get("C:/Users/qingz/agent-home")
+                .get("C:/Users/alice/agent-home")
                 .unwrap()
                 .0,
             2
@@ -5111,7 +5263,7 @@ mod tests {
         fs::write(
             cache.join("conversation_metadata.json"),
             format!(
-                r#"{{"conversations":{{"{parent_id}":{{"summary":{{"Title":"Swarm Coordinator","WorkspaceURIs":["file:///C:/Users/qingz/agent-home"]}}}}}}}}"#
+                r#"{{"conversations":{{"{parent_id}":{{"summary":{{"Title":"Swarm Coordinator","WorkspaceURIs":["file:///C:/Users/alice/agent-home"]}}}}}}}}"#
             ),
         )
         .unwrap();
@@ -5197,13 +5349,13 @@ mod tests {
         assert!(s1.is_subagent);
         assert_eq!(s1.parent_id.as_deref(), Some(parent_id));
         assert_eq!(s1.parent_title, "Swarm Coordinator");
-        assert_eq!(s1.workspace, "C:/Users/qingz/agent-home");
+        assert_eq!(s1.workspace, "C:/Users/alice/agent-home");
         assert_eq!(s1.title, "@verifier · You are the independent verifier for all repos.");
 
         let s2 = snap.sessions.iter().find(|s| s.conversation_id == worker_peer_id).unwrap();
         assert!(s2.is_subagent);
         assert_eq!(s2.parent_id.as_deref(), Some(parent_id));
-        assert_eq!(s2.workspace, "C:/Users/qingz/agent-home");
+        assert_eq!(s2.workspace, "C:/Users/alice/agent-home");
         assert_eq!(s2.title, "@stack-bench · Benchmark Engineer");
 
         let s3 = snap.sessions.iter().find(|s| s.conversation_id == worker_early_id).unwrap();
@@ -5762,6 +5914,46 @@ mod tests {
         assert!(scanner.expire_running_hints_only(&mut snap));
         assert!(snap.sessions.iter().all(|s| !s.is_running_hint));
         assert!(!scanner.expire_running_hints_only(&mut snap));
+
+        // 4.5) Non-whitelisted Antigravity internal files (`messages/*.json`, `swarm/board.jsonl`,
+        // `*.metadata.json`, `cache/last_conversations.json`) must be ignored by `poll_hinted`
+        // without triggering a full fallback sweep (even if an unhinted file changed on disk!).
+        let msg_json = root
+            .join("brain")
+            .join("hint-s1")
+            .join(".system_generated")
+            .join("messages")
+            .join("read.json");
+        let swarm_jsonl = root
+            .join("brain")
+            .join("hint-s1")
+            .join(".system_generated")
+            .join("swarm")
+            .join("board.jsonl");
+        let meta_json = root.join("brain").join("hint-s1").join("plan.md.metadata.json");
+        let last_conv_json = root.join("cache").join("last_conversations.json");
+        // Mutate s2 on disk without hinting s2: if poll_hinted fell back to full sweep, s2 would reparse!
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&t2).unwrap();
+            writeln!(
+                f,
+                r#"{{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-27T01:15:00Z","model":"claude-opus-5-5","input_tokens":100,"cache_read_tokens":0,"output_tokens":50}}"#
+            )
+            .unwrap();
+        }
+        let d_noise = scanner.scan_with_hints(
+            &mut snap,
+            &ScanHints {
+                paths: vec![msg_json, swarm_jsonl, meta_json, last_conv_json],
+                overflow: false,
+                has_companion_change: false,
+            },
+        );
+        assert!(
+            !d_noise.changed && d_noise.files_reparsed == 0,
+            "non-whitelisted Antigravity files must not trigger a fallback full sweep"
+        );
+        assert_eq!(snap.agg.total.calls, 3, "unhinted s2 append must NOT have been swept");
 
         // 5) Deletion hint falls back cleanly to full sweep and evicts deleted s2!
         fs::remove_file(&t2).unwrap();

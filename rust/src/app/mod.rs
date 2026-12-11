@@ -28,6 +28,7 @@ use crate::telemetry::{
 };
 
 use controls::PricingEditControls;
+use state::{AsyncScanWorker, PendingAsyncScan};
 use tray::{AppIcons, TrayAlertSig};
 
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -55,7 +56,9 @@ pub(crate) struct AppState {
     pub(crate) factories: Option<D2DFactories>,
     pub(crate) fonts: Option<Fonts>,
     pub(crate) icons: AppIcons,
-    pub(crate) scanner: IncrementalScanner,
+    pub(crate) scanner: Option<IncrementalScanner>,
+    pub(crate) scan_worker: Option<AsyncScanWorker>,
+    pub(crate) pending_async_scan: Option<PendingAsyncScan>,
     pub(crate) snapshot: ScanSnapshot,
     pub(crate) snapshot_gen: u64,
     pub(crate) telemetry: SystemTelemetry,

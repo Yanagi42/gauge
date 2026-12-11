@@ -1062,7 +1062,8 @@ pub(crate) fn handle_pill_or_tray_context_menu(hwnd: HWND) {
                 }
                 CMD_QUIT => {
                     with_app(|app| {
-                        app.scanner.flush_archive();
+                        app.dir_watcher.take();
+                        app.shutdown_scanner_and_flush();
                         if let Some(tray) = &mut app.tray {
                             tray.remove();
                         }

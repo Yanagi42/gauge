@@ -1346,6 +1346,10 @@ fn u16_has_rejected_dir_segment(units: &[u16]) -> bool {
             || u16_eq_ascii_icase(seg, b"images")
             || u16_eq_ascii_icase(seg, b"recap_requests")
             || u16_eq_ascii_icase(seg, b"terminal")
+            || u16_eq_ascii_icase(seg, b"messages")
+            || u16_eq_ascii_icase(seg, b"swarm")
+            || u16_eq_ascii_icase(seg, b"browser")
+            || u16_eq_ascii_icase(seg, b"artifacts")
         {
             return true;
         }
@@ -1408,6 +1412,7 @@ pub fn is_watched_rel_path_relevant_u16(rel_units: &[u16], subtree: bool) -> boo
         b".txt",
         b".py",
         b".lock",
+        b".metadata.json",
     ] {
         if u16_ends_with_ascii_icase(name, bad_ext) {
             return false;
@@ -1430,6 +1435,12 @@ pub fn is_watched_rel_path_relevant_u16(rel_units: &[u16], subtree: bool) -> boo
         b"oauth_creds.json",
         b"google_accounts.json",
         b".credentials.json",
+        b"read.json",
+        b"board.jsonl",
+        b"members.json",
+        b"last_conversations.json",
+        b"onboarding.json",
+        b"update_status.json",
     ] {
         if u16_eq_ascii_icase(name, bad_name) {
             return false;
@@ -1562,7 +1573,7 @@ fn collect_notify_buffer_into_queue(
     should_notify
 }
 
-const WATCH_BUF_DWORDS: usize = 4096; // 16 KiB DWORD-aligned kernel notify buffer
+const WATCH_BUF_DWORDS: usize = 16384; // 64 KiB DWORD-aligned kernel notify buffer (avoids swarm burst overflow)
 
 struct WatchSlot {
     watch_dir: PathBuf,
@@ -1572,7 +1583,7 @@ struct WatchSlot {
     active: bool,
     // Heap-pinned so kernel overlapped I/O pointers remain valid even if the outer Vec mutates.
     ov: Box<OVERLAPPED>,
-    // 16 KiB DWORD-aligned buffer for FILE_NOTIFY_INFORMATION records (allocated directly on heap).
+    // 64 KiB DWORD-aligned buffer for FILE_NOTIFY_INFORMATION records (allocated directly on heap).
     buf: Box<[u32]>,
 }
 
@@ -3172,8 +3183,8 @@ mod tests {
         assert!(!is_cursor_in_tray_hover_zone((2296, 1200), icon_mid, pos, 240, 50, 10)); // far above pill
 
         assert_eq!(
-            normalize_exe_path_for_compare(r#"\\?\C:/Users/Qingz/gauge.exe"#),
-            r"c:\users\qingz\gauge.exe"
+            normalize_exe_path_for_compare(r#"\\?\C:/Users/Alice/gauge.exe"#),
+            r"c:\users\alice\gauge.exe"
         );
         assert_eq!(desired_tray_promoted_write(None, true), Some(1));
         assert_eq!(desired_tray_promoted_write(Some(0), true), Some(1));
@@ -3469,6 +3480,13 @@ mod tests {
         assert!(!matches(r"abc-123\.system_generated\steps\12\output.txt", true));
         assert!(!matches(r"abc-123\.system_generated\steps\12\step.json", true));
         assert!(!matches(r"abc-123\.system_generated\tasks\task-42.log", true));
+        assert!(!matches(r"abc-123\.system_generated\messages\read.json", true));
+        assert!(!matches(r"abc-123\.system_generated\messages\abc-msg.json", true));
+        assert!(!matches(r"abc-123\.system_generated\swarm\board.jsonl", true));
+        assert!(!matches(r"abc-123\.system_generated\swarm\members.json", true));
+        assert!(!matches(r"abc-123\report.md.metadata.json", true));
+        assert!(!matches(r"last_conversations.json", true));
+        assert!(!matches(r"onboarding.json", true));
         assert!(!matches(r"abc-123\scratch\foo.py", true));
         assert!(!matches(r"abc-123\scratch\dump.json", true));
         assert!(!matches(r"abc-123\implementation_plan.md", true));
@@ -3514,8 +3532,8 @@ mod tests {
     }
 
     #[test]
-    fn test_fullscreen_probe_fallback_interval_and_watcher_buf_16k() {
-        assert_eq!(WATCH_BUF_DWORDS * size_of::<u32>(), 16 * 1024);
+    fn test_fullscreen_probe_fallback_interval_and_watcher_buf_64k() {
+        assert_eq!(WATCH_BUF_DWORDS * size_of::<u32>(), 64 * 1024);
         assert_eq!(FULLSCREEN_PROBE_FALLBACK, Duration::from_secs(20));
         assert!(FullscreenProbe::is_cache_fresh(true, Duration::from_secs(4)));
         assert!(FullscreenProbe::is_cache_fresh(true, Duration::from_secs(19)));

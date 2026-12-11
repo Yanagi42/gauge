@@ -5,6 +5,7 @@ dist/
 
 # Local runtime state / user overrides (written only beside exe)
 statusline_state.json
+statusline_metrics_cache.json
 claude_statusline_state.json
 statusline_config.json
 budget.json

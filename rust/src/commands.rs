@@ -16,6 +16,7 @@ pub const WM_APP_DASH_STATE: u32 = WM_APP_TRAY + 4; // WM_APP + 6
 pub const WM_APP_OPEN_SESSIONS_TAB: u32 = WM_APP_TRAY + 5; // WM_APP + 7
 pub const WM_APP_OPEN_BUDGET_TAB: u32 = WM_APP_TRAY + 6; // WM_APP + 8
 pub const WM_APP_ACTIVATE_INSTANCE: u32 = WM_APP_TRAY + 7; // WM_APP + 9
+pub const WM_APP_SCAN_DONE: u32 = WM_APP_TRAY + 8; // WM_APP + 10
 
 // ---------- Pill & Tray Context Menu Commands (`1000..1999`) ----------
 
@@ -194,7 +195,7 @@ mod tests {
 
     #[test]
     fn test_wm_app_message_ids_unique_and_in_app_range() {
-        let msgs: [(&str, u32); 8] = [
+        let msgs: [(&str, u32); 9] = [
             ("WM_APP_SYNC_PREFS", WM_APP_SYNC_PREFS),
             ("WM_APP_TRAY", WM_APP_TRAY),
             ("WM_APP_SYNC_META", WM_APP_SYNC_META),
@@ -203,6 +204,7 @@ mod tests {
             ("WM_APP_OPEN_SESSIONS_TAB", WM_APP_OPEN_SESSIONS_TAB),
             ("WM_APP_OPEN_BUDGET_TAB", WM_APP_OPEN_BUDGET_TAB),
             ("WM_APP_ACTIVATE_INSTANCE", WM_APP_ACTIVATE_INSTANCE),
+            ("WM_APP_SCAN_DONE", WM_APP_SCAN_DONE),
         ];
 
         let mut seen: HashMap<u32, &str> = HashMap::new();

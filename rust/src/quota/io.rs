@@ -110,34 +110,6 @@ fn atomic_write_with_hooks(
     result
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn failed_sync_or_replace_preserves_destination() {
-        let path = std::env::temp_dir().join(format!("gauge_io_failure_{}", std::process::id()));
-        fs::write(&path, b"original").unwrap();
-        for fail_sync in [true, false] {
-            let result = atomic_write_with_hooks(&path, true,
-                |w| w.write_all(b"new").map_err(|e| e.to_string()),
-                |_| if fail_sync { Err(std::io::Error::other("sync")) } else { Ok(()) },
-                |_, _| { assert!(!fail_sync); Err("replace".into()) });
-            assert!(result.is_err());
-            assert_eq!(fs::read(&path).unwrap(), b"original");
-        }
-        fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn state_lock_key_hash_matches_bare_relative_and_absolute_path() {
-        let cwd = std::env::current_dir().unwrap();
-        let rel = Path::new("gauge_lock_hash_probe.json");
-        let abs = cwd.join(rel);
-        assert_eq!(state_lock_key_hash(rel), state_lock_key_hash(&abs));
-    }
-}
-
 /// Atomic file write in the application's own directory (never touches `~/.gemini`).
 pub fn atomic_write_json(path: &Path, text: &str) -> Result<(), String> {
     atomic_write_file_with(path, true, |w| {
@@ -178,7 +150,11 @@ fn state_lock_key_hash(path: &Path) -> u64 {
 /// Returns `None` without executing `f` if mutex creation or acquisition fails/times out
 /// so an unlocked writer never overwrites a newer state snapshot.
 #[cfg(windows)]
-pub fn try_with_state_file_lock<R>(path: &Path, f: impl FnOnce() -> R) -> Option<R> {
+fn try_with_state_file_lock_timeout<R>(
+    path: &Path,
+    timeout_ms: u32,
+    f: impl FnOnce() -> R,
+) -> Option<R> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
@@ -208,8 +184,8 @@ pub fn try_with_state_file_lock<R>(path: &Path, f: impl FnOnce() -> R) -> Option
     let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }
         .ok()
         .filter(|h| !h.is_invalid() && !h.0.is_null())?;
-    // SAFETY: `handle` is a live mutex returned by `CreateMutexW`; timeout is bounded to 5s.
-    let wait = unsafe { WaitForSingleObject(handle, 5_000) };
+    // SAFETY: `handle` is a live mutex returned by `CreateMutexW`; timeout is caller-bounded.
+    let wait = unsafe { WaitForSingleObject(handle, timeout_ms) };
     let acquired = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
     let guard = MutexGuard { handle, acquired };
     if !guard.acquired {
@@ -218,6 +194,19 @@ pub fn try_with_state_file_lock<R>(path: &Path, f: impl FnOnce() -> R) -> Option
     let out = f();
     drop(guard);
     Some(out)
+}
+
+#[cfg(windows)]
+pub fn try_with_state_file_lock<R>(path: &Path, f: impl FnOnce() -> R) -> Option<R> {
+    // Bounded to 1.5s so contention under heavy disk/CPU load never outlasts host statusline timeouts.
+    try_with_state_file_lock_timeout(path, 1_500, f)
+}
+
+/// Non-blocking (0 ms) variant for best-effort caches (e.g. `statusline_metrics_cache.json`)
+/// where skipping a concurrent write is strictly preferable to blocking or colliding on rename.
+#[cfg(windows)]
+pub fn try_with_state_file_lock_nonblocking<R>(path: &Path, f: impl FnOnce() -> R) -> Option<R> {
+    try_with_state_file_lock_timeout(path, 0, f)
 }
 
 #[cfg(not(windows))]
@@ -233,6 +222,26 @@ pub fn try_with_state_file_lock<R>(path: &Path, f: impl FnOnce() -> R) -> Option
         Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
     };
     let _lock = mu.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f())
+}
+
+#[cfg(not(windows))]
+pub fn try_with_state_file_lock_nonblocking<R>(path: &Path, f: impl FnOnce() -> R) -> Option<R> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, TryLockError};
+
+    static LOCKS: OnceLock<Mutex<HashMap<u64, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = state_lock_key_hash(path);
+    let mu = {
+        let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+    };
+    let _lock = match mu.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
     Some(f())
 }
 
@@ -255,5 +264,33 @@ pub fn fmt_countdown(secs: i64) -> String {
         format!("{}m", m)
     } else {
         format!("{}s", s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_sync_or_replace_preserves_destination() {
+        let path = std::env::temp_dir().join(format!("gauge_io_failure_{}", std::process::id()));
+        fs::write(&path, b"original").unwrap();
+        for fail_sync in [true, false] {
+            let result = atomic_write_with_hooks(&path, true,
+                |w| w.write_all(b"new").map_err(|e| e.to_string()),
+                |_| if fail_sync { Err(std::io::Error::other("sync")) } else { Ok(()) },
+                |_, _| { assert!(!fail_sync); Err("replace".into()) });
+            assert!(result.is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn state_lock_key_hash_matches_bare_relative_and_absolute_path() {
+        let cwd = std::env::current_dir().unwrap();
+        let rel = Path::new("gauge_lock_hash_probe.json");
+        let abs = cwd.join(rel);
+        assert_eq!(state_lock_key_hash(rel), state_lock_key_hash(&abs));
     }
 }

@@ -545,7 +545,9 @@ fn run_app(opts: CliOpts) -> Result<()> {
             factories,
             fonts,
             icons,
-            scanner,
+            scanner: Some(scanner),
+            scan_worker: None,
+            pending_async_scan: None,
             snapshot,
             snapshot_gen: 1,
             telemetry,
@@ -724,7 +726,11 @@ fn run_app(opts: CliOpts) -> Result<()> {
             let t_cached = Instant::now();
             with_app(|app| {
                 if !app.demo_mode {
-                    let _ = app.scanner.scan_if_changed(&mut app.snapshot);
+                    if let Some(sc) = app.try_scanner_mut_blocking(false) {
+                        let (delta, patch) = sc.scan_if_changed_detached();
+                        let _ = delta;
+                        patch.apply_to(&mut app.snapshot);
+                    }
                 }
             });
             let cached_ms = t_cached.elapsed().as_secs_f64() * 1000.0;
@@ -797,8 +803,9 @@ fn run_app(opts: CliOpts) -> Result<()> {
                         .ok()
                         .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
                     let watched: Vec<(PathBuf, bool)> = app
-                        .scanner
-                        .watched_dirs()
+                        .try_scanner_mut_blocking(false)
+                        .map(|sc| sc.watched_dirs())
+                        .unwrap_or_default()
                         .into_iter()
                         .map(|dir| {
                             // Watch companion/config dirs non-recursively so unrelated sibling repos/builds never wake Gauge;
@@ -925,8 +932,8 @@ fn run_app(opts: CliOpts) -> Result<()> {
         }
 
         with_app(|app| {
-            app.scanner.flush_archive();
             app.dir_watcher.take();
+            app.shutdown_scanner_and_flush();
             app.power_guard.take();
             if !app.wts_registered_hwnd.0.is_null() {
                 unregister_session_notifications(app.wts_registered_hwnd);

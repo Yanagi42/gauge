@@ -119,7 +119,7 @@ copy target\release\agy-statusline.exe ..\agy-statusline.exe
 
 ## Why Gauge
 
-- **4.6 MB resident RAM with zero static D2D/DWrite imports**: The floating capsule draws on a CPU-SDF + GDI surface (4 threads; `d2d1.dll` and `dwrite.dll` are absent from the binary's static PE import table and loaded lazily via `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` only inside `--dashboard-only`). Closing the dashboard exits the child process and returns 100% of graphics memory to Windows.
+- **4.6 MB resident RAM with zero static D2D/DWrite imports**: The floating capsule draws on a CPU-SDF + GDI surface (with a single lightweight async background scan worker so scanning never blocks the UI pump; `d2d1.dll` and `dwrite.dll` are absent from the binary's static PE import table and loaded lazily via `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` only inside `--dashboard-only`). Closing the dashboard exits the child process and returns 100% of graphics memory to Windows.
 - **Four coding agents aggregated in one place + one-key terminal resume**: Auto-discovers **Antigravity (CLI / App / IDE)**, **Claude Code**, **OpenAI Codex CLI**, and **Grok Build** (plus read-only Gemini CLI compatibility). Groups subagent trees automatically and resumes any CLI session via `Enter` (`agy --conversation`, `claude --resume`, `codex resume`, `grok --resume`), with automatic Windows Terminal profile discovery.
 - **Strict read-only plain-text access**: Opens only whitelisted JSONL/text logs and verifies canonical handle paths via `GetFinalPathNameByHandleW` against symlink escape. Never opens live SQLite databases (avoiding Windows lock contention on active agent sessions), reads credentials, makes network calls, or injects into host `app.asar` / CDP ports. `gauge-cli.exe` also enforces strictly read-only archive access so it runs safely alongside desktop `gauge.exe`.
 - **Side-channel-safe redaction (`P`)**: Press `P` before sharing screenshots or exports to replace titles, projects, session IDs, and username-bearing paths with stable aliases across the UI, live search box (matching only redacted text), clipboard, and CSV/JSON exports.
@@ -192,7 +192,7 @@ Measured on Windows 11 against real daily logs (baseline comparison on 234 sessi
 
 ```mermaid
 flowchart LR
-  Logs["Read-only logs: Antigravity / Claude / Codex / Grok"] --> Pill["Resident capsule: gauge.exe (4.6 MB, CPU-SDF + GDI, 4 threads)"]
+  Logs["Read-only logs: Antigravity / Claude / Codex / Grok"] --> Pill["Resident capsule: gauge.exe (4.6 MB, CPU-SDF + GDI, async scan worker)"]
   Logs --> Dash["On-demand panel: --dashboard-only (26.9 MB, HwndRenderTarget)"]
   Logs --> SL["Statusline bridge: agy-statusline.exe (35 ms)"]
   Logs --> CLI["Native console CLI: gauge-cli.exe (read-only, zero D2D)"]
@@ -203,10 +203,10 @@ flowchart LR
 ```
 
 Key engineering choices:
-1. **Zero-GPU-stack resident pill + out-of-process dashboard**: The capsule renders via CPU-SDF rounded corners and 2× supersampled GDI text (4 threads; zero static PE imports of `d2d1.dll` or `dwrite.dll`). Opening the dashboard starts `--dashboard-only` (about 239 ms first open), which dynamically loads Direct2D/DirectWrite via `LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32)` and exits completely on close so WARP worker threads never linger in the background.
+1. **Zero-GPU-stack resident pill + out-of-process dashboard**: The capsule renders via CPU-SDF rounded corners and 2× supersampled GDI text (with a single async background scan worker keeping scans and archive flushes off the UI pump; zero static PE imports of `d2d1.dll` or `dwrite.dll`). Opening the dashboard starts `--dashboard-only` (about 239 ms first open), which dynamically loads Direct2D/DirectWrite via `LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32)` and exits completely on close so WARP worker threads never linger in the background.
 2. **Software `ID2D1HwndRenderTarget` for the dashboard**: Keeps WARP threads down to 17 (versus 38–62 on `ID2D1DCRenderTarget`) and avoids the +26.9 MB iGPU memory mapping overhead measured on the same machine.
 3. **Streaming summary pass & monthly sharded archive**: The pill never retains 20K+ historical turns in memory; the dashboard packs `TurnRecord` into `72 B` (`Copy`), interns tool names into per-session `StrId(u16)` pools, compresses `CallRow` to `12 B`, and persists dirty months only into `archive/YYYY-MM.json` shards (zero idle writes; automatic verified migration from legacy `archive.json` with backup to `archive.json.bak`).
-4. **Event-driven watching & lock-screen sleep**: Uses `ReadDirectoryChangesW` with a 16 KiB buffer and pauses token polling while the workstation is locked or the display is off.
+4. **Event-driven watching & lock-screen sleep**: Uses `ReadDirectoryChangesW` with a 64 KiB buffer and pauses token polling while the workstation is locked or the display is off.
 
 </details>
 
@@ -246,6 +246,7 @@ All state and user configs stay next to `gauge.exe` (never written into `~/.gemi
 - `archive/YYYY-MM.json` — lightweight monthly sharded historical turn archive (dirty-month-only writes, zero idle disk writes; auto-migrates legacy `archive.json` to `archive.json.bak`; disable with `--no-archive`).
 - `budget.json` — daily/weekly USD caps and warn/critical alert percentages (editable in-app under `B`).
 - `statusline_state.json` / `claude_statusline_state.json` — PII-stripped official quota snapshots written atomically by `agy-statusline.exe` for Antigravity CLI and Claude Code with cross-session anti-rollback merging.
+- `statusline_metrics_cache.json` *(optional cache)* — PII-free (FNV-1a hashed-key, zero paths/UUIDs) cache written atomically under a non-blocking lock by `agy-statusline.exe` for settled (at least 90s untouched) same-day transcripts.
 - `model_prices_and_context_window.json` *(optional)* — drop in an offline LiteLLM pricing table for automatic merging (`pricing.json` > offline LiteLLM > built-in defaults; strictly zero network calls).
 - `statusline_config.json` — terminal statusline style (`pill` / `bar` / `compact`) and metric toggles (`show_tps`, `show_cache_hit`, `show_today`), synced directly from the UI without touching `~/.gemini`.
 - `session_meta.json` — pinned session flags.

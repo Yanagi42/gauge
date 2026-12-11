@@ -32,7 +32,8 @@ use gauge::quota::{
     StatuslineConfig, StatuslineSnapshot, StatuslineStdinMeta, StatuslineStyle,
 };
 use gauge::stats::{
-    scan_antigravity_statusline_metrics_for_quota, IncrementalScanner, StatuslineLocalMetrics,
+    scan_antigravity_statusline_metrics_for_quota_cached, IncrementalScanner,
+    StatuslineLocalMetrics,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1233,15 +1234,23 @@ fn main() {
     let need_scan =
         !skip_scan && (cfg.show_today || cfg.show_tps || cfg.show_cache_hit || need_quota_burn);
     // Keep transcript scanning strictly OUTSIDE the state-file lock.
+    let metrics_cache_path = if !no_save {
+        target_state
+            .as_deref()
+            .and_then(|p| p.parent().map(|d| d.join("statusline_metrics_cache.json")))
+    } else {
+        None
+    };
     let local_metrics = if need_scan {
         let pricing = PricingCatalog::new(PricingCatalog::default_override_path());
-        scan_antigravity_statusline_metrics_for_quota(
+        scan_antigravity_statusline_metrics_for_quota_cached(
             &IncrementalScanner::default_antigravity_dirs(),
             &pricing,
             stdin_meta.conversation_id.as_deref(),
             cfg.show_today || cfg.show_cache_hit || need_quota_burn,
             existing_state.as_ref(),
             parsed_snap.as_ref(),
+            metrics_cache_path.as_deref(),
         )
     } else {
         StatuslineLocalMetrics::default()
@@ -1262,6 +1271,56 @@ fn main() {
 
     let line = render_statusline(effective_snap.as_ref(), &stdin_meta, &local_metrics, cfg);
     println!("{line}");
+}
+
+fn claude_window_approx_eq(
+    a: Option<&gauge::quota::ClaudeRateLimitWindow>,
+    b: Option<&gauge::quota::ClaudeRateLimitWindow>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            (x.used_percentage - y.used_percentage).abs() <= 0.05
+                && x.resets_at_utc == y.resets_at_utc
+        }
+        _ => false,
+    }
+}
+
+fn claude_statusline_state_needs_persist(
+    latest: Option<&ClaudeStatuslineSnapshot>,
+    merged: &ClaudeStatuslineSnapshot,
+) -> bool {
+    let Some(prev) = latest else {
+        return true;
+    };
+    let dt = (merged.captured_at_utc - prev.captured_at_utc).num_seconds();
+    if !(-60..STATE_HEARTBEAT_WRITE_INTERVAL_SECS).contains(&dt) {
+        return true;
+    }
+    if prev.model_id != merged.model_id
+        || prev.model_display != merged.model_display
+        || prev.plan_tier != merged.plan_tier
+        || prev.context_window_size != merged.context_window_size
+        || prev.total_api_duration_ms != merged.total_api_duration_ms
+        || prev.total_duration_ms != merged.total_duration_ms
+        || !opt_f64_approx_eq(prev.context_used_pct, merged.context_used_pct, 0.05)
+        || !opt_f64_approx_eq(prev.session_cost_usd, merged.session_cost_usd, 1e-4)
+        || !claude_window_approx_eq(prev.five_hour.as_ref(), merged.five_hour.as_ref())
+        || !claude_window_approx_eq(prev.seven_day.as_ref(), merged.seven_day.as_ref())
+        || prev.extra_windows.len() != merged.extra_windows.len()
+    {
+        return true;
+    }
+    for (name, mw) in &merged.extra_windows {
+        let Some((_, pw)) = prev.extra_windows.iter().find(|(n, _)| n == name) else {
+            return true;
+        };
+        if !claude_window_approx_eq(Some(pw), Some(mw)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn update_claude_statusline_state(
@@ -1289,10 +1348,12 @@ fn update_claude_statusline_state(
         if !no_save {
             if let Some(effective) = with_state_file_lock(path, || {
                 let latest = load_claude_statusline_state(path);
-                let (effective, had_no_existing) = apply(latest);
+                let (effective, had_no_existing) = apply(latest.clone());
                 if inc.has_any_window() || had_no_existing {
                     if let Some(snap) = effective.as_ref() {
-                        let _ = save_claude_statusline_state(path, snap);
+                        if claude_statusline_state_needs_persist(latest.as_ref(), snap) {
+                            let _ = save_claude_statusline_state(path, snap);
+                        }
                     }
                 }
                 effective
@@ -1303,6 +1364,78 @@ fn update_claude_statusline_state(
     }
     let existing = target_state.and_then(load_claude_statusline_state);
     apply(existing).0
+}
+
+const STATE_HEARTBEAT_WRITE_INTERVAL_SECS: i64 = 30;
+
+fn opt_f64_approx_eq(a: Option<f64>, b: Option<f64>, eps: f64) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => (x - y).abs() <= eps,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `merged` should be written to `statusline_state.json`.
+/// Skips redundant temp-file + `MoveFileExW` disk writes (and Windows Defender scans / Gauge
+/// watcher wakeups) when all quota, context, model, observation, and calibration fields are
+/// unchanged and the previous heartbeat is less than 30s old.
+fn statusline_state_needs_persist(
+    latest: Option<&StatuslineSnapshot>,
+    merged: &StatuslineSnapshot,
+) -> bool {
+    let Some(prev) = latest else {
+        return true;
+    };
+    let dt = (merged.captured_at_utc - prev.captured_at_utc).num_seconds();
+    if !(-60..STATE_HEARTBEAT_WRITE_INTERVAL_SECS).contains(&dt) {
+        return true;
+    }
+    if prev.plan_tier != merged.plan_tier
+        || prev.model_display != merged.model_display
+        || prev.agent_state != merged.agent_state
+        || prev.context_window_size != merged.context_window_size
+        || !opt_f64_approx_eq(prev.context_used_pct, merged.context_used_pct, 0.05)
+        || !opt_f64_approx_eq(prev.official_cost_usd, merged.official_cost_usd, 1e-4)
+        || prev.buckets.len() != merged.buckets.len()
+    {
+        return true;
+    }
+    let elapsed = dt.max(0);
+    for mb in &merged.buckets {
+        let Some(pb) = prev.buckets.iter().find(|b| b.id == mb.id) else {
+            return true;
+        };
+        if pb.disabled != mb.disabled
+            || pb.reset_time_utc != mb.reset_time_utc
+            || pb.observed_at_utc != mb.observed_at_utc
+            || pb.anchor_day_key != mb.anchor_day_key
+            || pb.calib_samples != mb.calib_samples
+            || pb.calib_ref_day_key != mb.calib_ref_day_key
+            || !opt_f64_approx_eq(pb.remaining_fraction, mb.remaining_fraction, 5e-5)
+            || !opt_f64_approx_eq(pb.remaining_amount, mb.remaining_amount, 1e-4)
+            || !opt_f64_approx_eq(pb.anchor_day_units, mb.anchor_day_units, 5e-5)
+            || !opt_f64_approx_eq(pb.pct_per_usd, mb.pct_per_usd, 5e-5)
+            || !opt_f64_approx_eq(pb.calib_ref_fraction, mb.calib_ref_fraction, 5e-5)
+            || !opt_f64_approx_eq(pb.calib_ref_day_units, mb.calib_ref_day_units, 5e-5)
+        {
+            return true;
+        }
+        // Countdown-only buckets (no absolute `reset_time_utc`) must still persist rollovers.
+        if pb.reset_time_utc.is_none() && mb.reset_time_utc.is_none() {
+            match (pb.reset_in_seconds, mb.reset_in_seconds) {
+                (None, None) => {}
+                (Some(prev_rem), Some(new_rem)) => {
+                    let expected = prev_rem.saturating_sub(elapsed).max(0);
+                    if new_rem.abs_diff(expected) > 5 {
+                        return true;
+                    }
+                }
+                _ => return true,
+            }
+        }
+    }
+    false
 }
 
 fn update_antigravity_statusline_state(
@@ -1319,7 +1452,9 @@ fn update_antigravity_statusline_state(
             if let Some(merged) = with_state_file_lock(path, || {
                 let latest = load_statusline_state(path);
                 let merged = merge_statusline_quota_with_burn(inc, latest.as_ref(), burn_ctx_opt);
-                if incoming_had_buckets || latest.is_none() {
+                if (incoming_had_buckets || latest.is_none())
+                    && statusline_state_needs_persist(latest.as_ref(), &merged)
+                {
                     let _ = save_statusline_state(path, &merged);
                 }
                 merged
@@ -1336,8 +1471,8 @@ mod tests {
     use super::*;
     use chrono::{Duration, Local};
     use gauge::stats::{
-        scan_antigravity_statusline_metrics, scan_antigravity_today_totals, SessionLiveMetrics,
-        SourceKind, TokenCounts,
+        scan_antigravity_statusline_metrics, scan_antigravity_statusline_metrics_for_quota,
+        scan_antigravity_today_totals, SessionLiveMetrics, SourceKind, TokenCounts,
     };
 
     #[test]
@@ -1850,5 +1985,63 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_statusline_state_needs_persist_throttles_identical_writes_and_commits_changes() {
+        let now = Utc::now();
+        let reset = now + Duration::hours(4);
+        let mk = |t: DateTime<Utc>, rem: f64, ctx: f64| {
+            let raw = format!(
+                r#"{{"plan_tier":"Ultra","model":{{"display_name":"Gemini 4"}},"agent_state":"idle","context_window":{{"used_percentage":{ctx},"context_window_size":1048576}},"quota":{{"gemini-5h":{{"remaining_fraction":{rem},"reset_time":"{}"}}}}}}"#,
+                reset.to_rfc3339()
+            );
+            parse_statusline_payload_with_meta(&raw, t).unwrap().0
+        };
+        let s0 = mk(now, 0.90, 20.0);
+        assert!(statusline_state_needs_persist(None, &s0));
+
+        // Identical payload 5s later -> skip disk write!
+        let s_same_5s = mk(now + Duration::seconds(5), 0.90, 20.0);
+        assert!(!statusline_state_needs_persist(Some(&s0), &s_same_5s));
+
+        // Quota drop 2s later -> persist immediately!
+        let s_quota_drop = mk(now + Duration::seconds(2), 0.89, 20.0);
+        assert!(statusline_state_needs_persist(Some(&s0), &s_quota_drop));
+
+        // Context change 2s later -> persist immediately!
+        let s_ctx_chg = mk(now + Duration::seconds(2), 0.90, 21.0);
+        assert!(statusline_state_needs_persist(Some(&s0), &s_ctx_chg));
+
+        // Heartbeat >= 30s later -> persist to keep Gauge freshness alive!
+        let s_heartbeat = mk(now + Duration::seconds(30), 0.90, 20.0);
+        assert!(statusline_state_needs_persist(Some(&s0), &s_heartbeat));
+
+        // Backward NTP clock jump > 60s -> persist so heartbeat never stalls.
+        let s_clock_back = mk(now - Duration::seconds(120), 0.90, 20.0);
+        assert!(statusline_state_needs_persist(Some(&s0), &s_clock_back));
+
+        // Countdown-only bucket rollover (10s -> 18000s with identical fraction) -> persist!
+        let mk_cd = |t: DateTime<Utc>, reset_in: i64| {
+            let raw = format!(
+                r#"{{"plan_tier":"Ultra","quota":{{"gemini-5h":{{"remaining_fraction":1.0,"reset_in_seconds":{reset_in}}}}}}}"#
+            );
+            parse_statusline_payload_with_meta(&raw, t).unwrap().0
+        };
+        let cd0 = mk_cd(now, 10);
+        let cd_same = mk_cd(now + Duration::seconds(3), 7);
+        assert!(!statusline_state_needs_persist(Some(&cd0), &cd_same));
+        let cd_rollover = mk_cd(now + Duration::seconds(3), 18_000);
+        assert!(statusline_state_needs_persist(Some(&cd0), &cd_rollover));
+
+        // Extreme / corrupted i64 countdown bounds must never overflow or panic.
+        let cd_min = mk_cd(now, i64::MIN);
+        let cd_max = mk_cd(now + Duration::seconds(5), i64::MAX);
+        assert!(statusline_state_needs_persist(Some(&cd_min), &cd_max));
+        let cd_max0 = mk_cd(now, i64::MAX);
+        let cd_min1 = mk_cd(now + Duration::seconds(5), i64::MIN);
+        assert!(statusline_state_needs_persist(Some(&cd_max0), &cd_min1));
+        let cd_max_same = mk_cd(now + Duration::seconds(2), i64::MAX - 2);
+        assert!(!statusline_state_needs_persist(Some(&cd_max0), &cd_max_same));
     }
 }

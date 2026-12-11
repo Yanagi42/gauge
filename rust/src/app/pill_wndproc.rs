@@ -20,7 +20,7 @@ use crate::cli::DashInitialTab;
 use crate::commands::{
     TIMER_FILES_DEBOUNCE, TIMER_PILL_SURFACE_IDLE, TIMER_TELEMETRY, TIMER_TOKENS,
     TIMER_TOP_AUTO_HIDE, TIMER_TRAY_HOVER, WM_APP_ACTIVATE_INSTANCE, WM_APP_DASH_STATE,
-    WM_APP_FILES_CHANGED, WM_APP_SYNC_META, WM_APP_SYNC_PREFS, WM_APP_TRAY,
+    WM_APP_FILES_CHANGED, WM_APP_SCAN_DONE, WM_APP_SYNC_META, WM_APP_SYNC_PREFS, WM_APP_TRAY,
 };
 use crate::telemetry::{
     clamp_pos_to_monitors, clamp_pos_to_work_area, compact_heap_and_trim_working_set,
@@ -352,13 +352,16 @@ pub(crate) unsafe extern "system" fn pill_wndproc(hwnd: HWND, msg: u32, wparam: 
         }
         WM_APP_SYNC_META => {
             with_app(|app| {
-                app.scanner.reload_session_meta();
-                app.refresh_tokens(true);
+                app.refresh_tokens_with_meta_reload();
             });
             LRESULT(0)
         }
         WM_APP_FILES_CHANGED => {
             with_app(|app| app.schedule_watcher_refresh(hwnd));
+            LRESULT(0)
+        }
+        WM_APP_SCAN_DONE => {
+            with_app(|app| app.on_async_scan_done());
             LRESULT(0)
         }
         WM_APP_DASH_STATE => {
@@ -401,7 +404,7 @@ pub(crate) unsafe extern "system" fn pill_wndproc(hwnd: HWND, msg: u32, wparam: 
             with_app(|app| match ev {
                 PBT_APMSUSPEND => {
                     app.display_off = true;
-                    app.scanner.flush_archive();
+                    app.flush_archive_blocking();
                     app.sync_timers();
                 }
                 PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
@@ -434,7 +437,7 @@ pub(crate) unsafe extern "system" fn pill_wndproc(hwnd: HWND, msg: u32, wparam: 
         }
         WM_ENDSESSION => {
             if wparam.0 != 0 {
-                with_app(|app| app.scanner.flush_archive());
+                with_app(|app| app.flush_archive_blocking());
             }
             LRESULT(0)
         }
@@ -519,8 +522,8 @@ pub(crate) unsafe extern "system" fn pill_wndproc(hwnd: HWND, msg: u32, wparam: 
         }
         WM_DESTROY => {
             with_app(|app| {
-                app.scanner.flush_archive();
                 app.dir_watcher.take();
+                app.shutdown_scanner_and_flush();
                 app.power_guard.take();
                 if !app.wts_registered_hwnd.0.is_null() {
                     unregister_session_notifications(app.wts_registered_hwnd);

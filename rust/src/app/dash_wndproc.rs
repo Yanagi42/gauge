@@ -22,8 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::commands::{
     TIMER_FILES_DEBOUNCE, TIMER_SEARCH_DEBOUNCE, TIMER_TELEMETRY, TIMER_TOKENS,
-    WM_APP_FILES_CHANGED, WM_APP_OPEN_BUDGET_TAB, WM_APP_OPEN_SESSIONS_TAB, WM_APP_SYNC_META,
-    WM_APP_SYNC_PREFS,
+    WM_APP_FILES_CHANGED, WM_APP_OPEN_BUDGET_TAB, WM_APP_OPEN_SESSIONS_TAB, WM_APP_SCAN_DONE,
+    WM_APP_SYNC_META, WM_APP_SYNC_PREFS,
 };
 use crate::dashboard::{ClickAction, DashboardView, Tab};
 use crate::telemetry::{
@@ -477,8 +477,7 @@ pub(crate) unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: 
         }
         WM_APP_SYNC_META => {
             with_app(|app| {
-                app.scanner.reload_session_meta();
-                app.refresh_tokens(true);
+                app.refresh_tokens_with_meta_reload();
             });
             LRESULT(0)
         }
@@ -708,6 +707,10 @@ pub(crate) unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: 
             with_app(|app| app.schedule_watcher_refresh(hwnd));
             LRESULT(0)
         }
+        WM_APP_SCAN_DONE => {
+            with_app(|app| app.on_async_scan_done());
+            LRESULT(0)
+        }
         WM_WTSSESSION_CHANGE => {
             let ev = wparam.0 as u32;
             with_app(|app| {
@@ -733,7 +736,7 @@ pub(crate) unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: 
                     match ev {
                         PBT_APMSUSPEND => {
                             app.display_off = true;
-                            app.scanner.flush_archive();
+                            app.flush_archive_blocking();
                             app.sync_timers();
                         }
                         PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
@@ -766,7 +769,7 @@ pub(crate) unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: 
         }
         WM_ENDSESSION => {
             if wparam.0 != 0 {
-                with_app(|app| app.scanner.flush_archive());
+                with_app(|app| app.flush_archive_blocking());
             }
             LRESULT(0)
         }
@@ -818,8 +821,8 @@ pub(crate) unsafe extern "system" fn dash_wndproc(hwnd: HWND, msg: u32, wparam: 
                 app.pricing_edits.release_gdi();
                 app.icons.clear_dashboard_icons();
                 if app.dashboard_only {
-                    app.scanner.flush_archive();
                     app.dir_watcher.take();
+                    app.shutdown_scanner_and_flush();
                     app.power_guard.take();
                     if !app.wts_registered_hwnd.0.is_null() {
                         unregister_session_notifications(app.wts_registered_hwnd);

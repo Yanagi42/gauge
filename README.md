@@ -116,7 +116,7 @@ copy target\release\agy-statusline.exe ..\agy-statusline.exe
 
 ## 核心亮点
 
-- **4.6 MB 桌面常驻，关掉面板即归还 100% 内存**：常驻悬浮胶囊用纯 CPU-SDF + GDI 渲染（恒定 4 线程；二进制静态导入表不含 `d2d1.dll` / `dwrite.dll`，仅在展开详情面板的独立 `--dashboard-only` 子进程中通过 `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` 按需动态加载），关窗即退出并由系统完全回收图形栈内存。
+- **4.6 MB 桌面常驻，关掉面板即归还 100% 内存**：常驻悬浮胶囊用纯 CPU-SDF + GDI 渲染（配单条轻量异步后台扫描线程，不阻塞 UI 消息泵；二进制静态导入表不含 `d2d1.dll` / `dwrite.dll`，仅在展开详情面板的独立 `--dashboard-only` 子进程中通过 `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` 按需动态加载），关窗即退出并由系统完全回收图形栈内存。
 - **四端 AI 编程 Agent 自动聚合 + 跨端一键续聊**：启动自动发现 **Antigravity（CLI / App / IDE）**、**Claude Code**、**OpenAI Codex CLI** 与 **Grok Build** 日志（兼顾 Gemini CLI 只读兼容），自动归组子代理，选中历史会话按 `Enter` 按来源唤起终端继续（`agy --conversation` / `claude --resume` / `codex resume` / `grok --resume`），并自动识别本机 Windows Terminal Profiles。
 - **严格只读纯文本，不锁库、不碰凭证、不注入宿主**：仅打开白名单文本日志，打开句柄后校验 `GetFinalPathNameByHandleW` 拒绝符号链接越界；不访问活跃 SQLite（避免 Windows 锁库影响宿主会话）、不读账号凭证、无网络请求、不改 `app.asar` 也不开 CDP 调试端口。`gauge-cli.exe` 对归档同样采用严格只读模式，与常驻桌面 `gauge.exe` 并发运行零冲突。
 - **按 `P` 一键脱敏，截图与导出无侧信道**：一键把会话标题、项目名、会话 ID 与含本机用户名的路径替换成稳定代号，同步覆盖面板、搜索框（仅匹配脱敏后文本，不泄露原关键词）、剪贴板与 CSV/JSON 导出。
@@ -189,7 +189,7 @@ copy target\release\agy-statusline.exe ..\agy-statusline.exe
 
 ```mermaid
 flowchart LR
-  Logs["只读日志源 · Antigravity / Claude / Codex / Grok"] --> Pill["常驻悬浮球进程 · gauge.exe (4.6 MB · CPU-SDF + GDI · 4 线程)"]
+  Logs["只读日志源 · Antigravity / Claude / Codex / Grok"] --> Pill["常驻悬浮球进程 · gauge.exe (4.6 MB · CPU-SDF + GDI · 异步后台扫描)"]
   Logs --> Dash["按需详情面板 · --dashboard-only (26.9 MB · HwndRenderTarget)"]
   Logs --> SL["状态栏桥接 · agy-statusline.exe (35 ms)"]
   Logs --> CLI["原生控制台 CLI · gauge-cli.exe (严格只读 · 零 D2D)"]
@@ -200,10 +200,10 @@ flowchart LR
 ```
 
 四处关键工程取舍：
-1. **零图形栈常驻悬浮球 + 独立面板子进程**：悬浮球纯 CPU-SDF 抗锯齿圆角 + 2× 超采样 GDI 灰度文字（4 线程；PE 静态 IAT 彻底零 `d2d1.dll` / `dwrite.dll` 导入）。展开面板拉起 `--dashboard-only` 后按需 `LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32)` 加载图形栈（首开约 239 ms），关闭即退出，避免 WARP 线程池在常驻进程滞留 17–27 MB。
+1. **零图形栈常驻悬浮球 + 独立面板子进程**：悬浮球纯 CPU-SDF 抗锯齿圆角 + 2× 超采样 GDI 灰度文字（配单条异步后台扫描线程避免扫描与归档落盘阻塞 UI；PE 静态 IAT 彻底零 `d2d1.dll` / `dwrite.dll` 导入）。展开面板拉起 `--dashboard-only` 后按需 `LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32)` 加载图形栈（首开约 239 ms），关闭即退出，避免 WARP 线程池在常驻进程滞留 17–27 MB。
 2. **面板选用软件 `ID2D1HwndRenderTarget`**：相对早期 `ID2D1DCRenderTarget` 将 WARP 线程从 38–62 压到 17，并避开核显硬件加速额外 26.9 MB 显存映射开销。
 3. **流式摘要与按月分片归档**：常驻进程不留历史逐轮记录；面板将 `TurnRecord` 压到 `72 B`（`Copy`），工具名驻留会话 `StrId(u16)` 池，`CallRow` 压到 `12 B`；本地归档按月分片存储在 `archive/YYYY-MM.json`（仅变更月份原子直通落盘、空闲周期零写盘，旧单体 `archive.json` 启动时自动校验迁移并备份为 `archive.json.bak`）。
-4. **事件驱动监听与锁屏休眠**：`16 KiB` 缓冲的 `ReadDirectoryChangesW` 监听日志变化；锁屏或息屏时暂停 Token 刷新定时器。
+4. **事件驱动监听与锁屏休眠**：`64 KiB` 缓冲的 `ReadDirectoryChangesW` 监听日志变化；锁屏或息屏时暂停 Token 刷新定时器。
 
 </details>
 
@@ -243,6 +243,7 @@ Gauge 无任何网络请求，日常统计扫描对所有 Agent 目录严格只�
 - `archive/YYYY-MM.json`：按 Agent 家族隔离、按月分片的轻量轮次归档（仅脏月份写盘，空闲零 I/O；检测到旧版 `archive.json` 时自动校验拆分并备份为 `archive.json.bak`；可用 `--no-archive` 关闭）。
 - `budget.json`：全源每日/每周美元预算与预警、临界阈值（可在 `B` 页在线编辑）。
 - `statusline_state.json` / `claude_statusline_state.json`：`agy-statusline.exe` 原子写入的脱敏官方配额缓存（分别对应 Antigravity CLI 与 Claude Code，自动剥离工作区路径、会话 ID 与对话正文，多会话同周期自动合并防回退）。
+- `statusline_metrics_cache.json`（可选缓存）：`agy-statusline.exe` 使用非阻塞锁原子写入的免 PII 哈希键缓存（仅存 64 位哈希键，不含路径与会话 UUID），缓存 90 秒以上未变动的当日静止日志汇总以加速状态栏刷新。
 - `model_prices_and_context_window.json`（可选）：离线放入标准 LiteLLM 价目表文件即可自动合并加载（优先级：`pricing.json` > LiteLLM 离线表 > 内置默认表，全程零网络请求）。
 - `statusline_config.json`：终端底栏显示风格（`pill` / `bar` / `compact`）与指标开关（`show_tps` / `show_cache_hit` / `show_today`），在图形面板点选后即时写入本目录。
 - `session_meta.json`：会话置顶标记。
