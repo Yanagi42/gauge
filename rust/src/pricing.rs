@@ -251,10 +251,10 @@ const BUILTIN_SPECS: &[BuiltinSpec] = &[
         intro_rate: Some(ModelRate::new(2.00, 0.10, 2.00, 10.00)),
         note: "12/1前推广价 $2/$10",
     },
-    // --- Google Gemini 3 / 2.5 family ---
+    // --- Google Gemini 3 / 2.5 family (most-specific prefixes first) ---
     BuiltinSpec {
         display: "gemini-3.8-flash",
-        prefixes: &["gemini-3-8-flash"],
+        prefixes: &["gemini-3-8-flash", "gemini-3-6-flash"],
         base: ModelRate::new(1.50, 0.15, 1.50, 7.50),
         long_threshold: None,
         long_rate: None,
@@ -264,8 +264,18 @@ const BUILTIN_SPECS: &[BuiltinSpec] = &[
     },
     BuiltinSpec {
         display: "gemini-3.5-flash-lite",
-        prefixes: &["gemini-3-5-flash-lite", "gemini-2-5-flash-lite"],
-        base: ModelRate::new(0.10, 0.025, 0.10, 0.40),
+        prefixes: &["gemini-3-5-flash-lite"],
+        base: ModelRate::new(0.30, 0.03, 0.30, 2.50),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "gemini-3.1-flash-lite",
+        prefixes: &["gemini-3-1-flash-lite"],
+        base: ModelRate::new(0.25, 0.025, 0.25, 1.50),
         long_threshold: None,
         long_rate: None,
         intro_before: None,
@@ -301,6 +311,16 @@ const BUILTIN_SPECS: &[BuiltinSpec] = &[
         intro_before: None,
         intro_rate: None,
         note: ">200K 阶梯 $2.5/$15",
+    },
+    BuiltinSpec {
+        display: "gemini-2.5-flash-lite",
+        prefixes: &["gemini-2-5-flash-lite"],
+        base: ModelRate::new(0.10, 0.025, 0.10, 0.40),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
     },
     BuiltinSpec {
         display: "gemini-2.5-flash",
@@ -371,7 +391,17 @@ const BUILTIN_SPECS: &[BuiltinSpec] = &[
         long_rate: None,
         intro_before: None,
         intro_rate: None,
-        note: "",
+        note: "1M 统一价",
+    },
+    BuiltinSpec {
+        display: "claude-fable-5-1",
+        prefixes: &["claude-fable-5-1", "claude-mythos-5-1"],
+        base: ModelRate::new(10.00, 0.25, 12.50, 50.00),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "1M 统一价",
     },
     BuiltinSpec {
         display: "claude-opus-5",
@@ -392,6 +422,16 @@ const BUILTIN_SPECS: &[BuiltinSpec] = &[
         intro_before: None,
         intro_rate: None,
         note: "",
+    },
+    BuiltinSpec {
+        display: "claude-opus-4-7",
+        prefixes: &["claude-opus-4-7"],
+        base: ModelRate::new(5.00, 0.50, 6.25, 25.00),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "1M 统一价",
     },
     BuiltinSpec {
         display: "claude-opus-4-6",
@@ -443,16 +483,146 @@ const BUILTIN_SPECS: &[BuiltinSpec] = &[
         intro_rate: None,
         note: "",
     },
-    // --- OpenAI GPT / Codex / o-series (most-specific prefixes before shorter ones like "gpt-5") ---
+    // --- OpenAI GPT-6 / GPT-5 / Codex / o-series (most-specific prefixes before shorter ones like "gpt-5") ---
     BuiltinSpec {
-        display: "gpt-5.4",
-        prefixes: &["gpt-5-4"],
-        base: ModelRate::new(2.50, 0.25, 2.50, 15.00),
+        display: "gpt-6.3-astra",
+        prefixes: &["gpt-6-3-astra", "gpt-6-2-astra"],
+        base: ModelRate::new(8.00, 0.40, 10.00, 40.00),
+        long_threshold: Some(272_000),
+        long_rate: Some(ModelRate::new(16.00, 0.80, 20.00, 60.00)),
+        intro_before: None,
+        intro_rate: None,
+        note: ">272K $16/$60",
+    },
+    BuiltinSpec {
+        display: "gpt-6-astra",
+        prefixes: &["gpt-6-astra"],
+        base: ModelRate::new(10.00, 1.00, 10.00, 50.00),
+        long_threshold: Some(272_000),
+        long_rate: Some(ModelRate::new(20.00, 2.00, 20.00, 75.00)),
+        intro_before: None,
+        intro_rate: None,
+        note: ">272K $20/$75",
+    },
+    BuiltinSpec {
+        display: "gpt-6.2-sol",
+        prefixes: &["gpt-6-2-sol", "gpt-6-1-sol", "gpt-6-sol"],
+        base: ModelRate::new(2.00, 0.10, 2.50, 10.00),
+        long_threshold: Some(272_000),
+        long_rate: Some(ModelRate::new(4.00, 0.20, 5.00, 15.00)),
+        intro_before: None,
+        intro_rate: None,
+        note: ">272K $4/$15",
+    },
+    BuiltinSpec {
+        display: "gpt-6.1-terra",
+        prefixes: &["gpt-6-1-terra", "gpt-6-terra"],
+        base: ModelRate::new(1.00, 0.05, 1.25, 5.00),
+        long_threshold: Some(272_000),
+        long_rate: Some(ModelRate::new(2.00, 0.10, 2.50, 7.50)),
+        intro_before: None,
+        intro_rate: None,
+        note: ">272K $2/$7.5",
+    },
+    BuiltinSpec {
+        display: "gpt-6-luna",
+        prefixes: &["gpt-6-2-luna", "gpt-6-1-luna", "gpt-6-luna"],
+        base: ModelRate::new(0.10, 0.01, 0.125, 0.50),
+        long_threshold: Some(272_000),
+        long_rate: Some(ModelRate::new(0.20, 0.02, 0.25, 0.75)),
+        intro_before: None,
+        intro_rate: None,
+        note: ">272K $0.2/$0.75",
+    },
+    BuiltinSpec {
+        display: "gpt-5.6-sol",
+        prefixes: &["gpt-5-6-sol"],
+        base: ModelRate::new(4.00, 0.40, 5.00, 20.00),
+        long_threshold: Some(272_000),
+        long_rate: Some(ModelRate::new(8.00, 0.80, 10.00, 30.00)),
+        intro_before: None,
+        intro_rate: None,
+        note: ">272K $8/$30",
+    },
+    BuiltinSpec {
+        display: "gpt-5.6-terra",
+        prefixes: &["gpt-5-6-terra"],
+        base: ModelRate::new(2.00, 0.20, 2.00, 12.00),
         long_threshold: None,
         long_rate: None,
         intro_before: None,
         intro_rate: None,
         note: "",
+    },
+    BuiltinSpec {
+        display: "gpt-5.6-luna",
+        prefixes: &["gpt-5-6-luna"],
+        base: ModelRate::new(0.20, 0.02, 0.20, 1.20),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "gpt-5.5-pro",
+        prefixes: &["gpt-5-5-pro"],
+        base: ModelRate::new(30.00, 30.00, 30.00, 180.00),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "无缓存折扣",
+    },
+    BuiltinSpec {
+        display: "gpt-5.5",
+        prefixes: &["gpt-5-5"],
+        base: ModelRate::new(5.00, 0.50, 5.00, 30.00),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "gpt-5.4-pro",
+        prefixes: &["gpt-5-4-pro"],
+        base: ModelRate::new(30.00, 30.00, 30.00, 180.00),
+        long_threshold: Some(272_000),
+        long_rate: Some(ModelRate::new(60.00, 60.00, 60.00, 270.00)),
+        intro_before: None,
+        intro_rate: None,
+        note: ">272K $60/$270",
+    },
+    BuiltinSpec {
+        display: "gpt-5.4-mini",
+        prefixes: &["gpt-5-4-mini"],
+        base: ModelRate::new(0.75, 0.075, 0.75, 4.50),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "gpt-5.4-nano",
+        prefixes: &["gpt-5-4-nano"],
+        base: ModelRate::new(0.20, 0.02, 0.20, 1.25),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "gpt-5.4",
+        prefixes: &["gpt-5-4"],
+        base: ModelRate::new(2.50, 0.25, 2.50, 15.00),
+        long_threshold: Some(272_000),
+        long_rate: Some(ModelRate::new(5.00, 0.50, 5.00, 22.50)),
+        intro_before: None,
+        intro_rate: None,
+        note: ">272K $5/$22.5",
     },
     BuiltinSpec {
         display: "gpt-5.3-codex",
@@ -656,6 +826,26 @@ const BUILTIN_SPECS: &[BuiltinSpec] = &[
         note: ">200K 2x",
     },
     BuiltinSpec {
+        display: "grok-4.3",
+        prefixes: &["grok-4-3", "grok-4-20"],
+        base: ModelRate::new(1.25, 0.20, 1.25, 2.50),
+        long_threshold: Some(200_000),
+        long_rate: Some(ModelRate::new(2.50, 0.40, 2.50, 5.00)),
+        intro_before: None,
+        intro_rate: None,
+        note: ">200K 2x",
+    },
+    BuiltinSpec {
+        display: "grok-4.1-fast",
+        prefixes: &["grok-4-1-fast", "grok-4-fast"],
+        base: ModelRate::new(0.20, 0.02, 0.20, 0.50),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
         display: "grok-4",
         prefixes: &["grok-4-6", "grok-4-5", "grok-4"],
         base: ModelRate::new(3.00, 0.75, 3.00, 15.00),
@@ -664,6 +854,16 @@ const BUILTIN_SPECS: &[BuiltinSpec] = &[
         intro_before: None,
         intro_rate: None,
         note: "",
+    },
+    BuiltinSpec {
+        display: "grok-build-0.1",
+        prefixes: &["grok-build"],
+        base: ModelRate::new(1.00, 0.20, 1.00, 2.00),
+        long_threshold: Some(200_000),
+        long_rate: Some(ModelRate::new(2.00, 0.40, 2.00, 4.00)),
+        intro_before: None,
+        intro_rate: None,
+        note: ">200K 2x",
     },
     BuiltinSpec {
         display: "grok-code-fast-1",
@@ -684,17 +884,17 @@ const BUILTIN_SPECS: &[BuiltinSpec] = &[
         long_rate: None,
         intro_before: None,
         intro_rate: None,
-        note: "",
+        note: "离峰价 · 峰时 2x",
     },
     BuiltinSpec {
         display: "deepseek-flash",
-        prefixes: &["deepseek-flash"],
+        prefixes: &["deepseek-flash", "deepseek-v4-1-flash", "deepseek-v4-flash"],
         base: ModelRate::new(0.15, 0.003, 0.15, 0.60),
         long_threshold: None,
         long_rate: None,
         intro_before: None,
         intro_rate: None,
-        note: "",
+        note: "离峰价 · 峰时 2x",
     },
     BuiltinSpec {
         display: "deepseek-reasoner",
@@ -717,6 +917,46 @@ const BUILTIN_SPECS: &[BuiltinSpec] = &[
         note: "",
     },
     // --- Alibaba Qwen family (most-specific prefixes first) ---
+    BuiltinSpec {
+        display: "qwen4-max",
+        prefixes: &["qwen4-max"],
+        base: ModelRate::new(1.50, 0.075, 1.50, 4.50),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "1M 统一价",
+    },
+    BuiltinSpec {
+        display: "qwen4-plus",
+        prefixes: &["qwen4-plus", "qwen3-7-plus"],
+        base: ModelRate::new(0.40, 0.04, 0.40, 1.60),
+        long_threshold: Some(256_000),
+        long_rate: Some(ModelRate::new(0.50, 0.05, 0.50, 2.00)),
+        intro_before: None,
+        intro_rate: None,
+        note: ">256K 阶梯",
+    },
+    BuiltinSpec {
+        display: "qwen3.5-plus",
+        prefixes: &["qwen3-6-plus", "qwen3-5-plus"],
+        base: ModelRate::new(0.40, 0.04, 0.40, 2.40),
+        long_threshold: Some(256_000),
+        long_rate: Some(ModelRate::new(0.50, 0.05, 0.50, 3.00)),
+        intro_before: None,
+        intro_rate: None,
+        note: ">256K $0.5/$3",
+    },
+    BuiltinSpec {
+        display: "qwen3-coder-next",
+        prefixes: &["qwen3-coder-next"],
+        base: ModelRate::new(0.50, 0.05, 0.50, 1.20),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
     BuiltinSpec {
         display: "qwen3-coder-flash",
         prefixes: &["qwen3-coder-flash"],
@@ -759,6 +999,16 @@ const BUILTIN_SPECS: &[BuiltinSpec] = &[
     },
     // --- Zhipu / Z.AI GLM family (most-specific prefixes first) ---
     BuiltinSpec {
+        display: "glm-5.3-flashx",
+        prefixes: &["glm-5-3-flashx"],
+        base: ModelRate::new(0.37, 0.075, 0.37, 1.25),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
         display: "glm-5.3-flash",
         prefixes: &["glm-5-3-flash"],
         base: ModelRate::new(0.15, 0.03, 0.15, 0.50),
@@ -770,8 +1020,28 @@ const BUILTIN_SPECS: &[BuiltinSpec] = &[
     },
     BuiltinSpec {
         display: "glm-5.4",
-        prefixes: &["glm-5-4", "glm-5-3"],
+        prefixes: &["glm-5-4", "glm-5-3", "glm-5-2", "glm-5-1"],
         base: ModelRate::new(1.40, 0.26, 1.40, 4.40),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "glm-5-turbo",
+        prefixes: &["glm-5-turbo"],
+        base: ModelRate::new(1.20, 0.24, 1.20, 4.00),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "glm-5",
+        prefixes: &["glm-5"],
+        base: ModelRate::new(1.00, 0.20, 1.00, 3.20),
         long_threshold: None,
         long_rate: None,
         intro_before: None,
@@ -810,6 +1080,16 @@ const BUILTIN_SPECS: &[BuiltinSpec] = &[
     },
     // --- Moonshot Kimi family (most-specific prefixes first) ---
     BuiltinSpec {
+        display: "kimi-k3.1-pro",
+        prefixes: &["kimi-k3-1-pro", "kimi-k3-1"],
+        base: ModelRate::new(2.00, 0.20, 2.00, 10.00),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "1M 统一价",
+    },
+    BuiltinSpec {
         display: "kimi-k3",
         prefixes: &["kimi-k3"],
         base: ModelRate::new(3.00, 0.30, 3.00, 15.00),
@@ -821,7 +1101,7 @@ const BUILTIN_SPECS: &[BuiltinSpec] = &[
     },
     BuiltinSpec {
         display: "kimi-k2.7-code",
-        prefixes: &["kimi-k2-7-code", "kimi-k2-5", "kimi-k2-code"],
+        prefixes: &["kimi-k2-7-code", "kimi-k2-6", "kimi-k2-5", "kimi-k2-code"],
         base: ModelRate::new(0.95, 0.19, 0.95, 4.00),
         long_threshold: None,
         long_rate: None,
@@ -833,6 +1113,88 @@ const BUILTIN_SPECS: &[BuiltinSpec] = &[
         display: "kimi-k2",
         prefixes: &["kimi-k2"],
         base: ModelRate::new(0.60, 0.15, 0.60, 2.50),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    // --- MiniMax family (most-specific prefixes first) ---
+    BuiltinSpec {
+        display: "minimax-m4",
+        prefixes: &["minimax-m4"],
+        base: ModelRate::new(0.80, 0.05, 0.80, 3.10),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "1M 统一价",
+    },
+    BuiltinSpec {
+        display: "minimax-m3.1-flash",
+        prefixes: &["minimax-m3-1-flash"],
+        base: ModelRate::new(0.15, 0.015, 0.15, 0.60),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "minimax-m3",
+        prefixes: &["minimax-m3"],
+        base: ModelRate::new(0.30, 0.06, 0.30, 1.20),
+        long_threshold: Some(512_000),
+        long_rate: Some(ModelRate::new(0.60, 0.12, 0.60, 2.40)),
+        intro_before: None,
+        intro_rate: None,
+        note: ">512K 2x",
+    },
+    BuiltinSpec {
+        display: "minimax-m2.7",
+        prefixes: &["minimax-m2-7"],
+        base: ModelRate::new(0.60, 0.06, 0.60, 1.80),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "minimax-m2.5",
+        prefixes: &["minimax-m2-5", "minimax-m2-1", "minimax-m2"],
+        base: ModelRate::new(0.30, 0.03, 0.30, 1.20),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    // --- ByteDance Doubao Seed family (most-specific prefixes first) ---
+    BuiltinSpec {
+        display: "doubao-seed-2.0-pro",
+        prefixes: &["doubao-seed-2-0-pro", "doubao-seed-2-0-code", "doubao-seed-code"],
+        base: ModelRate::new(0.45, 0.09, 0.45, 2.25),
+        long_threshold: Some(32_000),
+        long_rate: Some(ModelRate::new(0.67, 0.135, 0.67, 3.36)),
+        intro_before: None,
+        intro_rate: None,
+        note: ">32K 阶梯",
+    },
+    BuiltinSpec {
+        display: "doubao-seed-2.0-lite",
+        prefixes: &["doubao-seed-2-0-lite", "doubao-seed-lite"],
+        base: ModelRate::new(0.09, 0.018, 0.09, 0.54),
+        long_threshold: None,
+        long_rate: None,
+        intro_before: None,
+        intro_rate: None,
+        note: "",
+    },
+    BuiltinSpec {
+        display: "doubao-seed-2.0-mini",
+        prefixes: &["doubao-seed-2-0-mini", "doubao-seed-mini"],
+        base: ModelRate::new(0.03, 0.006, 0.03, 0.29),
         long_threshold: None,
         long_rate: None,
         intro_before: None,
@@ -1633,6 +1995,10 @@ fn litellm_key_priority(raw_key: &str) -> u8 {
         "zai/",
         "zhipu/",
         "moonshot/",
+        "minimax/",
+        "volcengine/",
+        "bytedance/",
+        "doubao/",
     ] {
         if low.starts_with(direct) {
             return 1;
@@ -2335,5 +2701,127 @@ mod tests {
         assert_eq!(CostCalcMode::parse("unknown"), None);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_2026_expanded_catalog_prefix_ordering_and_long_context_tiers() {
+        let cat = PricingCatalog::new(None);
+        let d_2026 = NaiveDate::from_ymd_opt(2026, 12, 12);
+        let d_2027 = NaiveDate::from_ymd_opt(2027, 1, 15);
+
+        // Short-context (<= 32K) checks for all newly added / refined models
+        let cases: &[(&str, &str, ModelRate)] = &[
+            // OpenAI GPT-6 family (including effort suffixes & version snapshots)
+            ("gpt-6.3-astra", "gpt-6.3-astra", ModelRate::new(8.00, 0.40, 10.00, 40.00)),
+            ("gpt-6.3-astra-xhigh", "gpt-6.3-astra", ModelRate::new(8.00, 0.40, 10.00, 40.00)),
+            ("gpt-6.2-astra", "gpt-6.3-astra", ModelRate::new(8.00, 0.40, 10.00, 40.00)),
+            ("gpt-6-astra", "gpt-6-astra", ModelRate::new(10.00, 1.00, 10.00, 50.00)),
+            ("gpt-6.2-sol", "gpt-6.2-sol", ModelRate::new(2.00, 0.10, 2.50, 10.00)),
+            ("gpt-6.1-sol-high", "gpt-6.2-sol", ModelRate::new(2.00, 0.10, 2.50, 10.00)),
+            ("gpt-6.1-terra", "gpt-6.1-terra", ModelRate::new(1.00, 0.05, 1.25, 5.00)),
+            ("gpt-6-luna", "gpt-6-luna", ModelRate::new(0.10, 0.01, 0.125, 0.50)),
+            // OpenAI GPT-5.6 / 5.5 / 5.4 sub-variants (must not be shadowed by gpt-5.5 / gpt-5.4 / gpt-5)
+            ("gpt-5.6-sol", "gpt-5.6-sol", ModelRate::new(4.00, 0.40, 5.00, 20.00)),
+            ("gpt-5.6-terra", "gpt-5.6-terra", ModelRate::new(2.00, 0.20, 2.00, 12.00)),
+            ("gpt-5.6-luna", "gpt-5.6-luna", ModelRate::new(0.20, 0.02, 0.20, 1.20)),
+            ("gpt-5.5-pro", "gpt-5.5-pro", ModelRate::new(30.00, 30.00, 30.00, 180.00)),
+            ("gpt-5.5", "gpt-5.5", ModelRate::new(5.00, 0.50, 5.00, 30.00)),
+            ("gpt-5.4-pro", "gpt-5.4-pro", ModelRate::new(30.00, 30.00, 30.00, 180.00)),
+            ("gpt-5.4-mini", "gpt-5.4-mini", ModelRate::new(0.75, 0.075, 0.75, 4.50)),
+            ("gpt-5.4-nano", "gpt-5.4-nano", ModelRate::new(0.20, 0.02, 0.20, 1.25)),
+            ("gpt-5.3-codex-spark", "gpt-5.3-codex", ModelRate::new(1.75, 0.175, 1.75, 14.00)),
+            // Google Gemini flash / flash-lite splits (2.5-flash-lite must not be shadowed by 2.5-flash)
+            ("gemini-3.6-flash", "gemini-3.8-flash", ModelRate::new(0.75, 0.075, 0.75, 3.75)),
+            ("gemini-3.5-flash-lite", "gemini-3.5-flash-lite", ModelRate::new(0.30, 0.03, 0.30, 2.50)),
+            ("gemini-3.1-flash-lite", "gemini-3.1-flash-lite", ModelRate::new(0.25, 0.025, 0.25, 1.50)),
+            ("gemini-2.5-flash-lite", "gemini-2.5-flash-lite", ModelRate::new(0.10, 0.025, 0.10, 0.40)),
+            // Anthropic Claude Opus 4.7 & Fable/Mythos 5.1 (4.7 must not fall through to opus-4 $15/$75)
+            ("claude-opus-4-7", "claude-opus-4-7", ModelRate::new(5.00, 0.50, 6.25, 25.00)),
+            ("claude-fable-5-1", "claude-fable-5-1", ModelRate::new(10.00, 0.25, 12.50, 50.00)),
+            ("claude-mythos-5-1", "claude-fable-5-1", ModelRate::new(10.00, 0.25, 12.50, 50.00)),
+            // xAI Grok 4.3 / 4.20 / 4.1-fast / Build (must not be shadowed by grok-4)
+            ("grok-4.3", "grok-4.3", ModelRate::new(1.25, 0.20, 1.25, 2.50)),
+            ("grok-4.20-reasoning", "grok-4.3", ModelRate::new(1.25, 0.20, 1.25, 2.50)),
+            ("grok-4.1-fast", "grok-4.1-fast", ModelRate::new(0.20, 0.02, 0.20, 0.50)),
+            ("grok-build-0.1", "grok-build-0.1", ModelRate::new(1.00, 0.20, 1.00, 2.00)),
+            // DeepSeek V4.1 / V4 Flash aliases
+            ("deepseek-v4.1-flash-1017", "deepseek-flash", ModelRate::new(0.15, 0.003, 0.15, 0.60)),
+            ("deepseek-v4-flash", "deepseek-flash", ModelRate::new(0.15, 0.003, 0.15, 0.60)),
+            // Alibaba Qwen 4 / 3.7 / 3.6 / 3.5 / Coder-Next (-max preserved on qwen4-max)
+            ("qwen4-max", "qwen4-max", ModelRate::new(1.50, 0.075, 1.50, 4.50)),
+            ("qwen4-plus", "qwen4-plus", ModelRate::new(0.40, 0.04, 0.40, 1.60)),
+            ("qwen3.7-plus", "qwen4-plus", ModelRate::new(0.40, 0.04, 0.40, 1.60)),
+            ("qwen3.5-plus", "qwen3.5-plus", ModelRate::new(0.40, 0.04, 0.40, 2.40)),
+            ("qwen3-coder-next", "qwen3-coder-next", ModelRate::new(0.50, 0.05, 0.50, 1.20)),
+            // Zhipu GLM 5.x (flashx / turbo / 5.1 / 5 must not shadow each other)
+            ("glm-5.3-flashx", "glm-5.3-flashx", ModelRate::new(0.37, 0.075, 0.37, 1.25)),
+            ("glm-5.2", "glm-5.4", ModelRate::new(1.40, 0.26, 1.40, 4.40)),
+            ("glm-5.1", "glm-5.4", ModelRate::new(1.40, 0.26, 1.40, 4.40)),
+            ("glm-5-turbo", "glm-5-turbo", ModelRate::new(1.20, 0.24, 1.20, 4.00)),
+            ("glm-5", "glm-5", ModelRate::new(1.00, 0.20, 1.00, 3.20)),
+            // Moonshot Kimi K3.1 Pro & K2.6 (k3.1 must not be shadowed by k3)
+            ("kimi-k3.1-pro", "kimi-k3.1-pro", ModelRate::new(2.00, 0.20, 2.00, 10.00)),
+            ("kimi-k2.6", "kimi-k2.7-code", ModelRate::new(0.95, 0.19, 0.95, 4.00)),
+            // MiniMax M-series (m3.1-flash must not be shadowed by m3; m2.7 not shadowed by m2)
+            ("MiniMax-M4", "minimax-m4", ModelRate::new(0.80, 0.05, 0.80, 3.10)),
+            ("MiniMax-M3.1-Flash", "minimax-m3.1-flash", ModelRate::new(0.15, 0.015, 0.15, 0.60)),
+            ("MiniMax-M3", "minimax-m3", ModelRate::new(0.30, 0.06, 0.30, 1.20)),
+            ("MiniMax-M2.7", "minimax-m2.7", ModelRate::new(0.60, 0.06, 0.60, 1.80)),
+            ("MiniMax-M2.5", "minimax-m2.5", ModelRate::new(0.30, 0.03, 0.30, 1.20)),
+            // ByteDance Doubao Seed 2.0
+            ("doubao-seed-2-0-pro-260215", "doubao-seed-2.0-pro", ModelRate::new(0.45, 0.09, 0.45, 2.25)),
+            ("doubao-seed-2-0-code", "doubao-seed-2.0-pro", ModelRate::new(0.45, 0.09, 0.45, 2.25)),
+            ("doubao-seed-2-0-lite", "doubao-seed-2.0-lite", ModelRate::new(0.09, 0.018, 0.09, 0.54)),
+            ("doubao-seed-2-0-mini", "doubao-seed-2.0-mini", ModelRate::new(0.03, 0.006, 0.03, 0.29)),
+        ];
+
+        for &(model, expected_rule, expected_rate) in cases {
+            let (rate, src, matched) = cat
+                .resolve_detail(model, 20_000, d_2026)
+                .unwrap_or_else(|| panic!("expected builtin rate for {model}"));
+            assert_eq!(src, PriceSource::Builtin, "source for {model}");
+            assert_eq!(matched, expected_rule, "matched rule for {model}");
+            assert_eq!(rate, expected_rate, "rate for {model}");
+        }
+
+        // Promo cutoff for gemini-3.6-flash (2026 promo vs 2027 standard)
+        assert_eq!(
+            cat.resolve_rate("gemini-3.6-flash", 20_000, d_2027),
+            Some(ModelRate::new(1.50, 0.15, 1.50, 7.50))
+        );
+
+        // Long-context tier checks
+        assert_eq!(
+            cat.resolve_rate("gpt-6.3-astra", 300_000, d_2026),
+            Some(ModelRate::new(16.00, 0.80, 20.00, 60.00))
+        );
+        assert_eq!(
+            cat.resolve_rate("gpt-6.2-sol", 300_000, d_2026),
+            Some(ModelRate::new(4.00, 0.20, 5.00, 15.00))
+        );
+        assert_eq!(
+            cat.resolve_rate("gpt-5.4", 300_000, d_2026),
+            Some(ModelRate::new(5.00, 0.50, 5.00, 22.50))
+        );
+        assert_eq!(
+            cat.resolve_rate("gpt-5.4-pro", 300_000, d_2026),
+            Some(ModelRate::new(60.00, 60.00, 60.00, 270.00))
+        );
+        assert_eq!(
+            cat.resolve_rate("grok-4.3", 250_000, d_2026),
+            Some(ModelRate::new(2.50, 0.40, 2.50, 5.00))
+        );
+        assert_eq!(
+            cat.resolve_rate("qwen3.5-plus", 300_000, d_2026),
+            Some(ModelRate::new(0.50, 0.05, 0.50, 3.00))
+        );
+        assert_eq!(
+            cat.resolve_rate("MiniMax-M3", 600_000, d_2026),
+            Some(ModelRate::new(0.60, 0.12, 0.60, 2.40))
+        );
+        assert_eq!(
+            cat.resolve_rate("doubao-seed-2-0-pro", 64_000, d_2026),
+            Some(ModelRate::new(0.67, 0.135, 0.67, 3.36))
+        );
     }
 }
