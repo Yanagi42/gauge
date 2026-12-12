@@ -361,7 +361,7 @@ if (`$Purge) {
 
     # Register in HKCU Uninstall so Gauge appears in Windows Settings -> Installed Apps
     $displayVer = $tagName.TrimStart('v')
-    if ($displayVer -notmatch '^\d+\.\d+') { $displayVer = '1.2.0' }
+    if ($displayVer -notmatch '^\d+\.\d+') { $displayVer = '1.2.1' }
     $sizeKb = [int][Math]::Ceiling([Math]::Max($totalBytes, 1024L) / 1024.0)
     New-Item -Path $UninstallRegPath -Force | Out-Null
     Set-ItemProperty -Path $UninstallRegPath -Name 'DisplayName' -Value $AppName
