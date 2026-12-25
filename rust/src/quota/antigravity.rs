@@ -498,6 +498,20 @@ fn parse_bucket_obj(id: &str, obj: &Map<String, Value>) -> Option<QuotaBucket> {
         .get("calib_ref_day_units")
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite() && *v >= 0.0);
+    let raw_rebound_since = obj
+        .get("rebound_since")
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+        .map(|d| d.with_timezone(&Utc));
+    let raw_rebound_count = obj
+        .get("rebound_count")
+        .and_then(Value::as_u64)
+        .map(|n| n.min(u8::MAX as u64) as u8)
+        .unwrap_or(0);
+    let (rebound_since_utc, rebound_count) = match (raw_rebound_since, raw_rebound_count) {
+        (Some(ts), c) if c > 0 => (Some(ts), c),
+        _ => (None, 0),
+    };
 
     if remaining_fraction.is_none() && remaining_amount.is_none() && !disabled {
         return None;
@@ -522,6 +536,8 @@ fn parse_bucket_obj(id: &str, obj: &Map<String, Value>) -> Option<QuotaBucket> {
         calib_ref_day_units,
         projected_remaining_fraction: None,
         delta_units_since_anchor: 0.0,
+        rebound_since_utc,
+        rebound_count,
     };
     if b.is_long_window_hint()
         && b.pct_per_usd
@@ -601,6 +617,12 @@ pub fn save_statusline_state(path: &Path, snap: &StatuslineSnapshot) -> Result<(
                     map.serialize_entry("calib_ref_fraction", &rf_rounded)?;
                     map.serialize_entry("calib_ref_day_key", day)?;
                     map.serialize_entry("calib_ref_day_units", &u_rounded)?;
+                }
+            }
+            if let Some(rs) = b.rebound_since_utc {
+                if b.rebound_count > 0 {
+                    map.serialize_entry("rebound_since", &rs.to_rfc3339())?;
+                    map.serialize_entry("rebound_count", &b.rebound_count)?;
                 }
             }
             map.end()

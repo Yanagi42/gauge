@@ -14,6 +14,10 @@ pub(crate) const LONG_WINDOW_MIN_PROJ_SAMPLES: u32 = 2;
 pub(crate) const WINDOW_RATE_CAP_HEADROOM: f64 = 1.6;
 pub(crate) const PROJECTION_DISPLAY_THRESHOLD_PCT: f64 = 0.8; // Show ~projection once estimated drop >= 0.8%
 pub(crate) const LAG_UNSCALED_UNITS_THRESHOLD: f64 = 0.5; // $0.50 canonical burn without official change signals lag
+pub(crate) const REBOUND_MIN_JUMP_FRAC: f64 = 0.01; // >= +1.0% upward jump in same window signals potential server-side restoration/bump
+pub(crate) const REBOUND_CONFIRM_SECS: i64 = 90; // >= 90s (1+ full agy 60s quota refresh cycle) of unbroken higher readings confirms single-bucket rebound
+pub(crate) const REBOUND_STREAK_MAX_AGE_SECS: i64 = 600; // Expire stale rebound streak after 10m so isolated dormant wakes never combine
+pub(crate) const REBOUND_CONFIRM_MIN_SAMPLES: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuotaProvenance {
@@ -292,6 +296,12 @@ pub struct QuotaBucket {
     pub projected_remaining_fraction: Option<f64>,
     /// Ephemeral local canonical burn units accumulated strictly after `observed_at_utc`.
     pub delta_units_since_anchor: f64,
+    /// UTC timestamp when an unbroken streak of strictly higher official readings started
+    /// within the same active reset window (used to accept genuine server-side quota refills
+    /// without breaking dormant-terminal anti-rollback).
+    pub rebound_since_utc: Option<DateTime<Utc>>,
+    /// Number of consecutive higher readings observed since `rebound_since_utc` (capped).
+    pub rebound_count: u8,
 }
 
 impl QuotaBucket {

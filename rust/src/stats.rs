@@ -4602,6 +4602,8 @@ pub fn build_demo_snapshot() -> ScanSnapshot {
                 calib_ref_day_units: None,
                 projected_remaining_fraction: None,
                 delta_units_since_anchor: 0.0,
+                rebound_since_utc: None,
+                rebound_count: 0,
             },
             QuotaBucket {
                 id: "gemini-weekly".to_string(),
@@ -4622,6 +4624,8 @@ pub fn build_demo_snapshot() -> ScanSnapshot {
                 calib_ref_day_units: None,
                 projected_remaining_fraction: None,
                 delta_units_since_anchor: 0.0,
+                rebound_since_utc: None,
+                rebound_count: 0,
             },
         ],
     };

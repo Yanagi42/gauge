@@ -246,6 +246,8 @@ fn test_merge_statusline_quota_cross_session_and_window_rollover() {
         calib_ref_day_units: None,
         projected_remaining_fraction: None,
         delta_units_since_anchor: 0.0,
+        rebound_since_utc: None,
+        rebound_count: 0,
     };
 
     let existing_b = StatuslineSnapshot {
@@ -353,6 +355,8 @@ fn test_anchor_preservation_online_calibration_projection_and_persistence() {
                 calib_ref_day_units: None,
                 projected_remaining_fraction: None,
                 delta_units_since_anchor: 0.0,
+                rebound_since_utc: None,
+                rebound_count: 0,
             }],
         }
     };
@@ -510,6 +514,8 @@ fn test_primary_bucket_selection_and_projected_alerts() {
                 calib_ref_day_units: None,
                 projected_remaining_fraction: None,
                 delta_units_since_anchor: 0.0,
+                rebound_since_utc: None,
+                rebound_count: 0,
             },
             QuotaBucket {
                 id: "gemini-5h".into(),
@@ -530,6 +536,8 @@ fn test_primary_bucket_selection_and_projected_alerts() {
                 calib_ref_day_units: Some(10.0),
                 projected_remaining_fraction: Some(0.18),
                 delta_units_since_anchor: 2.5,
+                rebound_since_utc: None,
+                rebound_count: 0,
             },
         ],
     };
@@ -593,6 +601,8 @@ fn test_weekly_batch_settlement_preserves_calib_ref_and_prevents_slope_inflation
             calib_ref_day_units: None,
             projected_remaining_fraction: None,
             delta_units_since_anchor: 0.0,
+            rebound_since_utc: None,
+            rebound_count: 0,
         }],
     };
 
@@ -683,6 +693,8 @@ fn test_dormant_terminal_cannot_rollback_same_window_after_stale_gap() {
         calib_ref_day_units: Some(168.0),
         projected_remaining_fraction: None,
         delta_units_since_anchor: 0.0,
+        rebound_since_utc: None,
+        rebound_count: 0,
     };
 
     let existing = StatuslineSnapshot {
@@ -810,6 +822,8 @@ fn test_primary_bucket_long_window_projection_hysteresis() {
         calib_ref_day_units: Some(10.0),
         projected_remaining_fraction: proj,
         delta_units_since_anchor: 20.0,
+        rebound_since_utc: None,
+        rebound_count: 0,
     };
 
     let snap_marginal = StatuslineSnapshot {
@@ -1278,4 +1292,218 @@ fn test_claude_statusline_safe_settings_install_uninstall_in_temp_dir() {
     assert_eq!(snap_round.session_summary().as_deref(), Some("API 2m00s"));
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_same_window_server_quota_rebound_unblocks_via_sibling_or_sustained_readings() {
+    let t_old = DateTime::parse_from_rfc3339("2026-12-22T02:20:50Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let t0 = DateTime::parse_from_rfc3339("2026-12-25T03:42:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let reset_wk = DateTime::parse_from_rfc3339("2026-12-27T04:36:37Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let reset_5h = DateTime::parse_from_rfc3339("2026-12-25T07:35:42Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let reset_5h_expired = t_old + Duration::hours(3);
+
+    let make_b = |id: &str, rem: f64, reset: DateTime<Utc>, obs: Option<DateTime<Utc>>| QuotaBucket {
+        id: id.into(),
+        label: friendly_bucket_label(id),
+        remaining_fraction: Some(rem),
+        remaining_amount: None,
+        reset_time_utc: Some(reset),
+        reset_in_seconds: Some((reset - t0).num_seconds().max(0)),
+        window_seconds: None,
+        disabled: false,
+        observed_at_utc: obs,
+        anchor_day_key: obs.map(|_| "2026-12-22".into()),
+        anchor_day_units: obs.map(|_| 54.22),
+        pct_per_usd: obs.map(|_| 0.10),
+        calib_samples: if obs.is_some() { 191 } else { 0 },
+        calib_ref_fraction: obs.map(|_| rem),
+        calib_ref_day_key: obs.map(|_| "2026-12-22".into()),
+        calib_ref_day_units: obs.map(|_| 54.22),
+        projected_remaining_fraction: None,
+        delta_units_since_anchor: 0.0,
+        rebound_since_utc: None,
+        rebound_count: 0,
+    };
+
+    let make_snap = |ts: DateTime<Utc>, buckets: Vec<QuotaBucket>| StatuslineSnapshot {
+        captured_at_utc: ts,
+        plan_tier: "Google AI Ultra".into(),
+        model_display: "Gemini Neon (XHigh)".into(),
+        agent_state: "working".into(),
+        context_used_pct: Some(20.0),
+        context_window_size: Some(1_048_576),
+        official_cost_usd: None,
+        buckets,
+    };
+
+    let burn_today = QuotaBurnContext {
+        today_key: "2026-12-25".into(),
+        today_start_utc: None,
+        today_burn: QuotaFamilyBurn {
+            gemini: 18.5,
+            third_party: 0.0,
+            argon: 0.0,
+        },
+        since_day_burn: Vec::new(),
+        window_burn_by_bucket: Vec::new(),
+    };
+
+    let existing = make_snap(
+        t0,
+        vec![
+            make_b("gemini-weekly", 0.1739, reset_wk, Some(t_old)),
+            make_b("gemini-5h", 0.9769, reset_5h, Some(t0)),
+        ],
+    );
+
+    // 1) Sibling bucket strictly drops in the same RPC -> immediate rebound acceptance on >= +1% jump.
+    let t1 = t0 + Duration::seconds(20);
+    let inc_fresher = make_snap(
+        t1,
+        vec![
+            make_b("gemini-weekly", 0.99, reset_wk, None),
+            make_b("gemini-5h", 0.9657, reset_5h, None),
+        ],
+    );
+    let m1 = merge_statusline_quota_with_burn(&inc_fresher, Some(&existing), Some(&burn_today));
+    let wk1 = m1.buckets.iter().find(|b| b.id == "gemini-weekly").unwrap();
+    assert!((wk1.remaining_fraction.unwrap() - 0.99).abs() < 1e-6);
+    assert_eq!(wk1.observed_at_utc, Some(t1));
+    assert_eq!(wk1.anchor_day_key.as_deref(), Some("2026-12-25"));
+    assert!(wk1.pct_per_usd.is_none(), "stale pre-bump weekly slope must reset");
+    assert_eq!(wk1.calib_samples, 0);
+    assert!(wk1.rebound_since_utc.is_none());
+    assert_eq!(wk1.rebound_count, 0);
+
+    // 2) Sub-1% upward jitter stays suppressed even when sibling bucket drops.
+    let inc_jitter = make_snap(
+        t1,
+        vec![
+            make_b("gemini-weekly", 0.1790, reset_wk, None),
+            make_b("gemini-5h", 0.9657, reset_5h, None),
+        ],
+    );
+    let m_jitter = merge_statusline_quota_with_burn(&inc_jitter, Some(&existing), Some(&burn_today));
+    let wk_j = m_jitter.buckets.iter().find(|b| b.id == "gemini-weekly").unwrap();
+    assert!((wk_j.remaining_fraction.unwrap() - 0.1739).abs() < 1e-6);
+    assert_eq!(wk_j.observed_at_utc, Some(t_old));
+
+    // 3) Dormant snapshot with lagging expired 5h window can NEVER trigger or confirm rebound, even after > 90s.
+    let dormant_1 = make_snap(
+        t0 + Duration::seconds(10),
+        vec![
+            make_b("gemini-weekly", 0.99, reset_wk, None),
+            make_b("gemini-5h", 0.80, reset_5h_expired, None),
+        ],
+    );
+    let dm1 = merge_statusline_quota_with_burn(&dormant_1, Some(&existing), None);
+    let dormant_2 = make_snap(
+        t0 + Duration::seconds(120),
+        vec![
+            make_b("gemini-weekly", 0.99, reset_wk, None),
+            make_b("gemini-5h", 0.80, reset_5h_expired, None),
+        ],
+    );
+    let dm2 = merge_statusline_quota_with_burn(&dormant_2, Some(&dm1), None);
+    let wk_dm = dm2.buckets.iter().find(|b| b.id == "gemini-weekly").unwrap();
+    assert!((wk_dm.remaining_fraction.unwrap() - 0.1739).abs() < 1e-6);
+    assert!(wk_dm.rebound_since_utc.is_none());
+
+    // 4) Idle session (sibling bucket unchanged): confirms after >= 90s across >= 2 readings & persists round-trip.
+    let idle_1 = make_snap(
+        t0 + Duration::seconds(5),
+        vec![
+            make_b("gemini-weekly", 0.99, reset_wk, None),
+            make_b("gemini-5h", 0.9769, reset_5h, None),
+        ],
+    );
+    let s1 = merge_statusline_quota_with_burn(&idle_1, Some(&existing), Some(&burn_today));
+    let wk_s1 = s1.buckets.iter().find(|b| b.id == "gemini-weekly").unwrap();
+    assert!((wk_s1.remaining_fraction.unwrap() - 0.1739).abs() < 1e-6);
+    assert_eq!(wk_s1.rebound_since_utc, Some(t0 + Duration::seconds(5)));
+    assert_eq!(wk_s1.rebound_count, 1);
+
+    let tmp = std::env::temp_dir().join(format!("gauge_rebound_rt_{}.json", std::process::id()));
+    save_statusline_state(&tmp, &s1).unwrap();
+    let s1_reloaded = load_statusline_state(&tmp).expect("reload rebound streak");
+    let _ = fs::remove_file(&tmp);
+    let wk_rel = s1_reloaded
+        .buckets
+        .iter()
+        .find(|b| b.id == "gemini-weekly")
+        .unwrap();
+    assert_eq!(wk_rel.rebound_since_utc, Some(t0 + Duration::seconds(5)));
+    assert_eq!(wk_rel.rebound_count, 1);
+
+    // Still under 90s -> does not flip early.
+    let idle_early = make_snap(
+        t0 + Duration::seconds(40),
+        vec![
+            make_b("gemini-weekly", 0.99, reset_wk, None),
+            make_b("gemini-5h", 0.9769, reset_5h, None),
+        ],
+    );
+    let s2 = merge_statusline_quota_with_burn(&idle_early, Some(&s1_reloaded), Some(&burn_today));
+    let wk_s2 = s2.buckets.iter().find(|b| b.id == "gemini-weekly").unwrap();
+    assert!((wk_s2.remaining_fraction.unwrap() - 0.1739).abs() < 1e-6);
+    assert_eq!(wk_s2.rebound_count, 2);
+
+    // An active terminal confirming 0.1739 cancels the streak cleanly.
+    let confirm_low = make_snap(
+        t0 + Duration::seconds(60),
+        vec![
+            make_b("gemini-weekly", 0.1739, reset_wk, None),
+            make_b("gemini-5h", 0.9769, reset_5h, None),
+        ],
+    );
+    let s_cancel = merge_statusline_quota_with_burn(&confirm_low, Some(&s2), Some(&burn_today));
+    let wk_c = s_cancel
+        .buckets
+        .iter()
+        .find(|b| b.id == "gemini-weekly")
+        .unwrap();
+    assert!(wk_c.rebound_since_utc.is_none());
+    assert_eq!(wk_c.rebound_count, 0);
+
+    // Uninterrupted >= 90s (and <= 600s) confirms and unlocks.
+    let idle_confirm = make_snap(
+        t0 + Duration::seconds(100),
+        vec![
+            make_b("gemini-weekly", 0.99, reset_wk, None),
+            make_b("gemini-5h", 0.9769, reset_5h, None),
+        ],
+    );
+    let s3 = merge_statusline_quota_with_burn(&idle_confirm, Some(&s2), Some(&burn_today));
+    let wk_s3 = s3.buckets.iter().find(|b| b.id == "gemini-weekly").unwrap();
+    assert!((wk_s3.remaining_fraction.unwrap() - 0.99).abs() < 1e-6);
+    assert_eq!(wk_s3.observed_at_utc, Some(t0 + Duration::seconds(100)));
+    assert!(wk_s3.rebound_since_utc.is_none());
+    assert_eq!(wk_s3.rebound_count, 0);
+
+    // 5) Stale rebound streak (> 10m gap between two isolated samples) restarts at count=1 instead of flipping.
+    let idle_stale_gap = make_snap(
+        t0 + Duration::seconds(700),
+        vec![
+            make_b("gemini-weekly", 0.99, reset_wk, None),
+            make_b("gemini-5h", 0.9769, reset_5h, None),
+        ],
+    );
+    let s_expired =
+        merge_statusline_quota_with_burn(&idle_stale_gap, Some(&s1_reloaded), Some(&burn_today));
+    let wk_exp = s_expired
+        .buckets
+        .iter()
+        .find(|b| b.id == "gemini-weekly")
+        .unwrap();
+    assert!((wk_exp.remaining_fraction.unwrap() - 0.1739).abs() < 1e-6);
+    assert_eq!(wk_exp.rebound_since_utc, Some(t0 + Duration::seconds(700)));
+    assert_eq!(wk_exp.rebound_count, 1);
 }

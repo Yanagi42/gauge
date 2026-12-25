@@ -8,8 +8,10 @@ use super::types::{
     valid_quota_reset_time, QuotaBucket, QuotaBurnContext, QuotaFamily,
     LONG_WINDOW_MIN_CALIB_DELTA_UNITS, LONG_WINDOW_MIN_CALIB_DROP_PCT,
     LONG_WINDOW_MIN_PROJ_SAMPLES, MAX_CALIB_PCT_PER_USD, MAX_LONG_WINDOW_PCT_PER_USD,
-    MIN_CALIB_PCT_PER_USD, PROJECTION_DISPLAY_THRESHOLD_PCT, SHORT_WINDOW_MIN_CALIB_DELTA_UNITS,
-    SHORT_WINDOW_MIN_CALIB_DROP_PCT, STATUSLINE_STALE_SECS, WINDOW_RATE_CAP_HEADROOM,
+    MIN_CALIB_PCT_PER_USD, PROJECTION_DISPLAY_THRESHOLD_PCT, REBOUND_CONFIRM_MIN_SAMPLES,
+    REBOUND_CONFIRM_SECS, REBOUND_MIN_JUMP_FRAC, REBOUND_STREAK_MAX_AGE_SECS,
+    SHORT_WINDOW_MIN_CALIB_DELTA_UNITS, SHORT_WINDOW_MIN_CALIB_DROP_PCT, STATUSLINE_STALE_SECS,
+    WINDOW_RATE_CAP_HEADROOM,
 };
 
 pub(crate) fn refine_pct_per_usd(
@@ -283,6 +285,69 @@ pub fn merge_statusline_quota_with_burn(
         return merged;
     }
 
+    // Snapshot-level freshness proof across all buckets returned in the same official RPC:
+    // - `incoming_has_older_window`: any sibling bucket lags behind an active window in `existing`
+    //   (proves `incoming` is from a stale/dormant terminal and must never confirm an upward rebound).
+    // - `incoming_strictly_fresher`: at least one bucket strictly advanced past `existing`
+    //   (new future reset cycle or strictly lower remaining quota in the same active window).
+    let mut incoming_strictly_fresher = false;
+    let mut incoming_has_older_window = false;
+    if let Some(ex) = compat_existing {
+        for ib in &merged.buckets {
+            if ib.disabled {
+                continue;
+            }
+            let Some(eb) = ex
+                .buckets
+                .iter()
+                .find(|b| !b.disabled && b.id.eq_ignore_ascii_case(&ib.id))
+            else {
+                continue;
+            };
+            let ib_reset = valid_quota_reset_time(ib);
+            let eb_reset = valid_quota_reset_time(eb);
+            let eb_expired = eb_reset.is_some_and(|t| t <= now);
+
+            match (ib_reset, eb_reset) {
+                (Some(ir), Some(er)) => {
+                    let diff_secs = (er - ir).num_seconds();
+                    if !eb_expired && diff_secs > 180 {
+                        incoming_has_older_window = true;
+                    } else if ir > now && -diff_secs > 180 {
+                        incoming_strictly_fresher = true;
+                    } else if !eb_expired && diff_secs.abs() <= 180 {
+                        if let (Some(ib_rem), Some(eb_rem)) =
+                            (ib.remaining_fraction, eb.remaining_fraction)
+                        {
+                            if ib_rem < eb_rem - 0.0005 {
+                                incoming_strictly_fresher = true;
+                            }
+                        }
+                    }
+                }
+                (None, Some(_er)) if !eb_expired => {
+                    if let (Some(ib_rem), Some(eb_rem)) =
+                        (ib.remaining_fraction, eb.remaining_fraction)
+                    {
+                        if eb_rem < ib_rem - 0.0005 {
+                            incoming_has_older_window = true;
+                        }
+                    }
+                }
+                (Some(ir), None) if ir > now => {
+                    if let (Some(ib_rem), Some(eb_rem)) =
+                        (ib.remaining_fraction, eb.remaining_fraction)
+                    {
+                        if ib_rem < eb_rem - 0.0005 {
+                            incoming_strictly_fresher = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     for ib in &mut merged.buckets {
         if ib.disabled {
             continue;
@@ -358,7 +423,69 @@ pub fn merge_statusline_quota_with_burn(
                         (Some(_), None) => (false, false),
                     };
 
+                    // Server-side quota restoration / ceiling-bump escape hatch:
+                    // Within the same reset window, anti-rollback blocks dormant terminals from
+                    // reverting consumed quota, EXCEPT when:
+                    //  1) Another bucket in this exact same RPC strictly advanced past `existing`
+                    //     and no bucket lagged behind (instant confirmation on >= +1% jump), OR
+                    //  2) Unbroken higher readings persist for >= REBOUND_CONFIRM_SECS across
+                    //     >= REBOUND_CONFIRM_MIN_SAMPLES (covering 1+ full `agy` quota poll cycle)
+                    //     without any lagging sibling window.
+                    let is_same_window_rebound = same_window
+                        && !incoming_has_older_window
+                        && ib_rem >= eb_rem + REBOUND_MIN_JUMP_FRAC;
+                    let mut confirmed_rebound = false;
+                    let mut next_rebound_since: Option<DateTime<Utc>> = None;
+                    let mut next_rebound_count: u8 = 0;
+
                     if adopt_eb {
+                        if is_same_window_rebound {
+                            if incoming_strictly_fresher {
+                                confirmed_rebound = true;
+                            } else {
+                                match eb.rebound_since_utc {
+                                    Some(since) if eb.rebound_count > 0 => {
+                                        let elapsed = (now - since).num_seconds();
+                                        if (0..=REBOUND_STREAK_MAX_AGE_SECS).contains(&elapsed) {
+                                            let count = eb
+                                                .rebound_count
+                                                .saturating_add(1)
+                                                .min(REBOUND_CONFIRM_MIN_SAMPLES);
+                                            if elapsed >= REBOUND_CONFIRM_SECS
+                                                && count >= REBOUND_CONFIRM_MIN_SAMPLES
+                                            {
+                                                confirmed_rebound = true;
+                                            } else {
+                                                next_rebound_since = Some(since);
+                                                next_rebound_count = count;
+                                            }
+                                        } else {
+                                            next_rebound_since = Some(now);
+                                            next_rebound_count = 1;
+                                        }
+                                    }
+                                    _ => {
+                                        next_rebound_since = Some(now);
+                                        next_rebound_count = 1;
+                                    }
+                                }
+                            }
+                        } else if incoming_has_older_window {
+                            // Ignore proven-stale dormant snapshots without resetting an ongoing
+                            // live rebound streak.
+                            next_rebound_since = eb.rebound_since_utc;
+                            next_rebound_count = eb.rebound_count;
+                        }
+                    }
+
+                    if adopt_eb && confirmed_rebound {
+                        // Server restored or bumped this pool's quota within the same reset window:
+                        // drop pre-bump slope inertia and let `!handled_with_eb` seed a clean anchor.
+                        ib.pct_per_usd = None;
+                        ib.calib_samples = 0;
+                        ib.rebound_since_utc = None;
+                        ib.rebound_count = 0;
+                    } else if adopt_eb {
                         ib.remaining_fraction = eb.remaining_fraction;
                         ib.remaining_amount = eb.remaining_amount;
                         ib.reset_time_utc = eb.reset_time_utc;
@@ -369,6 +496,8 @@ pub fn merge_statusline_quota_with_burn(
                         ib.calib_ref_fraction = eb.calib_ref_fraction;
                         ib.calib_ref_day_key = eb.calib_ref_day_key.clone();
                         ib.calib_ref_day_units = eb.calib_ref_day_units;
+                        ib.rebound_since_utc = next_rebound_since;
+                        ib.rebound_count = next_rebound_count;
                         handled_with_eb = true;
                     } else if same_window && (ib_rem - eb_rem).abs() <= 0.0005 {
                         // Official value did NOT change: keep the lower fraction (suppress sub-0.05%
@@ -378,6 +507,8 @@ pub fn merge_statusline_quota_with_burn(
                         ib.observed_at_utc = eb.observed_at_utc.or(Some(ex.captured_at_utc));
                         ib.anchor_day_key = eb.anchor_day_key.clone();
                         ib.anchor_day_units = eb.anchor_day_units;
+                        ib.rebound_since_utc = None;
+                        ib.rebound_count = 0;
                         if ib.anchor_day_key.is_none() {
                             if let Some(ctx) = burn_ctx {
                                 if fam != QuotaFamily::Other && !ctx.today_key.is_empty() {
@@ -485,6 +616,8 @@ pub fn merge_statusline_quota_with_burn(
                             ib.calib_ref_day_key = ref_day.map(str::to_string);
                             ib.calib_ref_day_units = ref_units;
                         }
+                        ib.rebound_since_utc = None;
+                        ib.rebound_count = 0;
                         handled_with_eb = true;
                     }
                 }
@@ -492,8 +625,11 @@ pub fn merge_statusline_quota_with_burn(
         }
 
         if !handled_with_eb {
-            // First-seen bucket, window rollover, or expired disk state: seed a fresh anchor
-            // (preserving any carried-over `pct_per_usd`, or cold-starting from current short window).
+            // First-seen bucket, window rollover, confirmed server-side rebound, or expired disk
+            // state: seed a fresh anchor (preserving any carried-over `pct_per_usd`, or
+            // cold-starting from current short window).
+            ib.rebound_since_utc = None;
+            ib.rebound_count = 0;
             if ib.observed_at_utc.is_none() {
                 ib.observed_at_utc = Some(now);
             }

@@ -220,6 +220,8 @@ impl CodexRateLimitsSnapshot {
             calib_ref_day_units: None,
             projected_remaining_fraction: None,
             delta_units_since_anchor: 0.0,
+            rebound_since_utc: None,
+            rebound_count: 0,
         }
     }
 

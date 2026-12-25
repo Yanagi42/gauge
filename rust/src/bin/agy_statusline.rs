@@ -1412,6 +1412,8 @@ fn statusline_state_needs_persist(
             || pb.anchor_day_key != mb.anchor_day_key
             || pb.calib_samples != mb.calib_samples
             || pb.calib_ref_day_key != mb.calib_ref_day_key
+            || pb.rebound_since_utc != mb.rebound_since_utc
+            || pb.rebound_count != mb.rebound_count
             || !opt_f64_approx_eq(pb.remaining_fraction, mb.remaining_fraction, 5e-5)
             || !opt_f64_approx_eq(pb.remaining_amount, mb.remaining_amount, 1e-4)
             || !opt_f64_approx_eq(pb.anchor_day_units, mb.anchor_day_units, 5e-5)
