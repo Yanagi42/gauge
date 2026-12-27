@@ -30,8 +30,9 @@ use crate::sources::{
 pub use crate::sources::antigravity::{
     parse_pbtxt_title, scan_antigravity_statusline_metrics,
     scan_antigravity_statusline_metrics_for_quota,
-    scan_antigravity_statusline_metrics_for_quota_cached, scan_antigravity_today_totals,
-    SessionLiveMetrics, StatuslineLocalMetrics,
+    scan_antigravity_statusline_metrics_for_quota_cached,
+    scan_antigravity_statusline_metrics_for_quota_cached_with_budget,
+    scan_antigravity_today_totals, SessionLiveMetrics, StatuslineLocalMetrics,
 };
 pub use crate::sources::{
     compute_running_hint, SourceDiscoveryFilter, ACTIVE_MTIME_WINDOW_SECS, RUNNING_STEP_STALE_SECS,

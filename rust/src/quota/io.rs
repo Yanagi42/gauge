@@ -198,8 +198,10 @@ fn try_with_state_file_lock_timeout<R>(
 
 #[cfg(windows)]
 pub fn try_with_state_file_lock<R>(path: &Path, f: impl FnOnce() -> R) -> Option<R> {
-    // Bounded to 1.5s so contention under heavy disk/CPU load never outlasts host statusline timeouts.
-    try_with_state_file_lock_timeout(path, 1_500, f)
+    // Bounded to 250ms so multi-window contention under heavy disk/CPU load never triggers
+    // host CLI statusline timeouts; if another writer holds the lock, callers skip persisting
+    // while still rendering the fresh statusline cleanly.
+    try_with_state_file_lock_timeout(path, 250, f)
 }
 
 /// Non-blocking (0 ms) variant for best-effort caches (e.g. `statusline_metrics_cache.json`)

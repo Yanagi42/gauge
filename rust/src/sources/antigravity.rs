@@ -17,7 +17,9 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration as StdDuration, Instant};
 
 use crate::pricing::{CostBreakdown, PricingCatalog};
 use crate::quota::{
@@ -49,8 +51,15 @@ const PARALLEL_STAT_MIN_DIRS: usize = 48;
 /// Only cache settled transcripts untouched for >= 90s (strictly older than `WORKER_LIVE_WINDOW_SECS = 60`)
 /// so live TPS, cache-hit, and active-worker tracking are never served from cache.
 const SETTLED_CACHE_MIN_AGE_SECS: u64 = 90;
-const STATUSLINE_CACHE_SCHEMA_VERSION: u64 = 1;
+/// Cold historical `brain/<cid>` directories (outside the mtime window or old empty dirs) are
+/// skipped via an opaque PII-free hash set for up to 60s before re-probing, avoiding thousands
+/// of redundant NTFS `stat` calls on every statusline tick. Explicit active sessions and newly
+/// created directories always bypass this skip index immediately.
+const STATUSLINE_COLD_INDEX_TTL_SECS: u64 = 60;
+const STATUSLINE_CACHE_SCHEMA_VERSION: u64 = 2;
 const STATUSLINE_CACHE_MAX_BYTES: u64 = 1024 * 1024;
+const PROBE_BUDGET_CHECK_STRIDE: usize = 16;
+const SCAN_LINE_BUDGET_CHECK_STRIDE: u32 = 256;
 
 /// Pops the next queued work item while recovering gracefully if another worker thread panicked
 /// while holding the lock (never cascades a panic on poisoned mutex).
@@ -1825,6 +1834,19 @@ fn for_each_line_zero_copy<R: BufRead, F: FnMut(&[u8], bool, u64)>(
     start_offset: u64,
     mut f: F,
 ) {
+    let _ = for_each_line_zero_copy_until(reader, start_offset, |line, has_nl, off| {
+        f(line, has_nl, off);
+        true
+    });
+}
+
+/// Early-exit variant of [`for_each_line_zero_copy`]: returns `true` if EOF was reached, or
+/// `false` if `f` returned `false` to abort early (e.g. cooperative scan deadline).
+fn for_each_line_zero_copy_until<R: BufRead, F: FnMut(&[u8], bool, u64) -> bool>(
+    reader: &mut R,
+    start_offset: u64,
+    mut f: F,
+) -> bool {
     let mut offset = start_offset;
     let mut spill: Vec<u8> = Vec::new();
     loop {
@@ -1832,10 +1854,11 @@ fn for_each_line_zero_copy<R: BufRead, F: FnMut(&[u8], bool, u64)>(
             Ok(b) if !b.is_empty() => b,
             _ => {
                 if !spill.is_empty() {
-                    f(&spill, false, offset);
+                    let cont = f(&spill, false, offset);
                     spill.clear();
+                    return cont;
                 }
-                break;
+                return true;
             }
         };
         if spill.is_empty() {
@@ -1843,7 +1866,10 @@ fn for_each_line_zero_copy<R: BufRead, F: FnMut(&[u8], bool, u64)>(
             while let Some(rel_nl) = memchr::memchr(b'\n', &avail[pos..]) {
                 let end = pos + rel_nl + 1;
                 offset += (end - pos) as u64;
-                f(&avail[pos..end], true, offset);
+                if !f(&avail[pos..end], true, offset) {
+                    reader.consume(end);
+                    return false;
+                }
                 pos = end;
             }
             let consumed = avail.len();
@@ -1857,8 +1883,11 @@ fn for_each_line_zero_copy<R: BufRead, F: FnMut(&[u8], bool, u64)>(
             spill.extend_from_slice(&avail[..take]);
             offset += take as u64;
             reader.consume(take);
-            f(&spill, true, offset);
+            let cont = f(&spill, true, offset);
             spill.clear();
+            if !cont {
+                return false;
+            }
         } else {
             let consumed = avail.len();
             spill.extend_from_slice(avail);
@@ -3622,6 +3651,9 @@ pub struct StatuslineLocalMetrics {
     pub today: TokenCounts,
     pub session: SessionLiveMetrics,
     pub burn_ctx: QuotaBurnContext,
+    /// `true` when the optional cooperative scan budget expired before completing every file;
+    /// callers must NOT feed truncated `burn_ctx` into quota anchor/calibration persistence.
+    pub truncated: bool,
 }
 
 struct TodayTurnLite {
@@ -3757,6 +3789,7 @@ pub fn scan_antigravity_today_totals(
         None,
         None,
         None,
+        None,
     )
     .today
 }
@@ -3780,6 +3813,7 @@ pub fn scan_antigravity_statusline_metrics(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -3793,13 +3827,14 @@ pub fn scan_antigravity_statusline_metrics_for_quota(
     existing_snap: Option<&StatuslineSnapshot>,
     incoming_snap: Option<&StatuslineSnapshot>,
 ) -> StatuslineLocalMetrics {
-    scan_antigravity_statusline_metrics_for_quota_cached(
+    scan_antigravity_statusline_metrics_for_quota_cached_with_budget(
         sources,
         pricing,
         active_cid,
         include_today,
         existing_snap,
         incoming_snap,
+        None,
         None,
     )
 }
@@ -3817,6 +3852,32 @@ pub fn scan_antigravity_statusline_metrics_for_quota_cached(
     incoming_snap: Option<&StatuslineSnapshot>,
     cache_path: Option<&Path>,
 ) -> StatuslineLocalMetrics {
+    scan_antigravity_statusline_metrics_for_quota_cached_with_budget(
+        sources,
+        pricing,
+        active_cid,
+        include_today,
+        existing_snap,
+        incoming_snap,
+        cache_path,
+        None,
+    )
+}
+
+/// Time-bounded variant of [`scan_antigravity_statusline_metrics_for_quota_cached`]: prioritizes
+/// the explicit active session first and cooperatively degrades when `budget` expires under heavy
+/// disk/CPU contention so host CLI statusline commands never time out.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_antigravity_statusline_metrics_for_quota_cached_with_budget(
+    sources: &[(SourceKind, PathBuf)],
+    pricing: &PricingCatalog,
+    active_cid: Option<&str>,
+    include_today: bool,
+    existing_snap: Option<&StatuslineSnapshot>,
+    incoming_snap: Option<&StatuslineSnapshot>,
+    cache_path: Option<&Path>,
+    budget: Option<StdDuration>,
+) -> StatuslineLocalMetrics {
     let today_local = Local::now().date_naive();
     scan_antigravity_date_metrics(
         sources,
@@ -3827,6 +3888,7 @@ pub fn scan_antigravity_statusline_metrics_for_quota_cached(
         existing_snap,
         incoming_snap,
         cache_path,
+        budget,
     )
 }
 
@@ -3859,6 +3921,17 @@ fn statusline_cache_entry_key(
 ) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     fnv1a_update(&mut h, &[kind as u8, u8::from(is_fallback)]);
+    fnv1a_update(&mut h, canon_root.to_string_lossy().to_ascii_lowercase().as_bytes());
+    fnv1a_update(&mut h, b"\0");
+    fnv1a_update(&mut h, cid.as_bytes());
+    format!("{h:016x}")
+}
+
+/// Opaque 64-bit key (zero paths, zero UUIDs, zero PII) identifying one `brain/<cid>` directory
+/// in the bounded cold-directory skip index.
+fn statusline_cold_dir_key(kind: SourceKind, canon_root: &Path, cid: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_update(&mut h, &[kind as u8, 0xFF]);
     fnv1a_update(&mut h, canon_root.to_string_lossy().to_ascii_lowercase().as_bytes());
     fnv1a_update(&mut h, b"\0");
     fnv1a_update(&mut h, cid.as_bytes());
@@ -3900,41 +3973,61 @@ fn statusline_cache_query_fp(
     h
 }
 
+#[derive(Default)]
+struct LoadedMetricsCache {
+    entries: HashMap<String, CachedDayFileEntry>,
+    cold_dirs: HashSet<String>,
+    cold_ts_secs: Option<u64>,
+    valid: bool,
+}
+
 fn load_statusline_metrics_cache(
     path: &Path,
     expected_today_key: &str,
     expected_query_fp: u64,
     expected_since_len: usize,
     expected_win_len: usize,
-) -> (HashMap<String, CachedDayFileEntry>, bool) {
+) -> LoadedMetricsCache {
     let Ok(meta) = fs::symlink_metadata(path) else {
-        return (HashMap::new(), false);
+        return LoadedMetricsCache::default();
     };
     if meta.file_type().is_symlink()
         || !meta.is_file()
         || meta.len() == 0
         || meta.len() > STATUSLINE_CACHE_MAX_BYTES
     {
-        return (HashMap::new(), false);
+        return LoadedMetricsCache::default();
     }
     let Ok(bytes) = fs::read(path) else {
-        return (HashMap::new(), false);
+        return LoadedMetricsCache::default();
     };
     let Ok(root) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return (HashMap::new(), false);
+        return LoadedMetricsCache::default();
     };
     let Some(obj) = root.as_object() else {
-        return (HashMap::new(), false);
+        return LoadedMetricsCache::default();
     };
     if obj.get("v").and_then(serde_json::Value::as_u64) != Some(STATUSLINE_CACHE_SCHEMA_VERSION)
         || obj.get("d").and_then(serde_json::Value::as_str) != Some(expected_today_key)
         || obj.get("fp").and_then(serde_json::Value::as_u64) != Some(expected_query_fp)
     {
-        return (HashMap::new(), false);
+        return LoadedMetricsCache::default();
     }
     let Some(entries_obj) = obj.get("e").and_then(serde_json::Value::as_object) else {
-        return (HashMap::new(), false);
+        return LoadedMetricsCache::default();
     };
+    let cold_ts_secs = obj.get("ct").and_then(serde_json::Value::as_u64);
+    let mut cold_dirs = HashSet::new();
+    if let Some(arr) = obj.get("c").and_then(serde_json::Value::as_array) {
+        cold_dirs.reserve(arr.len());
+        for item in arr {
+            if let Some(k) = item.as_str() {
+                if k.len() == 16 && k.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    cold_dirs.insert(k.to_string());
+                }
+            }
+        }
+    }
     let mut out = HashMap::with_capacity(entries_obj.len());
     for (k, v) in entries_obj {
         let Some(arr) = v.as_array() else {
@@ -4077,13 +4170,20 @@ fn load_statusline_metrics_cache(
             },
         );
     }
-    (out, true)
+    LoadedMetricsCache {
+        entries: out,
+        cold_dirs,
+        cold_ts_secs,
+        valid: true,
+    }
 }
 
 fn save_statusline_metrics_cache(
     path: &Path,
     today_key: &str,
     query_fp: u64,
+    cold_ts_secs: u64,
+    cold_dirs: &HashSet<String>,
     entries: &HashMap<String, CachedDayFileEntry>,
 ) {
     use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
@@ -4160,17 +4260,32 @@ fn save_statusline_metrics_cache(
         }
     }
 
+    struct ColdSeqSer<'a>(&'a HashSet<String>);
+    impl<'a> Serialize for ColdSeqSer<'a> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+            for k in self.0 {
+                seq.serialize_element(k)?;
+            }
+            seq.end()
+        }
+    }
+
     struct RootSer<'a> {
         today_key: &'a str,
         query_fp: u64,
+        cold_ts_secs: u64,
+        cold_dirs: &'a HashSet<String>,
         entries: &'a HashMap<String, CachedDayFileEntry>,
     }
     impl<'a> Serialize for RootSer<'a> {
         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut map = serializer.serialize_map(Some(4))?;
+            let mut map = serializer.serialize_map(Some(6))?;
             map.serialize_entry("v", &STATUSLINE_CACHE_SCHEMA_VERSION)?;
             map.serialize_entry("d", &self.today_key)?;
             map.serialize_entry("fp", &self.query_fp)?;
+            map.serialize_entry("ct", &self.cold_ts_secs)?;
+            map.serialize_entry("c", &ColdSeqSer(self.cold_dirs))?;
             map.serialize_entry("e", &EntriesMapSer(self.entries))?;
             map.end()
         }
@@ -4179,6 +4294,8 @@ fn save_statusline_metrics_cache(
     let root = RootSer {
         today_key,
         query_fp,
+        cold_ts_secs,
+        cold_dirs,
         entries,
     };
     let _ = try_with_state_file_lock_nonblocking(path, || {
@@ -4199,7 +4316,10 @@ pub(crate) fn scan_antigravity_date_metrics(
     existing_snap: Option<&StatuslineSnapshot>,
     incoming_snap: Option<&StatuslineSnapshot>,
     cache_path: Option<&Path>,
+    budget: Option<StdDuration>,
 ) -> StatuslineLocalMetrics {
+    let deadline = budget.map(|b| Instant::now() + b);
+    let budget_exceeded = AtomicBool::new(false);
     let today_key = target_local_date.format("%Y-%m-%d").to_string();
     let start_utc = local_midnight_utc(target_local_date, false);
     let end_utc = saturating_day_end_utc(target_local_date, start_utc, local_midnight_utc);
@@ -4227,7 +4347,7 @@ pub(crate) fn scan_antigravity_date_metrics(
 
     let query_fp =
         cache_path.map(|_| statusline_cache_query_fp(pricing, &extra, start_utc, end_utc));
-    let (loaded_cache, had_valid_cache) = match (cache_path, query_fp) {
+    let loaded = match (cache_path, query_fp) {
         (Some(cp), Some(fp)) if need_today_or_burn => load_statusline_metrics_cache(
             cp,
             &today_key,
@@ -4235,9 +4355,15 @@ pub(crate) fn scan_antigravity_date_metrics(
             extra.since_days.len(),
             extra.short_windows.len(),
         ),
-        _ => (HashMap::new(), false),
+        _ => LoadedMetricsCache::default(),
     };
-    let loaded_cache_ref = &loaded_cache;
+    let loaded_cache_ref = &loaded.entries;
+    let loaded_cold_ref = &loaded.cold_dirs;
+    let had_valid_cache = loaded.valid;
+    let cold_index_fresh = loaded.valid
+        && loaded.cold_ts_secs.is_some_and(|ct| {
+            now_secs >= ct && now_secs.saturating_sub(ct) < STATUSLINE_COLD_INDEX_TTL_SECS
+        });
 
     // Collect candidate `brain/<cid>` dirs across all Antigravity roots, then run mtime-pruned
     // stats + single-open `GetFinalPathNameByHandleW` verification in parallel!
@@ -4288,6 +4414,7 @@ pub(crate) fn scan_antigravity_date_metrics(
         cid: String,
         kind: SourceKind,
         cache_key: Option<String>,
+        keep_cold_key: Option<String>,
         in_mtime_window: bool,
         len: u64,
         mtime_key: (u64, u32),
@@ -4308,10 +4435,20 @@ pub(crate) fn scan_antigravity_date_metrics(
     enum ProbedCandidate {
         Scan(TodayFileTask),
         Cached(Box<CachedHit>),
+        Cold(String),
     }
 
     let use_cache = cache_path.is_some() && need_today_or_burn;
     let probe_candidate = |c: TodayCandidate| -> Option<ProbedCandidate> {
+        let cold_key =
+            use_cache.then(|| statusline_cold_dir_key(c.kind, &c.canon_root, &c.cid));
+        if !c.is_explicit_active && cold_index_fresh {
+            if let Some(ref ck) = cold_key {
+                if loaded_cold_ref.contains(ck) {
+                    return Some(ProbedCandidate::Cold(ck.clone()));
+                }
+            }
+        }
         let sg_dir = c.conv_dir.join(".system_generated");
         let logs_dir = sg_dir.join("logs");
         let primary = logs_dir.join("transcript.jsonl");
@@ -4319,9 +4456,31 @@ pub(crate) fn scan_antigravity_date_metrics(
             (primary, s, false)
         } else if stat_dir_fast(&logs_dir).is_some() {
             let fallback = logs_dir.join("transcript_full.jsonl");
-            let s = stat_regular_file_fast(&fallback)?;
-            (fallback, s, true)
+            match stat_regular_file_fast(&fallback) {
+                Some(s) => (fallback, s, true),
+                None => {
+                    if !c.is_explicit_active {
+                        if let Some(ck) = cold_key {
+                            if stat_dir_fast(&c.conv_dir)
+                                .is_some_and(|ds| is_old_enough_for_empty_cache(ds, now_utc))
+                            {
+                                return Some(ProbedCandidate::Cold(ck));
+                            }
+                        }
+                    }
+                    return None;
+                }
+            }
         } else {
+            if !c.is_explicit_active {
+                if let Some(ck) = cold_key {
+                    if stat_dir_fast(&c.conv_dir)
+                        .is_some_and(|ds| is_old_enough_for_empty_cache(ds, now_utc))
+                    {
+                        return Some(ProbedCandidate::Cold(ck));
+                    }
+                }
+            }
             return None;
         };
         let in_mtime_window = match mtime_cutoff {
@@ -4329,8 +4488,13 @@ pub(crate) fn scan_antigravity_date_metrics(
             None => true,
         };
         if !c.is_explicit_active && !in_mtime_window {
-            return None;
+            return cold_key.map(ProbedCandidate::Cold);
         }
+        let keep_cold_key = if c.is_explicit_active && !in_mtime_window {
+            cold_key.filter(|ck| loaded_cold_ref.contains(ck))
+        } else {
+            None
+        };
         let cache_key = use_cache
             .then(|| statusline_cache_entry_key(c.kind, &c.canon_root, &c.cid, is_fallback));
         if !c.is_explicit_active
@@ -4364,6 +4528,7 @@ pub(crate) fn scan_antigravity_date_metrics(
             cid: c.cid,
             kind: c.kind,
             cache_key,
+            keep_cold_key,
             in_mtime_window,
             len: sig.len,
             mtime_key: (sig.mtime_secs, sig.mtime_nanos),
@@ -4373,62 +4538,184 @@ pub(crate) fn scan_antigravity_date_metrics(
         }))
     };
 
-    let probed: Vec<ProbedCandidate> = if candidates.len() >= PARALLEL_STAT_MIN_DIRS {
-        let n_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .clamp(2, TODAY_PARALLEL_MAX_THREADS)
-            .min(candidates.len());
-        let chunk_sz = (candidates.len() + n_threads - 1) / n_threads;
-        let mut iter = candidates.into_iter();
-        let mut chunks: Vec<Vec<TodayCandidate>> = Vec::with_capacity(n_threads);
-        loop {
-            let chunk: Vec<TodayCandidate> = iter.by_ref().take(chunk_sz).collect();
-            if chunk.is_empty() {
-                break;
-            }
-            chunks.push(chunk);
-        }
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = chunks
-                .into_iter()
-                .map(|chunk| {
-                    scope.spawn(move || {
-                        let mut local = Vec::new();
-                        for c in chunk {
-                            if let Some(item) = probe_candidate(c) {
-                                local.push(item);
-                            }
-                        }
-                        local
-                    })
-                })
-                .collect();
-            let mut out = Vec::new();
-            for h in handles {
-                if let Ok(local) = h.join() {
-                    out.extend(local);
-                }
-            }
-            out
-        })
-    } else {
-        candidates.into_iter().filter_map(probe_candidate).collect()
-    };
-
-    let mut tasks: Vec<TodayFileTask> = Vec::new();
-    let mut cached_hits: Vec<CachedHit> = Vec::new();
-    for item in probed {
-        match item {
-            ProbedCandidate::Scan(t) => tasks.push(t),
-            ProbedCandidate::Cached(c) => cached_hits.push(*c),
+    // Prioritize explicit active conversation(s) FIRST so live TPS / cache-hit survive even if
+    // the bulk directory probe trips the cooperative deadline under heavy disk/CPU contention.
+    let mut explicit_candidates: Vec<TodayCandidate> = Vec::new();
+    let mut bulk_candidates: Vec<TodayCandidate> = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        if c.is_explicit_active {
+            explicit_candidates.push(c);
+        } else {
+            bulk_candidates.push(c);
         }
     }
 
-    let explicit_mtime_secs: Option<u64> = tasks
+    let mut probed: Vec<ProbedCandidate> = Vec::with_capacity(explicit_candidates.len() + 64);
+    let mut pre_scanned_explicit: Vec<FileWindowOut> = Vec::new();
+    let tok_finder_main = memmem::Finder::new(b"_tokens");
+    let builtin_pricing = PricingCatalog::new(None);
+    let budget_exceeded_ref = &budget_exceeded;
+
+    for c in explicit_candidates {
+        if let Some(item) = probe_candidate(c) {
+            match item {
+                ProbedCandidate::Scan(t) => {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        budget_exceeded.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    let keep_ck = t.keep_cold_key.clone();
+                    if let Some((
+                        total_turns,
+                        last_ts,
+                        counts,
+                        today_burn,
+                        since_day_burn,
+                        window_burn,
+                        live,
+                    )) = scan_single_transcript_for_window(
+                        t.fh,
+                        &tok_finder_main,
+                        start_utc,
+                        end_utc,
+                        earliest_scan_utc,
+                        target_local_date,
+                        pricing,
+                        &builtin_pricing,
+                        &extra,
+                        t.capture_live,
+                        deadline,
+                        budget_exceeded_ref,
+                    ) {
+                        if let Some(ck) = keep_ck {
+                            probed.push(ProbedCandidate::Cold(ck));
+                        }
+                        pre_scanned_explicit.push(FileWindowOut {
+                            cid: t.cid,
+                            kind: t.kind,
+                            cache_key: t.cache_key,
+                            in_mtime_window: t.in_mtime_window,
+                            len: t.len,
+                            mtime_key: t.mtime_key,
+                            is_explicit_active: t.is_explicit_active,
+                            capture_live: t.capture_live,
+                            total_turns,
+                            last_ts,
+                            counts,
+                            today_burn,
+                            since_day_burn,
+                            window_burn,
+                            live,
+                        });
+                    }
+                }
+                other => probed.push(other),
+            }
+        }
+    }
+
+    let check_probe_budget = |idx: usize| -> bool {
+        if deadline.is_none() {
+            return false;
+        }
+        if budget_exceeded_ref.load(Ordering::Relaxed) {
+            return true;
+        }
+        if (idx & (PROBE_BUDGET_CHECK_STRIDE - 1)) == 0
+            && deadline.is_some_and(|d| Instant::now() >= d)
+        {
+            budget_exceeded_ref.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
+    };
+
+    // Only spin up the parallel probe pool when enough uncached directories actually need syscalls.
+    let syscalls_needed = if cold_index_fresh {
+        bulk_candidates.len().saturating_sub(loaded_cold_ref.len())
+    } else {
+        bulk_candidates.len()
+    };
+    if !check_probe_budget(0) {
+        if syscalls_needed >= PARALLEL_STAT_MIN_DIRS && bulk_candidates.len() >= PARALLEL_STAT_MIN_DIRS {
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .clamp(2, TODAY_PARALLEL_MAX_THREADS)
+                .min(bulk_candidates.len());
+            let chunk_sz = (bulk_candidates.len() + n_threads - 1) / n_threads;
+            let mut iter = bulk_candidates.into_iter();
+            let mut chunks: Vec<Vec<TodayCandidate>> = Vec::with_capacity(n_threads);
+            loop {
+                let chunk: Vec<TodayCandidate> = iter.by_ref().take(chunk_sz).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                chunks.push(chunk);
+            }
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunks
+                    .into_iter()
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            let mut local = Vec::new();
+                            for (idx, c) in chunk.into_iter().enumerate() {
+                                if check_probe_budget(idx) {
+                                    break;
+                                }
+                                if let Some(item) = probe_candidate(c) {
+                                    local.push(item);
+                                }
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    if let Ok(local) = h.join() {
+                        probed.extend(local);
+                    }
+                }
+            });
+        } else {
+            for (idx, c) in bulk_candidates.into_iter().enumerate() {
+                if check_probe_budget(idx) {
+                    break;
+                }
+                if let Some(item) = probe_candidate(c) {
+                    probed.push(item);
+                }
+            }
+        }
+    }
+
+    let mut tasks: Vec<TodayFileTask> = Vec::new();
+    let mut cached_hits: Vec<CachedHit> = Vec::new();
+    let mut next_cold: HashSet<String> = HashSet::with_capacity(loaded_cold_ref.len());
+    for item in probed {
+        match item {
+            ProbedCandidate::Scan(t) => {
+                if let Some(ref ck) = t.keep_cold_key {
+                    next_cold.insert(ck.clone());
+                }
+                tasks.push(t);
+            }
+            ProbedCandidate::Cached(c) => cached_hits.push(*c),
+            ProbedCandidate::Cold(ck) => {
+                next_cold.insert(ck);
+            }
+        }
+    }
+
+    let explicit_mtime_secs: Option<u64> = pre_scanned_explicit
         .iter()
-        .filter(|t| t.is_explicit_active)
-        .map(|t| t.mtime_key.0)
+        .map(|r| r.mtime_key.0)
+        .chain(
+            tasks
+                .iter()
+                .filter(|t| t.is_explicit_active)
+                .map(|t| t.mtime_key.0),
+        )
         .max();
     let has_explicit = explicit_mtime_secs.is_some();
 
@@ -4462,6 +4749,7 @@ pub(crate) fn scan_antigravity_date_metrics(
                     cid: hit.cid,
                     kind: hit.kind,
                     cache_key: Some(hit.cache_key),
+                    keep_cold_key: None,
                     in_mtime_window: true,
                     len: sig.len,
                     mtime_key: (sig.mtime_secs, sig.mtime_nanos),
@@ -4500,6 +4788,9 @@ pub(crate) fn scan_antigravity_date_metrics(
     let mut freshest_worker_idx: Option<usize> = None;
     for (i, t) in tasks.iter().enumerate() {
         if t.is_explicit_active
+            || pre_scanned_explicit
+                .iter()
+                .any(|e| e.cid.eq_ignore_ascii_case(&t.cid))
             || implicit_primary_cid.is_some_and(|p| t.cid.eq_ignore_ascii_case(p))
             || t.kind != SourceKind::Cli
         {
@@ -4536,7 +4827,6 @@ pub(crate) fn scan_antigravity_date_metrics(
     }
 
     let total_bytes: u64 = tasks.iter().fold(0u64, |acc, t| acc.saturating_add(t.len));
-    let builtin_pricing = PricingCatalog::new(None);
 
     struct FileWindowOut {
         cid: String,
@@ -4570,6 +4860,8 @@ pub(crate) fn scan_antigravity_date_metrics(
     let mut best_live: Option<(bool, bool, (u64, u32), usize, SessionLiveMetrics)> = None;
     let mut next_cache: HashMap<String, CachedDayFileEntry> =
         HashMap::with_capacity(cached_hits.len() + tasks.len());
+    let mut merged_cache_keys: HashSet<String> =
+        HashSet::with_capacity(cached_hits.len() + tasks.len());
     let mut cache_dirty = dropped_invalid_cached;
 
     for hit in cached_hits {
@@ -4596,11 +4888,17 @@ pub(crate) fn scan_antigravity_date_metrics(
                 );
             }
         }
+        merged_cache_keys.insert(hit.cache_key.clone());
         next_cache.insert(hit.cache_key, hit.entry);
     }
     let kept_from_loaded = next_cache.len();
 
     let mut merge_result = |r: FileWindowOut| {
+        if r.in_mtime_window {
+            if let Some(ref key) = r.cache_key {
+                merged_cache_keys.insert(key.clone());
+            }
+        }
         if use_cache
             && r.in_mtime_window
             && r.mtime_key.0.saturating_add(SETTLED_CACHE_MIN_AGE_SECS) < now_secs
@@ -4681,93 +4979,43 @@ pub(crate) fn scan_antigravity_date_metrics(
         let _ = r.capture_live;
     };
 
-    if tasks.len() >= PARALLEL_MIN_FILES && total_bytes >= TODAY_PARALLEL_MIN_BYTES {
-        // Sort ascending so `.pop()` dispatches largest files first (LPT load balance).
-        tasks.sort_unstable_by_key(|t| t.len);
-        let n_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .clamp(2, TODAY_PARALLEL_MAX_THREADS)
-            .min(tasks.len());
-        let queue = Mutex::new(tasks);
-        let queue_ref = &queue;
-        let extra_ref = &extra;
-        let mut all_res: Vec<FileWindowOut> = Vec::new();
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(n_threads);
-            for _ in 0..n_threads {
-                let worker_pricing = pricing.clone();
-                let worker_builtin = builtin_pricing.clone();
-                handles.push(scope.spawn(move || {
-                    let tok_finder = memmem::Finder::new(b"_tokens");
-                    let mut local = Vec::new();
-                    while let Some(t) = pop_task_locked(queue_ref) {
-                        let (
-                            total_turns,
-                            last_ts,
-                            counts,
-                            today_burn,
-                            since_day_burn,
-                            window_burn,
-                            live,
-                        ) = scan_single_transcript_for_window(
-                            t.fh,
-                            &tok_finder,
-                            start_utc,
-                            end_utc,
-                            earliest_scan_utc,
-                            target_local_date,
-                            &worker_pricing,
-                            &worker_builtin,
-                            extra_ref,
-                            t.capture_live,
-                        );
-                        local.push(FileWindowOut {
-                            cid: t.cid,
-                            kind: t.kind,
-                            cache_key: t.cache_key,
-                            in_mtime_window: t.in_mtime_window,
-                            len: t.len,
-                            mtime_key: t.mtime_key,
-                            is_explicit_active: t.is_explicit_active,
-                            capture_live: t.capture_live,
-                            total_turns,
-                            last_ts,
-                            counts,
-                            today_burn,
-                            since_day_burn,
-                            window_burn,
-                            live,
-                        });
-                    }
-                    local
-                }));
-            }
-            for h in handles {
-                if let Ok(local) = h.join() {
-                    all_res.extend(local);
-                }
-            }
-        });
-        for r in all_res {
-            merge_result(r);
+    for r in pre_scanned_explicit {
+        merge_result(r);
+    }
+
+    // Scan remaining `capture_live` tasks first so live TPS and cache-hit are produced before
+    // background sessions can consume the scan budget.
+    let mut live_tasks: Vec<TodayFileTask> = Vec::new();
+    let mut other_tasks: Vec<TodayFileTask> = Vec::with_capacity(tasks.len());
+    for t in tasks {
+        if t.capture_live {
+            live_tasks.push(t);
+        } else {
+            other_tasks.push(t);
         }
-    } else {
-        let tok_finder = memmem::Finder::new(b"_tokens");
-        for t in tasks {
-            let (total_turns, last_ts, counts, today_burn, since_day_burn, window_burn, live) =
-                scan_single_transcript_for_window(
-                    t.fh,
-                    &tok_finder,
-                    start_utc,
-                    end_utc,
-                    earliest_scan_utc,
-                    target_local_date,
-                    pricing,
-                    &builtin_pricing,
-                    &extra,
-                    t.capture_live,
-                );
+    }
+
+    for t in live_tasks {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            budget_exceeded.store(true, Ordering::Relaxed);
+            break;
+        }
+        if let Some((total_turns, last_ts, counts, today_burn, since_day_burn, window_burn, live)) =
+            scan_single_transcript_for_window(
+                t.fh,
+                &tok_finder_main,
+                start_utc,
+                end_utc,
+                earliest_scan_utc,
+                target_local_date,
+                pricing,
+                &builtin_pricing,
+                &extra,
+                t.capture_live,
+                deadline,
+                budget_exceeded_ref,
+            )
+        {
             merge_result(FileWindowOut {
                 cid: t.cid,
                 kind: t.kind,
@@ -4788,14 +5036,179 @@ pub(crate) fn scan_antigravity_date_metrics(
         }
     }
 
-    if let (Some(cp), Some(fp)) = (cache_path, query_fp) {
-        if use_cache {
-            let evicted_stale = kept_from_loaded < loaded_cache_ref.len()
-                && !next_cache.keys().all(|k| loaded_cache_ref.contains_key(k))
-                || (had_valid_cache && next_cache.len() < loaded_cache_ref.len());
-            let need_initial_write = !had_valid_cache && !next_cache.is_empty();
-            if cache_dirty || evicted_stale || need_initial_write {
-                save_statusline_metrics_cache(cp, &today_key, fp, &next_cache);
+    let other_bytes: u64 = other_tasks
+        .iter()
+        .fold(0u64, |acc, t| acc.saturating_add(t.len));
+    let _ = total_bytes;
+    if !budget_exceeded.load(Ordering::Relaxed)
+        && !deadline.is_some_and(|d| Instant::now() >= d)
+    {
+        if other_tasks.len() >= PARALLEL_MIN_FILES && other_bytes >= TODAY_PARALLEL_MIN_BYTES {
+            // Sort ascending so `.pop()` dispatches largest files first (LPT load balance).
+            other_tasks.sort_unstable_by_key(|t| t.len);
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .clamp(2, TODAY_PARALLEL_MAX_THREADS)
+                .min(other_tasks.len());
+            let queue = Mutex::new(other_tasks);
+            let queue_ref = &queue;
+            let extra_ref = &extra;
+            let mut all_res: Vec<FileWindowOut> = Vec::new();
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(n_threads);
+                for _ in 0..n_threads {
+                    let worker_pricing = pricing.clone();
+                    let worker_builtin = builtin_pricing.clone();
+                    handles.push(scope.spawn(move || {
+                        let tok_finder = memmem::Finder::new(b"_tokens");
+                        let mut local = Vec::new();
+                        while let Some(t) = pop_task_locked(queue_ref) {
+                            if budget_exceeded_ref.load(Ordering::Relaxed)
+                                || deadline.is_some_and(|d| Instant::now() >= d)
+                            {
+                                budget_exceeded_ref.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            if let Some((
+                                total_turns,
+                                last_ts,
+                                counts,
+                                today_burn,
+                                since_day_burn,
+                                window_burn,
+                                live,
+                            )) = scan_single_transcript_for_window(
+                                t.fh,
+                                &tok_finder,
+                                start_utc,
+                                end_utc,
+                                earliest_scan_utc,
+                                target_local_date,
+                                &worker_pricing,
+                                &worker_builtin,
+                                extra_ref,
+                                t.capture_live,
+                                deadline,
+                                budget_exceeded_ref,
+                            ) {
+                                local.push(FileWindowOut {
+                                    cid: t.cid,
+                                    kind: t.kind,
+                                    cache_key: t.cache_key,
+                                    in_mtime_window: t.in_mtime_window,
+                                    len: t.len,
+                                    mtime_key: t.mtime_key,
+                                    is_explicit_active: t.is_explicit_active,
+                                    capture_live: t.capture_live,
+                                    total_turns,
+                                    last_ts,
+                                    counts,
+                                    today_burn,
+                                    since_day_burn,
+                                    window_burn,
+                                    live,
+                                });
+                            }
+                        }
+                        local
+                    }));
+                }
+                for h in handles {
+                    if let Ok(local) = h.join() {
+                        all_res.extend(local);
+                    }
+                }
+            });
+            for r in all_res {
+                merge_result(r);
+            }
+        } else {
+            for t in other_tasks {
+                if budget_exceeded.load(Ordering::Relaxed)
+                    || deadline.is_some_and(|d| Instant::now() >= d)
+                {
+                    budget_exceeded.store(true, Ordering::Relaxed);
+                    break;
+                }
+                if let Some((
+                    total_turns,
+                    last_ts,
+                    counts,
+                    today_burn,
+                    since_day_burn,
+                    window_burn,
+                    live,
+                )) = scan_single_transcript_for_window(
+                    t.fh,
+                    &tok_finder_main,
+                    start_utc,
+                    end_utc,
+                    earliest_scan_utc,
+                    target_local_date,
+                    pricing,
+                    &builtin_pricing,
+                    &extra,
+                    t.capture_live,
+                    deadline,
+                    budget_exceeded_ref,
+                ) {
+                    merge_result(FileWindowOut {
+                        cid: t.cid,
+                        kind: t.kind,
+                        cache_key: t.cache_key,
+                        in_mtime_window: t.in_mtime_window,
+                        len: t.len,
+                        mtime_key: t.mtime_key,
+                        is_explicit_active: t.is_explicit_active,
+                        capture_live: t.capture_live,
+                        total_turns,
+                        last_ts,
+                        counts,
+                        today_burn,
+                        since_day_burn,
+                        window_burn,
+                        live,
+                    });
+                }
+            }
+        }
+    } else if !other_tasks.is_empty() {
+        budget_exceeded.store(true, Ordering::Relaxed);
+    }
+
+    let truncated = budget_exceeded.load(Ordering::Relaxed);
+
+    if !truncated {
+        if let (Some(cp), Some(fp)) = (cache_path, query_fp) {
+            if use_cache {
+                let evicted_stale = kept_from_loaded < loaded_cache_ref.len()
+                    && !next_cache.keys().all(|k| loaded_cache_ref.contains_key(k))
+                    || (had_valid_cache && next_cache.len() < loaded_cache_ref.len());
+                let cold_changed = next_cold != *loaded_cold_ref;
+                let cold_ttl_refresh = !cold_index_fresh && !next_cold.is_empty();
+                let next_cold_ts = if cold_index_fresh {
+                    loaded.cold_ts_secs.unwrap_or(now_secs)
+                } else {
+                    now_secs
+                };
+                let need_initial_write =
+                    !had_valid_cache && (!next_cache.is_empty() || !next_cold.is_empty());
+                if cache_dirty
+                    || evicted_stale
+                    || cold_changed
+                    || cold_ttl_refresh
+                    || need_initial_write
+                {
+                    save_statusline_metrics_cache(
+                        cp,
+                        &today_key,
+                        fp,
+                        next_cold_ts,
+                        &next_cold,
+                        &next_cache,
+                    );
+                }
             }
         }
     }
@@ -4812,6 +5225,15 @@ pub(crate) fn scan_antigravity_date_metrics(
         }
         for (dst, src) in window_totals.iter_mut().zip(m.window_burn.into_iter()) {
             *dst += src;
+        }
+    }
+    // When degraded by scan budget, top up display `today` totals with any unvisited settled entries
+    // from today's valid cache so the statusline cost indicator stays steady instead of flickering.
+    if truncated && had_valid_cache && need_today_or_burn {
+        for (k, entry) in loaded_cache_ref {
+            if !merged_cache_keys.contains(k) {
+                total.merge(&entry.counts);
+            }
         }
     }
 
@@ -4841,6 +5263,7 @@ pub(crate) fn scan_antigravity_date_metrics(
             since_day_burn,
             window_burn_by_bucket,
         },
+        truncated,
     }
 }
 
@@ -4856,7 +5279,9 @@ fn scan_single_transcript_for_window(
     builtin_pricing: &PricingCatalog,
     extra: &ExtraBurnQueries,
     capture_live: bool,
-) -> (
+    deadline: Option<Instant>,
+    budget_exceeded: &AtomicBool,
+) -> Option<(
     usize,
     Option<DateTime<Utc>>,
     TokenCounts,
@@ -4864,7 +5289,7 @@ fn scan_single_transcript_for_window(
     Vec<QuotaFamilyBurn>,
     Vec<f64>,
     Option<SessionLiveMetrics>,
-) {
+)> {
     let mut reader = BufReader::with_capacity(128 * 1024, fh);
     let mut by_step: BTreeMap<i64, TodayTurnLite> = BTreeMap::new();
     let mut generic_ts: HashMap<i64, DateTime<Utc>> = HashMap::new();
@@ -4879,20 +5304,30 @@ fn scan_single_transcript_for_window(
         ToolCaptureMode::None
     };
 
-    for_each_line_zero_copy(&mut reader, 0, |raw_line, _has_nl, _offset| {
+    let mut line_counter: u32 = 0;
+    let completed = for_each_line_zero_copy_until(&mut reader, 0, |raw_line, _has_nl, _offset| {
+        line_counter = line_counter.wrapping_add(1);
+        if deadline.is_some() && (line_counter & (SCAN_LINE_BUDGET_CHECK_STRIDE - 1)) == 0 {
+            if budget_exceeded.load(Ordering::Relaxed)
+                || deadline.is_some_and(|d| Instant::now() >= d)
+            {
+                budget_exceeded.store(true, Ordering::Relaxed);
+                return false;
+            }
+        }
         let trimmed_bytes = trim_ascii_ws(raw_line);
         if trimmed_bytes.is_empty() {
-            return;
+            return true;
         }
         // Check GENERIC header on leading <=320 bytes BEFORE scanning multi-KB payloads for `_tokens`!
         if let Some((g_step, g_ts)) = parse_generic_step_header(header_str_prefix(trimmed_bytes)) {
             if capture_live {
                 generic_ts.insert(g_step, g_ts);
             }
-            return;
+            return true;
         }
         if tok_finder.find(trimmed_bytes).is_none() {
-            return;
+            return true;
         }
 
         let parsed = if let Some(fast) = try_parse_agy_line_fast(
@@ -4915,11 +5350,11 @@ fn scan_single_transcript_for_window(
             let mut de = serde_json::Deserializer::from_str(&line_cow);
             match de::DeserializeSeed::deserialize(seed, &mut de) {
                 Ok(p) => p,
-                Err(_) => return,
+                Err(_) => return true,
             }
         };
         if !parsed.has_tokens {
-            return;
+            return true;
         }
         let cw = parsed
             .cache_write_tokens
@@ -4927,7 +5362,7 @@ fn scan_single_transcript_for_window(
             .or(parsed.cache_creation_input_tokens)
             .unwrap_or(0);
         if parsed.input_tokens == 0 && parsed.cache_read_tokens == 0 && cw == 0 && parsed.output_tokens == 0 {
-            return;
+            return true;
         }
         let is_checkpoint = parsed.step_type == AgyStepType::Checkpoint;
         let model = parsed.model.unwrap_or_else(|| {
@@ -4977,13 +5412,17 @@ fn scan_single_transcript_for_window(
                 in_burn_scope,
             },
         );
+        true
     });
+    if !completed {
+        return None;
+    }
 
     let total_turns = by_step.len();
     let mut since_day_burn = vec![QuotaFamilyBurn::default(); extra.since_days.len()];
     let mut window_burn = vec![0.0_f64; extra.short_windows.len()];
     if !has_any_relevant && !capture_live {
-        return (
+        return Some((
             total_turns,
             last_ts,
             TokenCounts::default(),
@@ -4991,7 +5430,7 @@ fn scan_single_transcript_for_window(
             since_day_burn,
             window_burn,
             None,
-        );
+        ));
     }
 
     // Compute fallback dominant model only if any relevant turn is a checkpoint/unknown.
@@ -5176,7 +5615,7 @@ fn scan_single_transcript_for_window(
         }
     });
 
-    (
+    Some((
         total_turns,
         last_ts,
         counts,
@@ -5184,7 +5623,7 @@ fn scan_single_transcript_for_window(
         since_day_burn,
         window_burn,
         live,
-    )
+    ))
 }
 
 fn parse_step_status_running(line: &str) -> Option<bool> {
@@ -5840,7 +6279,7 @@ mod tests {
 
         let pricing = PricingCatalog::new(None);
         let today_tc =
-            scan_antigravity_date_metrics(&[(SourceKind::Cli, base.clone())], &pricing, today, None, true, None, None, None).today;
+            scan_antigravity_date_metrics(&[(SourceKind::Cli, base.clone())], &pricing, today, None, true, None, None, None, None).today;
         assert_eq!(today_tc.calls, 4);
         assert_eq!(today_tc.input_tokens, sum_in);
         assert_eq!(today_tc.cache_read_tokens, 8000);
@@ -6065,6 +6504,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert_eq!(m_max.today.calls, 0);
         let m_min = scan_antigravity_date_metrics(
@@ -6073,6 +6513,7 @@ mod tests {
             NaiveDate::MIN,
             None,
             true,
+            None,
             None,
             None,
             None,
@@ -6307,6 +6748,219 @@ mod tests {
             uncached_multi.session.latest_cache_hit_pct,
             "settled CLI transcript must still win implicit_primary over fresh IDE transcript"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_statusline_cold_dir_skip_index_promotion_and_budget_degradation() {
+        let base = std::env::temp_dir().join(format!(
+            "agy_sl_cold_budget_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("antigravity-cli");
+        let cold_logs = root
+            .join("brain")
+            .join("cold-historical-uuid")
+            .join(".system_generated")
+            .join("logs");
+        let settled_logs = root
+            .join("brain")
+            .join("today-settled-uuid")
+            .join(".system_generated")
+            .join("logs");
+        let active_logs = root
+            .join("brain")
+            .join("today-active-uuid")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&cold_logs).unwrap();
+        fs::create_dir_all(&settled_logs).unwrap();
+        fs::create_dir_all(&active_logs).unwrap();
+
+        let now = Utc::now();
+        let ts_cold = (now - Duration::days(5)).to_rfc3339();
+        let ts_settled = (now - Duration::minutes(10)).to_rfc3339();
+        let ts_active = (now - Duration::seconds(5)).to_rfc3339();
+
+        let cold_path = cold_logs.join("transcript.jsonl");
+        let settled_path = settled_logs.join("transcript.jsonl");
+        let active_path = active_logs.join("transcript.jsonl");
+
+        fs::write(
+            &cold_path,
+            format!(
+                r#"{{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{ts_cold}","model":"gemini-4-neon-xhigh","input_tokens":500,"cache_read_tokens":500,"output_tokens":100}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &settled_path,
+            format!(
+                r#"{{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{ts_settled}","model":"gemini-4-neon-xhigh","input_tokens":1000,"cache_read_tokens":9000,"output_tokens":200}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &active_path,
+            format!(
+                r#"{{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{ts_active}","model":"gemini-4-neon-xhigh","input_tokens":2000,"cache_read_tokens":8000,"output_tokens":300}}"#
+            ),
+        )
+        .unwrap();
+
+        let cf = fs::OpenOptions::new().write(true).open(&cold_path).unwrap();
+        cf.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(5 * 86_400))
+            .unwrap();
+        drop(cf);
+        let sf = fs::OpenOptions::new().write(true).open(&settled_path).unwrap();
+        sf.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(300))
+            .unwrap();
+        drop(sf);
+
+        let pricing = PricingCatalog::new(None);
+        let sources = vec![(SourceKind::Cli, root.clone())];
+        let cache_path = base.join("statusline_metrics_cache.json");
+
+        // 1) Initial pass populates both settled entry (`e`) and cold dir index (`c`) with zero PII.
+        let r1 = scan_antigravity_statusline_metrics_for_quota_cached_with_budget(
+            &sources,
+            &pricing,
+            Some("today-active-uuid"),
+            true,
+            None,
+            None,
+            Some(&cache_path),
+            Some(StdDuration::from_secs(5)),
+        );
+        assert!(!r1.truncated);
+        assert_eq!(r1.today.calls, 2);
+        let cache_raw = fs::read_to_string(&cache_path).unwrap();
+        assert!(
+            !cache_raw.contains("cold-historical-uuid")
+                && !cache_raw.contains("today-settled-uuid")
+                && !cache_raw.contains("today-active-uuid"),
+            "v2 cache must never leak UUIDs or paths"
+        );
+        let cache_json: serde_json::Value = serde_json::from_str(&cache_raw).unwrap();
+        assert_eq!(cache_json["v"].as_u64(), Some(STATUSLINE_CACHE_SCHEMA_VERSION));
+        assert_eq!(
+            cache_json["c"].as_array().map(Vec::len),
+            Some(1),
+            "cold dir must be indexed in `c`"
+        );
+        let mtime1 = fs::metadata(&cache_path).unwrap().modified().unwrap();
+
+        // 2) Warm pass skips cold dir with zero cache rewrite.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let r2 = scan_antigravity_statusline_metrics_for_quota_cached_with_budget(
+            &sources,
+            &pricing,
+            Some("today-active-uuid"),
+            true,
+            None,
+            None,
+            Some(&cache_path),
+            Some(StdDuration::from_secs(5)),
+        );
+        assert!(!r2.truncated);
+        assert_eq!(r2.today.calls, 2);
+        let mtime2 = fs::metadata(&cache_path).unwrap().modified().unwrap();
+        assert_eq!(mtime1, mtime2, "warm pass with fresh cold index must not rewrite cache");
+
+        // 3) Zero-budget degraded pass: sets `truncated = true`, never rewrites cache, and preserves
+        //    settled cached `today` totals instead of dropping to zero.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let r_deg = scan_antigravity_statusline_metrics_for_quota_cached_with_budget(
+            &sources,
+            &pricing,
+            Some("today-active-uuid"),
+            true,
+            None,
+            None,
+            Some(&cache_path),
+            Some(StdDuration::ZERO),
+        );
+        assert!(r_deg.truncated, "zero budget must mark metrics truncated");
+        assert!(
+            r_deg.today.calls >= 1,
+            "degraded pass should retain valid cached settled today totals"
+        );
+        let mtime_deg = fs::metadata(&cache_path).unwrap().modified().unwrap();
+        assert_eq!(mtime2, mtime_deg, "degraded pass must never overwrite cache");
+
+        // 4) Resuming a cold dir as `active_cid` with a new today turn immediately bypasses the
+        //    cold index and promotes it out of `c` for all subsequent refreshes.
+        let ts_resumed = Utc::now().to_rfc3339();
+        fs::write(
+            &cold_path,
+            format!(
+                "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{ts_cold}\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":500,\"cache_read_tokens\":500,\"output_tokens\":100}}\n\
+                 {{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{ts_resumed}\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":1500,\"cache_read_tokens\":3500,\"output_tokens\":250}}\n"
+            ),
+        )
+        .unwrap();
+        let r_resumed = scan_antigravity_statusline_metrics_for_quota_cached_with_budget(
+            &sources,
+            &pricing,
+            Some("cold-historical-uuid"),
+            true,
+            None,
+            None,
+            Some(&cache_path),
+            Some(StdDuration::from_secs(5)),
+        );
+        assert!(!r_resumed.truncated);
+        assert_eq!(
+            r_resumed.today.calls, 3,
+            "resumed cold session passed as active_cid must immediately include new today turn"
+        );
+        let promoted_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+        assert_eq!(
+            promoted_json["c"].as_array().map(Vec::len),
+            Some(0),
+            "resumed session must be promoted out of cold index `c`"
+        );
+        // Subsequent refresh from another tab (`active_cid = None`) still sees the promoted session!
+        let r_other_tab = scan_antigravity_statusline_metrics_for_quota_cached_with_budget(
+            &sources,
+            &pricing,
+            None,
+            true,
+            None,
+            None,
+            Some(&cache_path),
+            Some(StdDuration::from_secs(5)),
+        );
+        assert_eq!(r_other_tab.today.calls, 3);
+
+        // 5) Brand-new directory created while cold index is fresh is discovered immediately.
+        let new_logs = root
+            .join("brain")
+            .join("brand-new-swarm-worker")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&new_logs).unwrap();
+        fs::write(
+            new_logs.join("transcript.jsonl"),
+            format!(
+                r#"{{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{ts_resumed}","model":"gemini-4-neon-xhigh","input_tokens":400,"cache_read_tokens":600,"output_tokens":80}}"#
+            ),
+        )
+        .unwrap();
+        let r_new = scan_antigravity_statusline_metrics_for_quota_cached_with_budget(
+            &sources,
+            &pricing,
+            Some("today-active-uuid"),
+            true,
+            None,
+            None,
+            Some(&cache_path),
+            Some(StdDuration::from_secs(5)),
+        );
+        assert_eq!(r_new.today.calls, 4);
 
         let _ = fs::remove_dir_all(&base);
     }

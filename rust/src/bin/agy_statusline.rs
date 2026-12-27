@@ -32,9 +32,14 @@ use gauge::quota::{
     StatuslineConfig, StatuslineSnapshot, StatuslineStdinMeta, StatuslineStyle,
 };
 use gauge::stats::{
-    scan_antigravity_statusline_metrics_for_quota_cached, IncrementalScanner,
+    scan_antigravity_statusline_metrics_for_quota_cached_with_budget, IncrementalScanner,
     StatuslineLocalMetrics,
 };
+
+/// Cooperative wall-clock budget for local `brain/` transcript scanning during a statusline tick.
+/// Combined with the 250 ms state-file mutex ceiling, worst-case in-process latency stays well
+/// below host CLI statusline timeouts even under heavy `/swarm` disk/CPU contention.
+const STATUSLINE_SCAN_BUDGET_MS: u64 = 450;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BridgeProvider {
@@ -1243,7 +1248,7 @@ fn main() {
     };
     let local_metrics = if need_scan {
         let pricing = PricingCatalog::new(PricingCatalog::default_override_path());
-        scan_antigravity_statusline_metrics_for_quota_cached(
+        scan_antigravity_statusline_metrics_for_quota_cached_with_budget(
             &IncrementalScanner::default_antigravity_dirs(),
             &pricing,
             stdin_meta.conversation_id.as_deref(),
@@ -1251,12 +1256,15 @@ fn main() {
             existing_state.as_ref(),
             parsed_snap.as_ref(),
             metrics_cache_path.as_deref(),
+            Some(std::time::Duration::from_millis(STATUSLINE_SCAN_BUDGET_MS)),
         )
     } else {
         StatuslineLocalMetrics::default()
     };
 
-    let burn_ctx_opt = need_scan.then_some(&local_metrics.burn_ctx);
+    // Never feed partial/truncated local burn into quota anchor or calibration persistence;
+    // official stdin quota is still saved and rendered cleanly.
+    let burn_ctx_opt = (need_scan && !local_metrics.truncated).then_some(&local_metrics.burn_ctx);
     let mut effective_snap = update_antigravity_statusline_state(
         target_state.as_deref(),
         parsed_snap.as_ref(),
@@ -1516,6 +1524,7 @@ mod tests {
                 active_workers: 0,
             },
             burn_ctx: Default::default(),
+            truncated: false,
         };
 
         // 1) Proportional pill style: uses both fill BG and charcoal track BG, zero OSC, 3-column fit.
@@ -1702,6 +1711,7 @@ mod tests {
                 active_workers: 3,
             },
             burn_ctx: Default::default(),
+            truncated: false,
         };
 
         let pill = render_statusline(
